@@ -184,7 +184,6 @@ pub fn on_augment_picked(slot: &HouseSlot, aug_id: u8) {
             if let Ok(ty) = TypeRef::techno_type(YURI2_TYPE) {
                 if let Some((unit, cell)) = spawn_unit_for_house(house, ty, false) {
                     mark_free_unit(unit);
-                    let _ = set(unit, Prop::Rank, 1);
                     apply_passive_modifiers(unit, Category::Infantry, mask);
                     let _ = Modifier::new(
                         unit,
@@ -604,9 +603,13 @@ fn on_object_entered_map(obj: Techno, producer: Techno) {
 
     apply_passive_modifiers(obj, cat, mask);
 
-    // S03: Newly trained infantry start as Veterans (run BEFORE P09 upgrade so
-    // `YURI -> YURI2` and `YURIPR -> YURIPR2` preserve Veteran rank!).
-    if cat == Category::Infantry && has(mask, id::S03_ELITE_DRAFT) && is_trainable(obj) {
+    // S03: Newly trained combat infantry start as Veterans (run BEFORE P09 upgrade so
+    // `YURI -> YURI2` and `YURIPR -> YURIPR2` preserve Veteran rank; skip free Slaves).
+    if cat == Category::Infantry
+        && has(mask, id::S03_ELITE_DRAFT)
+        && is_trainable(obj)
+        && !is_free_slave_unit(obj)
+    {
         if get(obj, Prop::Rank).unwrap_or(0) < 1 {
             let _ = set(obj, Prop::Rank, 1);
         }
@@ -614,12 +617,14 @@ fn on_object_entered_map(obj: Techno, producer: Techno) {
 
     // G05: Every newly built ground vehicle spawns 2 bonus basic infantry at the factory.
     // Skips free/summoned vehicles (S05/P05/P06/P10/P11/P14), in-place `MIND2` upgrades,
-    // and shipyard naval vessels (`Naval=yes`).
+    // shipyard naval vessels (`Naval=yes`), and pack/unpack deployable utilities (`DeploysInto=`
+    // like MCVs and Slave Miners) so packing/unpacking can never farm free infantry.
     if cat == Category::Vehicle
         && has(mask, id::G05_SWARM_DOCTRINE)
         && !is_free_unit(obj)
         && !matches_any_type(obj, &[MIND2_TYPE])
         && !is_naval_vehicle(obj)
+        && !has_deploys_into(obj)
     {
         spawn_g05_bonus_infantry(obj, producer, house, slot.side(), mask);
     }
@@ -682,7 +687,7 @@ fn spawn_g05_bonus_infantry(
 }
 
 /// Tracks captures made by non-P09 stock `MIND` units so they keep normal
-/// 4..5-captive overload damage while `[CombatDamage] OverloadCount` starts at 5.
+/// 4..6-captive overload damage while `[CombatDamage] OverloadCount` starts at 6.
 pub fn on_stock_mind_fire(event: FireEvent) {
     if event.weapon_slot() != 0 {
         return;
@@ -731,13 +736,14 @@ fn handle_killed(event: KilledEvent, victim_is_vehicle: bool) {
         Err(_) => if victim_is_vehicle { 800 } else { 250 },
     };
 
-    let victim_is_free = is_free_unit(victim);
+    let victim_is_slave = is_free_slave_unit(victim);
+    let victim_is_free = is_free_unit(victim) || victim_is_slave;
     state::clear_free_unit(victim);
     let victim_is_naval = victim_is_vehicle && is_naval_vehicle(victim);
 
     // Victim-side augments: S08 (Salvage) and G02 (Rad Martyrdom).
     let victim_mask = state::house_mask(victim_house);
-    // S08: Never refund free bonus/summoned units or $0 units; clamp at 20..1000 so $100 infantry refunds $25.
+    // S08: Never refund free bonus/summoned units, Slaves, or $0 units; clamp at 20..1000.
     if has(victim_mask, id::S08_FIELD_SALVAGE) && !victim_is_free && victim_cost > 0 {
         let refund = (victim_cost / 4).clamp(20, 1000);
         let _ = Action::add_money(victim_house, refund);
@@ -775,7 +781,7 @@ fn handle_killed(event: KilledEvent, victim_is_vehicle: bool) {
     }
     let killer_mask = state::house_mask(killer_house);
     if has(killer_mask, id::G01_BLOOD_BOUNTY) {
-        if victim_cost > 0 {
+        if victim_cost > 0 && !victim_is_slave {
             let bounty = (victim_cost / 5).clamp(20, 800);
             let _ = Action::add_money(killer_house, bounty);
         }
@@ -784,7 +790,7 @@ fn handle_killed(event: KilledEvent, victim_is_vehicle: bool) {
             let _ = Action::heal(killer, heal_amt);
         }
     }
-    if has(killer_mask, id::G11_VETERAN_CRADLE) && victim_cost > 0 {
+    if has(killer_mask, id::G11_VETERAN_CRADLE) && victim_cost > 0 && !victim_is_slave {
         let _ = Action::add_experience(killer, victim_cost);
     }
     if has(killer_mask, id::P12_KILL_FRENZY) {
@@ -993,6 +999,9 @@ pub fn decide_take_damage(mut d: TakeDamageDecision) {
     let victim_cat = object_category(victim);
     let victim_strength = get(victim, Prop::Strength).unwrap_or(0);
     let victim_hp = get(victim, Prop::Health).unwrap_or(0);
+    let now = frame();
+    let sw_until = SECOND_WIND_USED.get(victim).unwrap_or(0) as i32;
+    let sw_active = state::second_wind_contains(victim) || (sw_until > 0 && now < sw_until);
 
     // 1. Attacker-side damage augments (ignore self-damage and friendly fire).
     let mut collector_exec: Option<(House, Cell)> = None;
@@ -1054,6 +1063,7 @@ pub fn decide_take_damage(mut d: TakeDamageDecision) {
                         && victim_strength > 0
                         && victim_hp > 0
                         && (already_below || drops_below)
+                        && !sw_active
                         && get(victim, Prop::Unkillable).unwrap_or(0) == 0
                     {
                         dmg = dmg.max(victim_hp + 10);
@@ -1065,18 +1075,19 @@ pub fn decide_take_damage(mut d: TakeDamageDecision) {
         }
     }
 
-    // 2. Victim-side P03 (Second Wind) for vehicles.
+    // 2. Victim-side P03 (Second Wind) for vehicles — enforces the full 4-second (60-frame)
+    // unkillable window engine-agnostically (works both in retail YR and Phobos builds).
     let victim_mask = state::house_mask(victim_house);
     if victim_cat == Some(Category::Vehicle)
         && has(victim_mask, id::P03_SECOND_WIND)
         && victim_hp > 0
         && dmg >= victim_hp
     {
-        if state::second_wind_contains(victim) {
+        if sw_active {
             d.set_result((victim_hp - 1).max(0));
             return;
         }
-        if SECOND_WIND_USED.get(victim).unwrap_or(1) == 0 {
+        if sw_until == 0 {
             d.set_result((victim_hp - 1).max(0));
             state::queue_second_wind(victim);
             return;
@@ -1141,11 +1152,13 @@ pub fn decide_fire(mut d: FireDecision) {
 
 /// Drains queued Second Wind (P03) and Collector execute (P13) activations right away.
 pub fn flush_same_frame() {
+    let now = frame();
+    let sw_expire = i64::from((now + 60).max(1));
     state::drain_second_wind(|unit| {
         if SECOND_WIND_USED.get(unit) != Ok(0) {
             return;
         }
-        if SECOND_WIND_USED.set(unit, 1).is_err() {
+        if SECOND_WIND_USED.set(unit, sw_expire).is_err() {
             return;
         }
         // Keep the vehicle genuinely locked at >=1 HP for the 4-second (60-frame) window
@@ -1454,8 +1467,8 @@ fn try_upgrade_yuri_unit(obj: Techno, house: House, mask: u64) -> bool {
     false
 }
 
-/// Replaces stock `MIND` -> `MIND2` (5 safe pips, zero overload VFX at 1..5
-/// captives, native overload at 6+).
+/// Replaces stock `MIND` -> `MIND2` (6 safe pips, zero overload VFX at 1..6
+/// captives, native overload at 7+).
 fn try_upgrade_mastermind(obj: Techno, house: House, mask: u64) -> bool {
     // Never touch in-limbo factory products (removing them freezes sidebar production!).
     if get(obj, Prop::OnMap) != Ok(1) {
@@ -1684,6 +1697,11 @@ fn is_naval_vehicle(obj: Techno) -> bool {
 }
 
 fn is_trainable(obj: Techno) -> bool {
+    // Mind-control Yuri infantry (`YURI`/`YURIPR` and overclocked clones) should not
+    // receive promotion stars from S03 or bonus spawns.
+    if matches_any_type(obj, &["YURI", YURI2_TYPE, "YURIPR", YURIPR2_TYPE]) {
+        return false;
+    }
     let Ok(ty_raw) = get(obj, Prop::Type) else {
         return true;
     };
@@ -1699,6 +1717,45 @@ fn is_trainable(obj: Techno) -> bool {
         }
     }
     true
+}
+
+fn is_free_slave_unit(obj: Techno) -> bool {
+    if matches_any_type(obj, &["SLAV"]) {
+        return true;
+    }
+    let Ok(ty_raw) = get(obj, Prop::Type) else {
+        return false;
+    };
+    let ty = TypeRef(ty_raw);
+    let mut name_buf = [0u8; 64];
+    let Ok(ty_name) = vera20k_sdk::name_of(NameKind::TechnoType, ty.id(), &mut name_buf) else {
+        return false;
+    };
+    let mut val_buf = [0u8; 32];
+    if let Ok(v) = Rules::get(ty_name, "Slaved", &mut val_buf) {
+        if matches!(v.trim_ascii().as_bytes().first(), Some(b'y' | b'Y' | b't' | b'T' | b'1')) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_deploys_into(obj: Techno) -> bool {
+    let Ok(ty_raw) = get(obj, Prop::Type) else {
+        return false;
+    };
+    let ty = TypeRef(ty_raw);
+    let mut name_buf = [0u8; 64];
+    let Ok(ty_name) = vera20k_sdk::name_of(NameKind::TechnoType, ty.id(), &mut name_buf) else {
+        return false;
+    };
+    let mut val_buf = [0u8; 32];
+    if let Ok(v) = Rules::get(ty_name, "DeploysInto", &mut val_buf) {
+        if !v.trim_ascii().is_empty() {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_non_combat_utility_vehicle(obj: Techno) -> bool {
@@ -1749,7 +1806,7 @@ fn promote_existing_units(house: House, limit: usize) {
             if cat == Category::Building {
                 continue;
             }
-            if !is_trainable(obj) {
+            if !is_trainable(obj) || is_free_slave_unit(obj) {
                 continue;
             }
             if cat == Category::Vehicle && is_non_combat_utility_vehicle(obj) {

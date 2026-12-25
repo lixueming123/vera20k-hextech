@@ -328,9 +328,9 @@ pub fn drain_collector_exec(mut f: impl FnMut(House, Cell)) {
 }
 
 /// Lightweight runtime captive tracker for non-P09 stock `MIND` units so they
-/// still take normal 50-damage overload ticks at 4..5 captives even though
-/// `[CombatDamage] OverloadCount` starts at 5 (keeping P09 `MIND2` free of
-/// overload sparks/sound/rocking at 1..5 captives).
+/// still take normal 50-damage overload ticks at 4..6 captives even though
+/// `[CombatDamage] OverloadCount` starts at 6 (keeping P09 `MIND2` free of
+/// overload sparks/sound/rocking at 1..6 captives).
 const STOCK_MIND_CAP: usize = 16;
 const STOCK_MIND_CAPTIVES: usize = 8;
 
@@ -394,7 +394,7 @@ pub fn record_stock_mind_captive(mind: Techno, victim: Techno) {
 }
 
 /// Visits every tracked stock `MIND`, pruning stale captives via `still_held`
-/// and invoking `on_overload(mind)` when a live non-P09 `MIND` holds 4..=5
+/// and invoking `on_overload(mind)` when a live non-P09 `MIND` holds 4..=6
 /// captives and 60 frames have elapsed since its last tick.
 pub fn tick_stock_minds(
     now: i32,
@@ -433,7 +433,7 @@ pub fn tick_stock_minds(
             slot.last_tick.store(0, Relaxed);
             continue;
         }
-        if (4..=5).contains(&live_count) {
+        if (4..=6).contains(&live_count) {
             let last = slot.last_tick.load(Relaxed);
             if last == 0 {
                 // Match retail OverloadFrames[0]=30 grace delay before first tick.

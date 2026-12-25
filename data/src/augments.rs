@@ -409,7 +409,7 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         faction: Faction::Yuri,
         name: "心灵超频",
         desc_line1: "复制人/尤里X/心控塔双倍心控",
-        desc_line2: "脑车控6人才过载，赠1名复制人",
+        desc_line2: "脑车超6个单位才过载，赠复制人",
         tag: "尤里专属",
         weight: 160,
         ai_weight: 140,

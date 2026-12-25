@@ -724,15 +724,17 @@ fn start() {
     INTEL_EMPTY_TXT.label("暂无阵营激活海克斯");
     INTEL_EMPTY_TXT.show(false);
 
-    // 5b. Live cooldown timer strip (246 x 32, left of HUD, visible only when timed augments active)
+    // 5b. Live cooldown timer strip (246 x 32, left of HUD bottom edge so it never
+    // collides with the top-center minimized badge even on 1280px/1440px screens).
     const TIP_X: i64 = SIDEBAR_OFFSET + 254;
+    const TIMER_Y: i64 = HUD_TOP + 94;
     TIMER_BG.create(
         NodeKind::Image,
         root,
         &[
             (Prop::Hold, TOP_RIGHT),
             (Prop::X, TIP_X),
-            (Prop::Y, HUD_TOP),
+            (Prop::Y, TIMER_Y),
             (Prop::Width, 246),
             (Prop::Height, 32),
         ],
@@ -746,15 +748,16 @@ fn start() {
         &[
             (Prop::Hold, TOP_RIGHT),
             (Prop::X, TIP_X + 12),
-            (Prop::Y, HUD_TOP + 8),
+            (Prop::Y, TIMER_Y + 8),
             (Prop::Width, 222),
             (Prop::Backdrop, 0),
         ],
     );
     TIMER_LBL.show(false);
 
-    // 5c. Floating Hextech hover tooltip card (304 x 114, cleanly below the timer strip)
-    const TIP_Y: i64 = HUD_TOP + 38;
+    // 5c. Floating Hextech hover tooltip card (304 x 114, aligned cleanly beside HUD;
+    // hides the timer strip while hovered since the tooltip itself shows live cooldowns).
+    const TIP_Y: i64 = HUD_TOP + 6;
     TOOLTIP_BG.create(
         NodeKind::Image,
         root,
@@ -1107,71 +1110,75 @@ fn has_picked(picked: [u8; MAX_ROUNDS], aug_id: u8) -> bool {
 }
 
 fn render_timers(now: i32, me: House, is_spec: bool, my_picked: [u8; MAX_ROUNDS]) {
-    if is_spec || me.is_none() {
+    if is_spec || me.is_none() || HOVERED_TARGET.load(Relaxed) >= 0 {
         TIMER_BG.show(false);
         TIMER_LBL.show(false);
         return;
     }
 
-    let mut line = Line::<160>::new();
-    let mut count = 0usize;
-
-    if has_picked(my_picked, id::G06_IRON_SUPPORT) {
+    let iron_rem = if has_picked(my_picked, id::G06_IRON_SUPPORT) {
         let next = VAR_IRON_NEXT.get_house(me).unwrap_or(0) as i32;
-        if next > 0 {
-            if count > 0 {
-                line.text(" · ");
-            }
-            line.text("铁幕 ");
-            append_mmss(&mut line, next - now);
-            count += 1;
-        }
-    }
-
-    if has_picked(my_picked, id::P14_SECRET_PROTOCOL) {
-        let until = VAR_SECRET_UNTIL.get_house(me).unwrap_or(0) as i32;
-        if until > now {
-            if count > 0 {
-                line.text(" · ");
-            }
-            line.text("科技 ");
-            append_mmss(&mut line, until - now);
-            count += 1;
-        }
-    }
-
-    if has_picked(my_picked, id::G08_ELITE_PARADROP) {
-        let next = VAR_PARADROP_NEXT.get_house(me).unwrap_or(0) as i32;
-        if next > 0 {
-            if count > 0 {
-                line.text(" · ");
-            }
-            line.text("伞兵 ");
-            append_mmss(&mut line, next - now);
-            count += 1;
-        }
-    }
-
-    if has_picked(my_picked, id::P04_ORBITAL_STRIKE) {
-        let next = VAR_ORBITAL_NEXT.get_house(me).unwrap_or(0) as i32;
-        if next > 0 {
-            if count > 0 {
-                line.text(" · ");
-            }
-            line.text("天基 ");
-            append_mmss(&mut line, next - now);
-            count += 1;
-        }
-    }
-
-    if count > 0 {
-        TIMER_BG.show(true);
-        TIMER_LBL.label(line.as_str());
-        TIMER_LBL.show(true);
+        if next > 0 { Some(next - now) } else { None }
     } else {
+        None
+    };
+    let secret_rem = if has_picked(my_picked, id::P14_SECRET_PROTOCOL) {
+        let until = VAR_SECRET_UNTIL.get_house(me).unwrap_or(0) as i32;
+        if until > now { Some(until - now) } else { None }
+    } else {
+        None
+    };
+    let drop_rem = if has_picked(my_picked, id::G08_ELITE_PARADROP) {
+        let next = VAR_PARADROP_NEXT.get_house(me).unwrap_or(0) as i32;
+        if next > 0 { Some(next - now) } else { None }
+    } else {
+        None
+    };
+    let orb_rem = if has_picked(my_picked, id::P04_ORBITAL_STRIKE) {
+        let next = VAR_ORBITAL_NEXT.get_house(me).unwrap_or(0) as i32;
+        if next > 0 { Some(next - now) } else { None }
+    } else {
+        None
+    };
+
+    let active_count = usize::from(iron_rem.is_some())
+        + usize::from(secret_rem.is_some())
+        + usize::from(drop_rem.is_some())
+        + usize::from(orb_rem.is_some());
+
+    if active_count == 0 {
         TIMER_BG.show(false);
         TIMER_LBL.show(false);
+        return;
     }
+
+    // Use compact 1-char labels when 3-4 timed augments are active simultaneously so
+    // the strip always stays comfortably inside its 222px text box (~185px max).
+    let compact = active_count >= 3;
+    let sep = if compact { " " } else { " · " };
+    let mut line = Line::<160>::new();
+    let mut written = 0usize;
+
+    let entries: [(Option<i32>, &str, &str); 4] = [
+        (iron_rem, "铁幕 ", "铁"),
+        (secret_rem, "科技 ", "科"),
+        (drop_rem, "伞兵 ", "伞"),
+        (orb_rem, "天基 ", "击"),
+    ];
+    for (rem_opt, full_lbl, short_lbl) in entries {
+        if let Some(rem) = rem_opt {
+            if written > 0 {
+                line.text(sep);
+            }
+            line.text(if compact { short_lbl } else { full_lbl });
+            append_mmss(&mut line, rem);
+            written += 1;
+        }
+    }
+
+    TIMER_BG.show(true);
+    TIMER_LBL.label(line.as_str());
+    TIMER_LBL.show(true);
 }
 
 fn hide_intel_rows() {
@@ -1589,7 +1596,7 @@ fn on_notify(e: &ClientEventRecord) {
             }
             id::P09_PSYCHIC_OVERCLOCK => {
                 msg_line
-                    .text("心灵超频：复制人/尤里X/心控塔双倍心控，脑车控 6 人才过载！(获赠老兵复制人)");
+                    .text("心灵超频：复制人/尤里X/心控塔双倍心控，脑车超过 6 个单位才过载！(获赠 1 名尤里复制人)");
             }
             id::P10_IRON_TIDE => {
                 msg_line

@@ -183,7 +183,7 @@ pub mod var {
     pub const ORBITAL_NEXT: &str = "HexOrbNext";
     /// House Private: logic frame when P14 Secret Protocol free-tech expires (`0` = inactive).
     pub const SECRET_UNTIL: &str = "HexSecUntil";
-    /// Object Private: 1 once Second Wind (P03) has triggered on this unit.
+    /// Object Private: 0 = unused; > 0 = expiry frame of P03 Second Wind's 4-second unkillable window.
     pub const SECOND_WIND_USED: &str = "HexSWUsed";
     /// Object Private: 1 for free bonus/summoned units (never refunded by S08 Field Salvage).
     pub const FREE_UNIT: &str = "HexFreeUnit";

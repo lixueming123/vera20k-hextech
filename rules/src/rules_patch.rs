@@ -6,11 +6,11 @@
 //!   `Image=YURIX`, etc.) and adding `PipScale=MindControl`.
 //! - Clones `YAPSYT` -> `YAPSYT2` (Psychic Tower) with doubled mind-control
 //!   capacity (`Damage=6`) and responsive ROF.
-//! - Clones `MIND` -> `MIND2` (Mastermind) with `Damage=5`, `InfiniteMindControl=yes`
-//!   (5 safe pips, overload pip at 6+), and raises `[CombatDamage] OverloadCount`
-//!   to `5,6,10,50` / `OverloadDamage=0,50,100,500` so P09 Masterminds produce
-//!   zero overload damage, sparks, sound, or rocking at 1..5 captives and overload
-//!   natively at 6+ captives (while non-P09 stock `MIND` overloads at 4..5 via
+//! - Clones `MIND` -> `MIND2` (Mastermind) with `Damage=6`, `InfiniteMindControl=yes`
+//!   (6 safe pips, overload pip at 7+), and raises `[CombatDamage] OverloadCount`
+//!   to `6,9,13,50` / `OverloadDamage=0,50,100,500` so P09 Masterminds produce
+//!   zero overload damage, sparks, sound, or rocking at 1..6 captives and overload
+//!   natively at 7+ captives (while non-P09 stock `MIND` overloads at 4..6 via
 //!   lightweight runtime tracking in `effects.rs`).
 
 use vera20k_sdk::ini;
@@ -372,7 +372,7 @@ pub fn apply_rules_patches() {
         "901",
         "HexMC_Mind2",
         "HexMC_Mind2E",
-        5,
+        6,
         None,
     );
     clone_mind_control_techno(
@@ -547,11 +547,11 @@ fn patch_mastermind_overload_table() {
         .map(|v| v.trim_ascii().starts_with("3,6"))
         .unwrap_or(false);
     if is_stock {
-        // 0..5 captives -> 0 damage (and zero sparks/sound/rocking/pip for P09 MIND2).
-        // 6 captives    -> 50 damage every 60 frames (native overload starts at 6!).
-        // 7..10         -> 100 damage; 11+ -> 500 damage.
-        // Non-P09 stock `MIND` overloads at 4..5 captives via runtime tracking in `effects.rs`.
-        let _ = Rules::set("CombatDamage", "OverloadCount", "5,6,10,50");
+        // 0..6 captives -> 0 damage (and zero sparks/sound/rocking/pip for P09 MIND2).
+        // 7..9 captives -> 50 damage every 60 frames (native overload starts at 7th!).
+        // 10..13        -> 100 damage; 14+ -> 500 damage.
+        // Non-P09 stock `MIND` overloads at 4..6 captives via runtime tracking in `effects.rs`.
+        let _ = Rules::set("CombatDamage", "OverloadCount", "6,9,13,50");
         let _ = Rules::set("CombatDamage", "OverloadDamage", "0,50,100,500");
         let _ = Rules::set("CombatDamage", "OverloadFrames", "30,60,60,60");
     }

@@ -196,8 +196,8 @@ fn setup_triggers() {
         }
     }
 
-    // Track captures by stock (non-P09) Masterminds so they still overload at 4..5 captives
-    // while `[CombatDamage] OverloadCount` starts at 5 for clean P09 `MIND2` behavior.
+    // Track captures by stock (non-P09) Masterminds so they still overload at 4..6 captives
+    // while `[CombatDamage] OverloadCount` starts at 6 for clean P09 `MIND2` behavior.
     if let Ok(mind_ty) = TypeRef::techno_type("MIND") {
         let _ = Trigger::on(Event::FIRE)
             .bind(mind_ty)
