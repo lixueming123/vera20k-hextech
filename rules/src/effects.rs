@@ -1,22 +1,25 @@
-//! Implementations of all 24 Hextech Augments across:
+//! Implementations of all 38 Hextech Augments across:
 //! - On-pick immediate effects & retro-applied modifiers
 //! - `Birth` passive modifiers & bonus spawns
-//! - `Killed` reactive effects (salvage, bounty/heal, rad martyrdom, drone infection)
-//! - `TakeDamage` reactive effect (Berserker Blood)
-//! - Synchronous `TakeDamage` decision (Second Wind) & `Fire` decision (Double Salvo)
-//! - Periodic ticks (war bonds, building regen, iron curtain, paradrop, orbital strike)
+//! - `Killed` reactive effects (salvage, bounty/heal, rad martyrdom, drone infection, kill frenzy)
+//! - `TakeDamage` reactive effects (Reactive Armor, Berserker Blood) & `Promoted` (Veteran Cradle)
+//! - Synchronous `TakeDamage` decision (crits, Giant Slayer, Armor Piercer, Collector, Second Wind)
+//!   and `Fire` decision (Double Salvo)
+//! - Periodic ticks (war bonds, building/vehicle regen, iron curtain, paradrop, orbital strike,
+//!   secret tech expiry, faction upgrades)
 
 use core::sync::atomic::Ordering::Relaxed;
 
 use hextech_data::{Line, Tier, augment_bit, by_id, id};
 use vera20k_sdk::prelude::*;
-use vera20k_sdk::{NO_HANDLE, get, lookup, set};
+use vera20k_sdk::{NO_HANDLE, PromotedEvent, get, lookup, set};
 
 use crate::rules_patch::{
-    HEX_ORBITAL_WH, HEX_REFLECT_WH, MIND2_TYPE, YAPSYT2_TYPE, YURI2_TYPE, YURIPR2_TYPE,
+    HEX_ORBITAL_WH, HEX_RAD_DEATH_WH, HEX_REFLECT_WH, MIND2_TYPE, YAPSYT2_TYPE, YURI2_TYPE,
+    YURIPR2_TYPE,
 };
 use crate::state::{self, HouseSlot, Side};
-use crate::{HEX_SPAWN, SECOND_WIND_USED};
+use crate::{FREE_UNIT, FRENZY_STACKS, HEX_SPAWN, SECOND_WIND_USED};
 
 // Distinct modifier groups so no two augments ever overwrite each other.
 const GRP_S02_BUILD: i32 = 102;
@@ -30,6 +33,13 @@ const GRP_IMMUNITY: i32 = 204;
 const GRP_G04_ARMOR: i32 = 205;
 const GRP_G07_ROF: i32 = 207;
 const GRP_G07_SPEED: i32 = 208;
+const GRP_G09_SPEED: i32 = 209;
+const GRP_G09_ARMOR: i32 = 210;
+const GRP_G09_ROF: i32 = 211;
+const GRP_G11_FIRE: i32 = 212;
+const GRP_G11_SPEED: i32 = 213;
+const GRP_G11_TINT: i32 = 214;
+const GRP_G12_FIRE: i32 = 215;
 const GRP_P01_FIRE: i32 = 301;
 const GRP_P01_ROF: i32 = 302;
 const GRP_P01_ARMOR: i32 = 303;
@@ -46,6 +56,9 @@ const GRP_P10_ARMOR: i32 = 313;
 const GRP_P11_RANGE: i32 = 314;
 const GRP_P11_ROF: i32 = 315;
 const GRP_P11_FIRE: i32 = 316;
+const GRP_P12_ROF: i32 = 317;
+const GRP_P12_SPEED: i32 = 318;
+const GRP_P12_TINT: i32 = 319;
 const GRP_PICK_FLASH: i32 = 400;
 
 /// Bitmask for `ImmunityFlags` (appendix 7.2):
@@ -101,6 +114,7 @@ pub fn on_augment_picked(slot: &HouseSlot, aug_id: u8) {
                 let mut last_cell = Cell(NO_HANDLE);
                 for _ in 0..2 {
                     if let Some((unit, cell)) = spawn_unit_for_house(house, ty, false) {
+                        mark_free_unit(unit);
                         apply_passive_modifiers(unit, Category::Vehicle, mask);
                         spawned += 1;
                         last_cell = cell;
@@ -110,6 +124,15 @@ pub fn on_augment_picked(slot: &HouseSlot, aug_id: u8) {
                     notify_spawn(slot, id::S05_RECON_COMMAND, spawned, last_cell);
                 }
             }
+        }
+        id::S10_DICE_MANIAC => {
+            let _ = Action::add_money(house, 1000);
+        }
+        id::S11_FIELD_REPAIR => {
+            slot.last_vehicle_heal.store(now, Relaxed);
+        }
+        id::G09_AIR_SUPREMACY => {
+            spawn_air_supremacy(slot);
         }
         id::G06_IRON_SUPPORT => {
             grant_super_weapon_any(house, &["IronCurtainSpecial", "ForceShieldSpecial"]);
@@ -152,6 +175,7 @@ pub fn on_augment_picked(slot: &HouseSlot, aug_id: u8) {
             upgrade_existing_psychic_assets(house, mask);
             if let Ok(ty) = TypeRef::techno_type(YURI2_TYPE) {
                 if let Some((unit, cell)) = spawn_unit_for_house(house, ty, false) {
+                    mark_free_unit(unit);
                     let _ = set(unit, Prop::Rank, 1);
                     apply_passive_modifiers(unit, Category::Infantry, mask);
                     let _ = Modifier::new(
@@ -171,6 +195,7 @@ pub fn on_augment_picked(slot: &HouseSlot, aug_id: u8) {
             slot.last_iron_tide_heal.store(now, Relaxed);
             if let Ok(ty) = TypeRef::techno_type("APOC") {
                 if let Some((unit, cell)) = spawn_unit_for_house(house, ty, false) {
+                    mark_free_unit(unit);
                     let _ = set(unit, Prop::Rank, 1);
                     apply_passive_modifiers(unit, Category::Vehicle, mask);
                     let _ = Modifier::new(
@@ -189,6 +214,7 @@ pub fn on_augment_picked(slot: &HouseSlot, aug_id: u8) {
         id::P11_PRISM_MATRIX => {
             if let Ok(ty) = TypeRef::techno_type("SREF") {
                 if let Some((unit, cell)) = spawn_unit_for_house(house, ty, false) {
+                    mark_free_unit(unit);
                     let _ = set(unit, Prop::Rank, 1);
                     apply_passive_modifiers(unit, Category::Vehicle, mask);
                     let _ = Modifier::new(
@@ -203,6 +229,15 @@ pub fn on_augment_picked(slot: &HouseSlot, aug_id: u8) {
                     notify_spawn(slot, id::P11_PRISM_MATRIX, 1, cell);
                 }
             }
+        }
+        id::P14_SECRET_PROTOCOL => {
+            spawn_secret_protocol(slot);
+            let _ = set(house, Prop::IgnorePrerequisites, 1);
+            slot.ignore_prereq_until.store(now + 675, Relaxed);
+        }
+        id::P15_ENCORE_DRAFT => {
+            let _ = Action::add_money(house, 1200);
+            slot.encore_pending.store(1, Relaxed);
         }
         _ => {}
     }
@@ -320,16 +355,63 @@ pub fn apply_passive_modifiers(obj: Techno, cat: Category, mask: u64) {
             );
         }
         if has(mask, id::P05_CHRONO_VANGUARD) {
+            // Preserve existing native immunities (e.g. ImmuneToPsionics, ImmuneToRadiation)
+            // when adding Chrono & EMP immunity bits.
+            let base = get(obj, Prop::ImmunityFlags).unwrap_or(0);
             let _ = Modifier::new(
                 obj,
                 Prop::ImmunityFlags,
                 ModifierOp::Override,
-                IMMUNE_P05,
+                (base | IMMUNE_P05) & 0x7F,
                 -1,
                 0,
                 GRP_IMMUNITY,
             );
         }
+    }
+
+    if has(mask, id::G09_AIR_SUPREMACY)
+        && (cat == Category::Aircraft || matches_any_type(obj, &["JUMPJET", "SCHP"]))
+    {
+        let _ = Modifier::new(
+            obj,
+            Prop::SpeedMultiplier,
+            ModifierOp::Multiply,
+            fixed(1.25),
+            -1,
+            0,
+            GRP_G09_SPEED,
+        );
+        let _ = Modifier::new(
+            obj,
+            Prop::ArmorMultiplier,
+            ModifierOp::Multiply,
+            fixed(1.30),
+            -1,
+            0,
+            GRP_G09_ARMOR,
+        );
+        let _ = Modifier::new(
+            obj,
+            Prop::ROFMultiplier,
+            ModifierOp::Multiply,
+            fixed(0.77),
+            -1,
+            0,
+            GRP_G09_ROF,
+        );
+    }
+
+    if has(mask, id::G12_ARMOR_PIERCER) {
+        let _ = Modifier::new(
+            obj,
+            Prop::FirepowerMultiplier,
+            ModifierOp::Multiply,
+            fixed(1.15),
+            -1,
+            0,
+            GRP_G12_FIRE,
+        );
     }
 
     if has(mask, id::G07_OVERCLOCK_LOADER) {
@@ -493,10 +575,12 @@ pub fn on_birth(event: BirthEvent) {
         }
     }
 
-    // G05: Every newly built vehicle spawns 2 bonus basic infantry at the factory.
-    // Skip `MIND2` because `MIND` already triggered G05 above before replacement.
+    // G05: Every newly factory-built vehicle spawns 2 bonus basic infantry at the factory.
+    // Checking `!producer.is_none()` prevents bonus/summoned vehicles (S05/P05/P06/P10/P11/P14)
+    // and in-place upgrades from farming extra free infantry.
     if cat == Category::Vehicle
         && has(mask, id::G05_SWARM_DOCTRINE)
+        && !event.producer().is_none()
         && !matches_any_type(obj, &[MIND2_TYPE])
     {
         spawn_g05_bonus_infantry(obj, event.producer(), house, slot.side(), mask);
@@ -518,6 +602,7 @@ fn spawn_g05_bonus_infantry(
     if let (Some(cell), Some(inf_ty)) = (anchor, faction_basic_infantry(side)) {
         for _ in 0..2 {
             if let Some(unit) = spawn_near(cell, inf_ty, house) {
+                mark_free_unit(unit);
                 apply_passive_modifiers(unit, Category::Infantry, mask);
                 if has(mask, id::S03_ELITE_DRAFT) {
                     let _ = set(unit, Prop::Rank, 1);
@@ -580,20 +665,33 @@ fn handle_killed(event: KilledEvent, victim_is_vehicle: bool) {
 
     // Victim-side augments: S08 (Salvage) and G02 (Rad Martyrdom).
     let victim_mask = state::house_mask(victim_house);
-    if has(victim_mask, id::S08_FIELD_SALVAGE) {
-        let refund = (victim_cost / 4).clamp(50, 1000);
+    // S08: Never refund free bonus/summoned units, and clamp at 20..1000 so $100 infantry refunds $25.
+    if has(victim_mask, id::S08_FIELD_SALVAGE) && FREE_UNIT.get(victim) != Ok(1) {
+        let refund = (victim_cost / 4).clamp(20, 1000);
         let _ = Action::add_money(victim_house, refund);
     }
+    // G02: Enemy-only high-energy radiation blast (never harms allies!).
     if victim_is_vehicle && has(victim_mask, id::G02_RAD_MARTYRDOM) {
-        if let Some(wh) = first_warhead(&["RadBeamWarhead", "NUKE", "HE"]) {
-            let _ = Action::detonate_warhead(cell, wh, 180);
-            if let Some(anim) = first_anim(&["RING1", "TWLT070", "S_BANG48"]) {
-                let _ = Action::spawn_anim(cell, anim);
+        if let Some(anim) = first_anim(&["RING1", "TWLT070", "S_BANG48"]) {
+            let _ = Action::spawn_anim(cell, anim);
+        }
+        if let Some(wh) = first_warhead(&[HEX_RAD_DEATH_WH, "HE", "AP"]) {
+            let mut near_buf = [0i64; 32];
+            if let Ok((n, _)) = Find::objects()
+                .near(cell, 768)
+                .seen_by(victim_house)
+                .where_prop(Prop::Relation, Op::Eq, Relation::Enemy as i64)
+                .where_prop(Prop::OnMap, Op::Eq, 1)
+                .page(&mut near_buf, 0)
+            {
+                for &raw in &near_buf[..n] {
+                    let _ = Action::damage(Techno(raw), 180, wh);
+                }
             }
         }
     }
 
-    // Killer-side augments: G01 (Blood Bounty) and P06 (Terror Drone Infection).
+    // Killer-side augments: G01 (Blood Bounty), G11 (Veteran Cradle), P06 (Terror Drone), P12 (Kill Frenzy).
     if killer.is_none() {
         return;
     }
@@ -612,45 +710,136 @@ fn handle_killed(event: KilledEvent, victim_is_vehicle: bool) {
             let _ = Action::heal(killer, heal_amt);
         }
     }
+    if has(killer_mask, id::G11_VETERAN_CRADLE) {
+        let _ = Action::add_experience(killer, victim_cost);
+    }
+    if has(killer_mask, id::P12_KILL_FRENZY) {
+        let cur = FRENZY_STACKS.get(killer).unwrap_or(0);
+        let next = (cur + 1).min(5);
+        if next > cur && FRENZY_STACKS.set(killer, next).is_ok() {
+            const ROF_TABLE: [f64; 6] = [1.0, 0.90, 0.83, 0.76, 0.71, 0.66];
+            const SPD_TABLE: [f64; 6] = [1.0, 1.06, 1.12, 1.18, 1.24, 1.30];
+            let idx = next as usize;
+            let _ = Modifier::new(
+                killer,
+                Prop::ROFMultiplier,
+                ModifierOp::Multiply,
+                fixed(ROF_TABLE[idx]),
+                -1,
+                0,
+                GRP_P12_ROF,
+            );
+            let _ = Modifier::new(
+                killer,
+                Prop::SpeedMultiplier,
+                ModifierOp::Multiply,
+                fixed(SPD_TABLE[idx]),
+                -1,
+                0,
+                GRP_P12_SPEED,
+            );
+            if next >= 5 {
+                let _ = Modifier::new(
+                    killer,
+                    Prop::TintColor,
+                    ModifierOp::Override,
+                    0xE060FF,
+                    -1,
+                    0,
+                    GRP_P12_TINT,
+                );
+            }
+        }
+    }
     if victim_is_vehicle && has(killer_mask, id::P06_DRONE_INFECTION) && random(0, 1) == 1 {
         if let Ok(drone_ty) = TypeRef::techno_type("DRON") {
             if let Some(drone) = spawn_near(cell, drone_ty, killer_house) {
+                mark_free_unit(drone);
                 apply_passive_modifiers(drone, Category::Vehicle, killer_mask);
             }
         }
     }
 }
 
+/// G04 Reactive Armor — reflects 25% of damage received at ALL HP levels (1..100%).
+pub fn on_take_damage_reflect(event: TakeDamageEvent) {
+    let unit = event.victim();
+    let Ok(house) = unit.owner() else {
+        return;
+    };
+    let mask = state::house_mask(house);
+    if !has(mask, id::G04_REACTIVE_ARMOR) {
+        return;
+    }
+    let attacker = event.attacker();
+    let dmg = event.damage();
+    if attacker.is_none() || dmg < 8 {
+        return;
+    }
+    let Ok(att_house) = attacker.owner() else {
+        return;
+    };
+    if att_house == house {
+        return;
+    }
+    let reflect_id = lookup(NameKind::Warhead, HEX_REFLECT_WH).unwrap_or(-2);
+    if event.warhead() == reflect_id {
+        return;
+    }
+    if let Ok(wh) = TypeRef::warhead(HEX_REFLECT_WH) {
+        let reflect = ((dmg / 4).clamp(4, 250)) as i32;
+        let _ = Action::damage(attacker, reflect, wh);
+    }
+}
+
+/// G11 Veteran Cradle — on unit promotion, heal to full + 8s golden fury buff.
+pub fn on_promoted(event: PromotedEvent) {
+    let unit = event.object();
+    let Ok(house) = unit.owner() else {
+        return;
+    };
+    if !has(state::house_mask(house), id::G11_VETERAN_CRADLE) {
+        return;
+    }
+    if let Ok(strength) = get(unit, Prop::Strength) {
+        let _ = Action::heal(unit, strength as i32);
+    }
+    let _ = Modifier::new(
+        unit,
+        Prop::FirepowerMultiplier,
+        ModifierOp::Multiply,
+        fixed(1.25),
+        120,
+        0,
+        GRP_G11_FIRE,
+    );
+    let _ = Modifier::new(
+        unit,
+        Prop::SpeedMultiplier,
+        ModifierOp::Multiply,
+        fixed(1.20),
+        120,
+        0,
+        GRP_G11_SPEED,
+    );
+    let _ = Modifier::new(
+        unit,
+        Prop::TintColor,
+        ModifierOp::Override,
+        0xFFD840,
+        120,
+        0,
+        GRP_G11_TINT,
+    );
+}
+
+/// P07 Berserker Blood — empower unit below 50% HP.
 pub fn on_take_damage_berserk(event: TakeDamageEvent) {
     let unit = event.victim();
     let Ok(house) = unit.owner() else {
         return;
     };
     let mask = state::house_mask(house);
-    if mask == 0 {
-        return;
-    }
-
-    // G04: Reactive Armor — reflect 25% of damage received back to enemy attacker.
-    if has(mask, id::G04_REACTIVE_ARMOR) {
-        let attacker = event.attacker();
-        let dmg = event.damage();
-        if !attacker.is_none() && dmg >= 8 {
-            if let Ok(att_house) = attacker.owner() {
-                if att_house != house {
-                    let reflect_id = lookup(NameKind::Warhead, HEX_REFLECT_WH).unwrap_or(-2);
-                    if event.warhead() != reflect_id {
-                        if let Ok(wh) = TypeRef::warhead(HEX_REFLECT_WH) {
-                            let reflect = ((dmg / 4).clamp(4, 250)) as i32;
-                            let _ = Action::damage(attacker, reflect, wh);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // P07: Berserker Blood — empower unit below 50% HP.
     if !has(mask, id::P07_BERSERKER_BLOOD) {
         return;
     }
@@ -701,34 +890,114 @@ pub fn on_take_damage_berserk(event: TakeDamageEvent) {
 
 // ------------------------------------------------------- Synchronous decides
 
-/// P03 (Second Wind) lethal-hit intercept.
+/// Synchronous `TakeDamage` decisions:
+/// - Attacker-side: `G10_GIANT_SLAYER`, `G12_ARMOR_PIERCER`, crits (`S09`/`G12`/`P13`), `P13_THE_COLLECTOR` execute
+/// - Victim-side: `P03_SECOND_WIND` lethal-hit intercept (vehicles only)
 pub fn decide_take_damage(mut d: TakeDamageDecision) {
-    let dmg = d.previous();
-    if dmg <= 0 {
+    let orig_dmg = d.previous();
+    if orig_dmg <= 0 {
         return;
     }
+    let mut dmg = orig_dmg;
     let victim = d.victim();
-    let Ok(house) = victim.owner() else {
+    let Ok(victim_house) = victim.owner() else {
         return;
     };
-    let mask = state::house_mask(house);
-    if !has(mask, id::P03_SECOND_WIND) {
-        return;
+    let victim_cat = object_category(victim);
+    let victim_strength = get(victim, Prop::Strength).unwrap_or(0);
+    let victim_hp = get(victim, Prop::Health).unwrap_or(0);
+
+    // 1. Attacker-side damage augments (ignore self-damage and friendly fire).
+    let mut collector_exec: Option<(House, Cell)> = None;
+    let attacker = d.attacker();
+    if !attacker.is_none() {
+        if let Ok(att_house) = attacker.owner() {
+            if att_house != victim_house {
+                let att_mask = state::house_mask(att_house);
+                if att_mask != 0 {
+                    // G10: Giant Slayer — infantry & light vehicles (<450 HP) deal +35% vs heavy units (>=450 HP).
+                    if has(att_mask, id::G10_GIANT_SLAYER)
+                        && victim_cat != Some(Category::Building)
+                        && victim_strength >= 450
+                    {
+                        let att_cat = object_category(attacker);
+                        let att_str = get(attacker, Prop::Strength).unwrap_or(999);
+                        if matches!(att_cat, Some(Category::Infantry))
+                            || (att_cat == Some(Category::Vehicle) && att_str < 450)
+                        {
+                            dmg = (dmg * 135) / 100;
+                        }
+                    }
+
+                    // G12: Armor Piercer — +20% bonus damage vs buildings and heavy units (>=400 HP).
+                    if has(att_mask, id::G12_ARMOR_PIERCER)
+                        && (victim_cat == Some(Category::Building) || victim_strength >= 400)
+                    {
+                        dmg = (dmg * 120) / 100;
+                    }
+
+                    // Crits: S09 (+20%, 1.5x), G12 (+15%, 1.5x), P13 (+30%, 1.75x).
+                    let mut crit_chance = 0i32;
+                    if has(att_mask, id::S09_JEWELED_ROUNDS) {
+                        crit_chance += 20;
+                    }
+                    if has(att_mask, id::G12_ARMOR_PIERCER) {
+                        crit_chance += 15;
+                    }
+                    if has(att_mask, id::P13_THE_COLLECTOR) {
+                        crit_chance += 30;
+                    }
+                    if crit_chance > 0 && random(0, 99) < crit_chance.min(65) {
+                        let mult = if has(att_mask, id::P13_THE_COLLECTOR) {
+                            175
+                        } else {
+                            150
+                        };
+                        dmg = (dmg * mult) / 100;
+                    }
+
+                    // P13: Collector Execute — execute non-building enemies left under 15% HP for $150.
+                    if has(att_mask, id::P13_THE_COLLECTOR)
+                        && victim_cat != Some(Category::Building)
+                        && victim_strength > 0
+                        && victim_hp > 0
+                        && dmg < victim_hp
+                        && (victim_hp - dmg) * 100 < victim_strength * 15
+                    {
+                        dmg = victim_hp + 10;
+                        let cell = get(victim, Prop::Cell).map(Cell).unwrap_or(Cell(NO_HANDLE));
+                        collector_exec = Some((att_house, cell));
+                    }
+                }
+            }
+        }
     }
-    let Ok(hp) = get(victim, Prop::Health) else {
-        return;
-    };
-    if dmg < hp {
-        return;
+
+    // 2. Victim-side P03 (Second Wind) for vehicles.
+    let victim_mask = state::house_mask(victim_house);
+    if victim_cat == Some(Category::Vehicle)
+        && has(victim_mask, id::P03_SECOND_WIND)
+        && victim_hp > 0
+        && dmg >= victim_hp
+    {
+        if state::second_wind_contains(victim) {
+            d.set_result((victim_hp - 1).max(0));
+            return;
+        }
+        if SECOND_WIND_USED.get(victim) == Ok(0) {
+            d.set_result((victim_hp - 1).max(0));
+            state::queue_second_wind(victim);
+            return;
+        }
     }
-    // Already queued this frame (multi-hit burst) or unused so far: clamp to 1 HP!
-    if state::second_wind_contains(victim) {
-        d.set_result((hp - 1).max(0));
-        return;
+
+    // Only grant Collector execute bounty when the hit actually kills (not saved by Second Wind).
+    if let Some((att_house, cell)) = collector_exec {
+        state::queue_collector_exec(att_house, cell);
     }
-    if SECOND_WIND_USED.get(victim) == Ok(0) {
-        d.set_result((hp - 1).max(0));
-        state::queue_second_wind(victim);
+
+    if dmg != orig_dmg {
+        d.set_result(dmg);
     }
 }
 
@@ -775,8 +1044,8 @@ pub fn decide_fire(mut d: FireDecision) {
     }
 }
 
-/// Drains queued Second Wind activations right away (runs every frame when non-empty).
-pub fn flush_second_wind() {
+/// Drains queued Second Wind (P03) and Collector execute (P13) activations right away.
+pub fn flush_same_frame() {
     state::drain_second_wind(|unit| {
         if SECOND_WIND_USED.get(unit) != Ok(0) {
             return;
@@ -813,6 +1082,15 @@ pub fn flush_second_wind() {
         );
         if let Some(anim) = first_anim(&["IRONFX", "CHRONOAR", "TWLT036"]) {
             let _ = Action::spawn_anim(unit, anim);
+        }
+    });
+
+    state::drain_collector_exec(|house, cell| {
+        let _ = Action::add_money(house, 150);
+        if !cell.is_none() {
+            if let Some(anim) = first_anim(&["TWLT036", "S_BANG48"]) {
+                let _ = Action::spawn_anim(cell, anim);
+            }
         }
     });
 }
@@ -861,6 +1139,19 @@ pub fn tick_periodic(now: i32) {
         if has(mask, id::S04_IRON_BASTION) && now - slot.last_building_heal.load(Relaxed) >= 75 {
             slot.last_building_heal.store(now, Relaxed);
             heal_buildings(house);
+        }
+
+        // S11: Field Repair — heal damaged vehicles 3% every 5s (75 frames).
+        if has(mask, id::S11_FIELD_REPAIR) && now - slot.last_vehicle_heal.load(Relaxed) >= 75 {
+            slot.last_vehicle_heal.store(now, Relaxed);
+            heal_vehicles(house);
+        }
+
+        // P14: Secret Protocol — expire temporary IgnorePrerequisites after 45s.
+        let until = slot.ignore_prereq_until.load(Relaxed);
+        if until > 0 && now >= until {
+            slot.ignore_prereq_until.store(0, Relaxed);
+            let _ = set(house, Prop::IgnorePrerequisites, 0);
         }
 
         // G06: Recharge free Iron Curtain every 3 min (2700 frames).
@@ -1249,12 +1540,45 @@ fn object_category(obj: Techno) -> Option<Category> {
     }
 }
 
+fn mark_free_unit(unit: Techno) {
+    let _ = FREE_UNIT.set(unit, 1);
+}
+
+fn is_non_combat_utility_vehicle(obj: Techno) -> bool {
+    let Ok(ty_raw) = get(obj, Prop::Type) else {
+        return false;
+    };
+    let ty = TypeRef(ty_raw);
+    let mut name_buf = [0u8; 64];
+    let Ok(ty_name) = vera20k_sdk::name_of(NameKind::TechnoType, ty.id(), &mut name_buf) else {
+        return false;
+    };
+    let mut val_buf = [0u8; 32];
+    for key in ["Harvester", "ResourceGatherer", "DeploysInto"] {
+        if let Ok(v) = Rules::get(ty_name, key, &mut val_buf) {
+            let trimmed = v.trim_ascii();
+            if key == "DeploysInto" {
+                if !trimmed.is_empty() {
+                    return true;
+                }
+            } else if matches!(trimmed.as_bytes().first(), Some(b'y' | b'Y' | b't' | b'T' | b'1')) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn promote_existing_units(house: House, limit: usize) {
     let mut buf = [0i64; 64];
     let mut promoted = 0usize;
     let mut after = 0;
     while promoted < limit {
-        let Ok((n, next)) = Find::objects().owned_by(house).page(&mut buf, after) else {
+        let Ok((n, next)) = Find::objects()
+            .owned_by(house)
+            .where_prop(Prop::OnMap, Op::Eq, 1)
+            .page(&mut buf, after)
+        else {
             break;
         };
         for &raw in &buf[..n] {
@@ -1268,6 +1592,9 @@ fn promote_existing_units(house: House, limit: usize) {
             if cat == Category::Building {
                 continue;
             }
+            if cat == Category::Vehicle && is_non_combat_utility_vehicle(obj) {
+                continue;
+            }
             let rank = get(obj, Prop::Rank).unwrap_or(0);
             if rank < 2 && set(obj, Prop::Rank, rank + 1).is_ok() {
                 promoted += 1;
@@ -1277,6 +1604,149 @@ fn promote_existing_units(house: House, limit: usize) {
             break;
         }
         after = next;
+    }
+}
+
+fn heal_vehicles(house: House) {
+    let mut buf = [0i64; 64];
+    let mut after = 0;
+    for _ in 0..4 {
+        let Ok((n, next)) = Find::objects()
+            .owned_by(house)
+            .where_prop(Prop::Category, Op::Eq, Category::Vehicle as i64)
+            .where_prop(Prop::OnMap, Op::Eq, 1)
+            .where_prop(Prop::HealthPercent, Op::Lt, 100)
+            .page(&mut buf, after)
+        else {
+            break;
+        };
+        for &raw in &buf[..n] {
+            let v = Techno(raw);
+            if let Ok(strength) = get(v, Prop::Strength) {
+                let amount = ((strength * 3) / 100).max(10) as i32;
+                let _ = Action::heal(v, amount);
+            }
+        }
+        if next == 0 {
+            break;
+        }
+        after = next;
+    }
+}
+
+fn spawn_air_supremacy(slot: &HouseSlot) {
+    let house = slot.house();
+    let mask = slot.mask();
+    let mut spawned = 0u8;
+    let mut last_cell = Cell(NO_HANDLE);
+
+    match slot.side() {
+        Side::Allied => {
+            let has_pad = ["GAAIRC", "AMRADR"].iter().any(|name| {
+                TypeRef::techno_type(name)
+                    .ok()
+                    .is_some_and(|ty| house_owns_type(house, ty))
+            });
+            if has_pad {
+                if let Some(ty) = first_techno(&["BEAG", "ORCA"]) {
+                    if let Some((unit, cell)) = spawn_unit_for_house(house, ty, false) {
+                        mark_free_unit(unit);
+                        let _ = set(unit, Prop::Rank, 1);
+                        apply_passive_modifiers(unit, Category::Aircraft, mask);
+                        spawned += 1;
+                        last_cell = cell;
+                    }
+                }
+            }
+            if spawned == 0 {
+                if let Some(ty) = first_techno(&["JUMPJET", "E1"]) {
+                    for _ in 0..2 {
+                        if let Some((unit, cell)) = spawn_unit_for_house(house, ty, false) {
+                            mark_free_unit(unit);
+                            let _ = set(unit, Prop::Rank, 1);
+                            apply_passive_modifiers(unit, Category::Infantry, mask);
+                            spawned += 1;
+                            last_cell = cell;
+                        }
+                    }
+                }
+            }
+        }
+        Side::Soviet => {
+            if let Some(ty) = first_techno(&["SCHP", "ZEP"]) {
+                if let Some((unit, cell)) = spawn_unit_for_house(house, ty, false) {
+                    mark_free_unit(unit);
+                    let _ = set(unit, Prop::Rank, 1);
+                    let ucat = object_category(unit).unwrap_or(Category::Aircraft);
+                    apply_passive_modifiers(unit, ucat, mask);
+                    spawned += 1;
+                    last_cell = cell;
+                }
+            }
+        }
+        Side::Yuri => {
+            if let Some(ty) = first_techno(&["DISK", "SCHP"]) {
+                if let Some((unit, cell)) = spawn_unit_for_house(house, ty, false) {
+                    mark_free_unit(unit);
+                    let _ = set(unit, Prop::Rank, 1);
+                    apply_passive_modifiers(unit, Category::Aircraft, mask);
+                    spawned += 1;
+                    last_cell = cell;
+                }
+            }
+        }
+    }
+    if spawned > 0 {
+        notify_spawn(slot, id::G09_AIR_SUPREMACY, spawned, last_cell);
+    }
+}
+
+fn spawn_secret_protocol(slot: &HouseSlot) {
+    let house = slot.house();
+    let mask = slot.mask();
+    let roster = match slot.side() {
+        Side::Allied => [
+            first_techno(&["APOC", "HTNK"]),
+            first_techno(&["TTNK", "HTNK"]),
+        ],
+        Side::Soviet => [
+            first_techno(&["SREF", "MTNK"]),
+            first_techno(&["MGTK", "SREF"]),
+        ],
+        Side::Yuri => [
+            first_techno(&["APOC", "HTNK"]),
+            first_techno(&["SREF", "MTNK"]),
+        ],
+    };
+    let anim = first_anim(&["WARPOUT", "CHRONOAR", "TWLT070"]);
+    let mut spawned = 0u8;
+    let mut last_cell = Cell(NO_HANDLE);
+    for ty_opt in roster {
+        let Some(ty) = ty_opt else {
+            continue;
+        };
+        if let Some((tank, cell)) = spawn_unit_for_house(house, ty, false) {
+            mark_free_unit(tank);
+            let _ = set(tank, Prop::Rank, 2);
+            apply_passive_modifiers(tank, Category::Vehicle, mask);
+            let _ = Modifier::new(
+                tank,
+                Prop::TintColor,
+                ModifierOp::Override,
+                0x60FFAA,
+                90,
+                0,
+                GRP_PICK_FLASH,
+            );
+            if let Some(a) = anim {
+                let _ = Action::spawn_anim(tank, a);
+            }
+            spawned += 1;
+            last_cell = cell;
+        }
+    }
+    if spawned > 0 {
+        notify_spawn(slot, id::P14_SECRET_PROTOCOL, spawned, last_cell);
     }
 }
 
@@ -1317,6 +1787,7 @@ fn spawn_elite_paradrop(slot: &HouseSlot) {
     let mut last_cell = Cell(NO_HANDLE);
     for _ in 0..5 {
         if let Some((unit, cell)) = spawn_unit_for_house(house, inf_ty, false) {
+            mark_free_unit(unit);
             let _ = set(unit, Prop::Rank, 2);
             apply_passive_modifiers(unit, Category::Infantry, mask);
             if let Some(a) = anim {
@@ -1343,6 +1814,7 @@ fn spawn_chrono_vanguard(slot: &HouseSlot) {
             continue;
         };
         if let Some((tank, cell)) = spawn_unit_for_house(house, tank_ty, true) {
+            mark_free_unit(tank);
             let _ = set(tank, Prop::Rank, 2);
             apply_passive_modifiers(tank, Category::Vehicle, mask);
             // Bright cyan chrono arrival highlight so the player spots them immediately.

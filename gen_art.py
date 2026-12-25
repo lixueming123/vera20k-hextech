@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
-"""Generate LoL Arena / TFT-inspired Hextech Augment UI assets (32-bit RGBA PNG).
+"""Generate authentic LoL Arena / ARAM Mayhem-inspired Hextech Augment UI assets (32-bit RGBA PNG).
 
-Rendered at 2x supersampling and Lanczos-downsampled for crisp bevels,
-iridescent borders, glowing medallions and multi-state buttons.
+Features:
+- Whole-card clickable 4-state LoL portrait cards (normal / hover / pressed / disabled)
+  for Silver, Gold, and Prismatic tiers (translucent glass lower panel, ornate crown & filigree)
+- Per-card Hextech Dice reroll buttons (with drawn isometric Hextech die icon)
+- 12 distinct 2x-supersampled archetype emblems (card / HUD / Intel sizes)
+- Pointy-top hexagonal LoL Hextech rune slots (supporting up to 4 augment slots)
+- Outputs directly to both `VERA20k/Mods/Hextech/` and repo `mod/`
 """
 
 from __future__ import annotations
@@ -11,8 +16,10 @@ import math
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFilter
 
-OUT_DIR = Path(__file__).resolve().parent.parent.parent / "Mods" / "Hextech"
-PREVIEW_PATH = Path(__file__).resolve().parent / "ui_preview.png"
+SCRIPT_DIR = Path(__file__).resolve().parent
+DIST_DIR = SCRIPT_DIR / "mod"
+MOD_DIR = SCRIPT_DIR.parent.parent / "Mods" / "Hextech"
+PREVIEW_PATH = SCRIPT_DIR / "ui_preview.png"
 
 SS = 2
 
@@ -31,6 +38,10 @@ def lerp_rgb(c0: tuple[int, int, int], c1: tuple[int, int, int], t: float) -> tu
         int(lerp(c0[1], c1[1], t)),
         int(lerp(c0[2], c1[2], t)),
     )
+
+
+def scale_rgb(c: tuple[int, int, int], m: float) -> tuple[int, int, int]:
+    return tuple(max(0, min(255, int(v * m))) for v in c)  # type: ignore[return-value]
 
 
 def sample_gradient(stops: list[tuple[float, tuple[int, int, int]]], t: float) -> tuple[int, int, int]:
@@ -57,10 +68,19 @@ def octagon_points(x0: float, y0: float, x1: float, y1: float, cut: float) -> li
     ]
 
 
+def hex_points(cx: float, cy: float, r: float) -> list[tuple[float, float]]:
+    """Pointy-top regular hexagon (authentic LoL Hextech rune slot silhouette)."""
+    pts = []
+    for k in range(6):
+        ang = math.radians(k * 60 - 90)
+        pts.append((cx + math.cos(ang) * r, cy + math.sin(ang) * r))
+    return pts
+
+
 def lol_card_silhouette(x0: float, y0: float, x1: float, y1: float, cut: float, peak: float) -> list[tuple[float, float]]:
-    """LoL Arena / TFT Hextech portrait card silhouette with a pointed top crown."""
+    """LoL Arena / ARAM Mayhem Hextech portrait card silhouette with pointed top crown."""
     cx = (x0 + x1) * 0.5
-    crown_half = s(44)
+    crown_half = s(48)
     return [
         (x0 + cut, y0 + peak),
         (cx - crown_half, y0 + peak),
@@ -160,8 +180,8 @@ def add_starburst(
     layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(layer)
     for k in range(rays):
-        a0 = math.radians(k * (360.0 / rays) - 5.5)
-        a1 = math.radians(k * (360.0 / rays) + 5.5)
+        a0 = math.radians(k * (360.0 / rays) - 5.2)
+        a1 = math.radians(k * (360.0 / rays) + 5.2)
         pts = [
             (cx, cy),
             (cx + math.cos(a0) * radius, cy + math.sin(a0) * radius),
@@ -174,15 +194,15 @@ def add_starburst(
     base.alpha_composite(clipped)
 
 
-def add_holo_sheen(base: Image.Image, mask: Image.Image) -> None:
+def add_holo_sheen(base: Image.Image, mask: Image.Image, boost: float = 1.0) -> None:
     """Subtle LoL Prismatic holographic diagonal crystal light bands."""
     w, h = base.size
     layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(layer)
     bands = [
-        ((-s(40), s(110), s(180), -s(20)), (96, 245, 255, 32), int(s(22))),
-        ((s(20), s(280), s(260), s(70)), (255, 118, 212, 26), int(s(26))),
-        ((s(80), s(360), s(290), s(170)), (150, 128, 255, 28), int(s(20))),
+        ((-s(40), s(110), s(190), -s(20)), (96, 245, 255, min(255, int(36 * boost))), int(s(22))),
+        ((s(15), s(285), s(265), s(68)), (255, 118, 214, min(255, int(30 * boost))), int(s(26))),
+        ((s(78), s(360), s(295), s(165)), (150, 128, 255, min(255, int(32 * boost))), int(s(20))),
     ]
     for (x0, y0, x1, y1), col, width in bands:
         draw.line([(x0, y0), (x1, y1)], fill=col, width=width)
@@ -192,183 +212,282 @@ def add_holo_sheen(base: Image.Image, mask: Image.Image) -> None:
     base.alpha_composite(clipped)
 
 
+def save_png(img: Image.Image, name: str) -> Image.Image:
+    DIST_DIR.mkdir(parents=True, exist_ok=True)
+    img.save(DIST_DIR / name, format="PNG", optimize=True)
+    if MOD_DIR.exists():
+        img.save(MOD_DIR / name, format="PNG", optimize=True)
+    return img
+
+
 def save_downsampled(img: Image.Image, name: str) -> Image.Image:
     w, h = img.size
     out = img.resize((w // SS, h // SS), Image.Resampling.LANCZOS)
-    out.save(OUT_DIR / name, format="PNG", optimize=True)
-    return out
+    return save_png(out, name)
 
 
 # ------------------------------------------------------------ Floating LoL Header
 
 def build_header() -> Image.Image:
-    W, H = 560, 48
+    W, H = 600, 52
     w, h = W * SS, H * SS
     canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     cx, cy = w * 0.5, h * 0.5
 
-    # Tapered horizontal dark-navy banner with soft edge fade
     px = canvas.load()
-    for y in range(int(s(4)), h - int(s(4))):
+    for y in range(int(s(5)), h - int(s(5))):
         for x in range(w):
             dx = abs(x - cx) / (w * 0.5)
-            fade = max(0.0, 1.0 - max(0.0, (dx - 0.55) / 0.45))
-            a = int(205 * (fade ** 1.4))
+            fade = max(0.0, 1.0 - max(0.0, (dx - 0.52) / 0.48))
+            a = int(218 * (fade ** 1.35))
             if a > 0:
-                px[x, y] = (8, 14, 24, a)
+                px[x, y] = (7, 13, 24, a)
+
+    add_radial_glow(canvas, cx, cy, w * 0.34, h * 0.55, (218, 174, 88), 38, power=2.0)
 
     draw = ImageDraw.Draw(canvas)
-    # LoL Hextech gold-bronze top & bottom accent hairlines + center diamond
-    gold = (218, 178, 98, 225)
-    soft = (200, 162, 92, 110)
-    draw.line([(s(48), s(4)), (w - s(48), s(4))], fill=soft, width=int(s(1.2)))
-    draw.line([(cx - s(130), s(4)), (cx + s(130), s(4))], fill=gold, width=int(s(2)))
-    draw.line([(s(28), h - s(4)), (w - s(28), h - s(4))], fill=soft, width=int(s(1.4)))
-    draw.line([(cx - s(160), h - s(4)), (cx + s(160), h - s(4))], fill=gold, width=int(s(2.2)))
+    gold = (232, 192, 108, 240)
+    soft = (196, 158, 86, 118)
+    draw.line([(s(46), s(5)), (w - s(46), s(5))], fill=soft, width=int(s(1.2)))
+    draw.line([(cx - s(165), s(5)), (cx + s(165), s(5))], fill=gold, width=int(s(2.1)))
+    draw.line([(s(26), h - s(5)), (w - s(26), h - s(5))], fill=soft, width=int(s(1.4)))
+    draw.line([(cx - s(195), h - s(5)), (cx + s(195), h - s(5))], fill=gold, width=int(s(2.3)))
 
-    # Center diamond jewel on bottom rule
-    dy = h - s(4)
-    draw.polygon(
-        [(cx, dy - s(4.5)), (cx + s(6), dy), (cx, dy + s(4.5)), (cx - s(6), dy)],
-        fill=(255, 232, 165, 245),
-        outline=(150, 110, 42, 235),
-    )
+    # Top and bottom center Hextech crest diamonds
+    for dy, sz in [(s(5), 4.0), (h - s(5), 5.2)]:
+        draw.polygon(
+            [(cx, dy - s(sz)), (cx + s(sz * 1.3), dy), (cx, dy + s(sz)), (cx - s(sz * 1.3), dy)],
+            fill=(255, 238, 178, 250),
+            outline=(135, 96, 34, 240),
+        )
     return save_downsampled(canvas, "hex_header.png")
 
 
-# ------------------------------------------------------------ LoL Hextech Card
+# ---------------------------------------------------- Whole-Card 4-State LoL Cards
 
-def build_lol_card(
-    name: str,
+def build_lol_card_states(
+    base_name: str,
     border_stops: list[tuple[float, tuple[int, int, int]]],
     body_stops: list[tuple[float, tuple[int, int, int, int]]],
     glow_color: tuple[int, int, int],
     ring_color: tuple[int, int, int, int],
     jewel_color: tuple[int, int, int, int],
     prismatic: bool = False,
-) -> Image.Image:
+) -> dict[str, Image.Image]:
+    """Builds normal / .hover / .pressed / .disabled states for a clickable LoL card button."""
     W, H = 256, 356
     w, h = W * SS, H * SS
     pad = int(s(10))
     cut = s(14)
-    peak = s(12)
+    peak = s(13)
 
-    canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    states = [
+        ("", 1.0, 1.0, 1.0),
+        (".hover", 1.18, 1.38, 1.55),
+        (".pressed", 0.84, 0.92, 0.90),
+        (".disabled", 0.52, 0.45, 0.35),
+    ]
+    results: dict[str, Image.Image] = {}
 
     outer_pts = lol_card_silhouette(pad, pad, w - pad, h - pad, cut, peak)
     inner_pts = lol_card_silhouette(
-        pad + s(3.8), pad + s(3.8), w - pad - s(3.8), h - pad - s(3.8), cut - s(1.8), peak - s(0.8)
+        pad + s(4.0), pad + s(4.0), w - pad - s(4.0), h - pad - s(4.0), cut - s(1.8), peak - s(0.9)
     )
 
-    # 1. Soft luminous outer sheen glow (like LoL augmentcard_sheenglow_*.png)
-    aura_mask = Image.new("L", (w, h), 0)
-    ImageDraw.Draw(aura_mask).polygon(outer_pts, fill=255)
-    aura = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    aura.paste((*glow_color, 138 if prismatic else 92), (0, 0), aura_mask.filter(ImageFilter.GaussianBlur(s(7))))
-    canvas.alpha_composite(aura)
+    for suffix, body_mul, border_mul, glow_mul in states:
+        canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        is_hover = suffix == ".hover"
+        is_disabled = suffix == ".disabled"
 
-    # Subtle dark drop shadow right behind frame for crisp separation over bright map terrain
-    shadow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    shadow.paste((0, 0, 0, 185), (0, int(s(3))), aura_mask.filter(ImageFilter.GaussianBlur(s(4))))
-    canvas.alpha_composite(shadow)
+        adj_glow = scale_rgb(glow_color, glow_mul) if not is_disabled else (95, 102, 114)
+        adj_border = [
+            (t, scale_rgb(c, border_mul) if not is_disabled else (102, 108, 118))
+            for t, c in border_stops
+        ]
+        adj_body = []
+        for t, (r, g, b, a) in body_stops:
+            if is_disabled:
+                gval = int((r + g + b) / 3 * 0.6)
+                adj_body.append((t, (gval, gval, gval, int(a * 0.82))))
+            else:
+                nr, ng, nb = scale_rgb((r, g, b), body_mul)
+                adj_body.append((t, (nr, ng, nb, a)))
 
-    # 2. Rich jewel-toned card body
-    body_mask = Image.new("L", (w, h), 0)
-    ImageDraw.Draw(body_mask).polygon(inner_pts, fill=255)
-    body_grad = make_vertical_gradient(w, h, body_stops)
-    body = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    body.paste(body_grad, (0, 0), body_mask)
-    canvas.alpha_composite(body)
+        # 1. Outer luminous LoL sheen glow (intensified dramatically on hover!)
+        aura_mask = Image.new("L", (w, h), 0)
+        ImageDraw.Draw(aura_mask).polygon(outer_pts, fill=255)
+        aura = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        aura_alpha = int((155 if prismatic else 108) * (1.42 if is_hover else (0.35 if is_disabled else 1.0)))
+        aura.paste(
+            (*adj_glow, min(235, aura_alpha)),
+            (0, 0),
+            aura_mask.filter(ImageFilter.GaussianBlur(s(9 if is_hover else 6.5))),
+        )
+        canvas.alpha_composite(aura)
 
-    # 3. Medallion spotlight & sunburst inside card body (centered at y = 84px)
-    mcx, mcy = w * 0.5, s(84)
-    add_starburst(canvas, body_mask, mcx, mcy, s(128), glow_color, 44 if prismatic else 34, rays=12)
-    add_radial_glow(canvas, mcx, mcy, s(106), s(94), glow_color, 118 if prismatic else 90, power=1.9)
-    if prismatic:
-        add_radial_glow(canvas, mcx - s(36), mcy - s(16), s(74), s(64), (78, 245, 255), 72, power=2.0)
-        add_radial_glow(canvas, mcx + s(38), mcy + s(12), s(74), s(64), (255, 92, 205), 68, power=2.0)
-        add_holo_sheen(canvas, body_mask)
+        # Crisp separation drop shadow
+        shadow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        shadow.paste((0, 0, 0, 195), (0, int(s(3))), aura_mask.filter(ImageFilter.GaussianBlur(s(4))))
+        canvas.alpha_composite(shadow)
 
-    # 4. Ornate circular LoL medallion frame behind the icon
-    draw = ImageDraw.Draw(canvas)
-    for r, col, wid in [
-        (s(43), (*glow_color, 78), int(s(1.2))),
-        (s(38), ring_color, int(s(2.4))),
-        (s(33), (*glow_color, 125), int(s(1.2))),
-    ]:
-        draw.ellipse([mcx - r, mcy - r, mcx + r, mcy + r], outline=col, width=wid)
-    # Dark circular core under emblem so icon pops crisply
-    cr = s(31.5)
-    draw.ellipse([mcx - cr, mcy - cr, mcx + cr, mcy + cr], fill=(8, 12, 22, 215))
-    # 4 cardinal filigree diamonds on medallion ring
-    for ang in (0, 90, 180, 270):
-        rad = math.radians(ang)
-        px = mcx + math.cos(rad) * s(38.5)
-        py = mcy + math.sin(rad) * s(38.5)
-        d = s(3.8)
-        draw.polygon([(px, py - d), (px + d, py), (px, py + d), (px - d, py)], fill=jewel_color)
+        # 2. Rich jewel-toned LoL card body (seamless top-to-bottom glass gradient, no harsh black box)
+        body_mask = Image.new("L", (w, h), 0)
+        ImageDraw.Draw(body_mask).polygon(inner_pts, fill=255)
+        body_grad = make_vertical_gradient(w, h, adj_body)
+        body = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        body.paste(body_grad, (0, 0), body_mask)
+        canvas.alpha_composite(body)
 
-    # 5. LoL ornate horizontal divider below title (y = 178px)
-    div_y = s(178)
-    draw.line([(pad + s(24), div_y), (w - pad - s(24), div_y)], fill=(*glow_color, 145), width=int(s(1.2)))
-    draw.line([(w * 0.5 - s(52), div_y), (w * 0.5 + s(52), div_y)], fill=ring_color, width=int(s(1.8)))
-    # Center filigree diamond jewel
-    draw.polygon(
-        [
-            (w * 0.5, div_y - s(5.5)),
-            (w * 0.5 + s(7), div_y),
-            (w * 0.5, div_y + s(5.5)),
-            (w * 0.5 - s(7), div_y),
-        ],
-        fill=jewel_color,
-        outline=(20, 16, 12, 220),
-    )
+        # 3. Medallion spotlight & sunburst (centered at y = 92px)
+        mcx, mcy = w * 0.5, s(92)
+        ray_alpha = int((46 if prismatic else 36) * (1.45 if is_hover else (0.4 if is_disabled else 1.0)))
+        add_starburst(canvas, body_mask, mcx, mcy, s(142), adj_glow, min(115, ray_alpha), rays=14)
+        add_radial_glow(
+            canvas,
+            mcx,
+            mcy,
+            s(112),
+            s(98),
+            adj_glow,
+            min(185, int((122 if prismatic else 96) * (1.32 if is_hover else 1.0))),
+            power=1.85,
+        )
+        if prismatic and not is_disabled:
+            add_radial_glow(canvas, mcx - s(38), mcy - s(16), s(78), s(68), (78, 245, 255), 80 if is_hover else 66, power=2.0)
+            add_radial_glow(canvas, mcx + s(40), mcy + s(14), s(78), s(68), (255, 92, 205), 76 if is_hover else 62, power=2.0)
+            add_holo_sheen(canvas, body_mask, boost=1.35 if is_hover else 1.0)
 
-    # 6. Subtle recessed lore/description well (y = 210..278px)
-    well = octagon_points(pad + s(16), s(212), w - pad - s(16), s(278), s(6))
-    draw.polygon(well, fill=(4, 7, 14, 118), outline=(*glow_color, 55), width=int(s(1)))
+        # Hover bottom energy flare
+        if is_hover:
+            add_radial_glow(canvas, w * 0.5, h - s(34), s(112), s(44), adj_glow, 92, power=1.7)
 
-    # 7. Sculpted metallic gradient outer border
-    ring_mask = Image.new("L", (w, h), 0)
-    rdraw = ImageDraw.Draw(ring_mask)
-    rdraw.polygon(outer_pts, fill=255)
-    rdraw.polygon(inner_pts, fill=0)
-    bgrad = make_diagonal_gradient(w, h, border_stops, alpha=250)
-    border_img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    border_img.paste(bgrad, (0, 0), ring_mask)
-    canvas.alpha_composite(border_img)
+        # 4. Ornate circular LoL medallion ring (bigger, crisper, glowing)
+        draw = ImageDraw.Draw(canvas)
+        ring_col = (
+            (*scale_rgb(ring_color[:3], 1.18 if is_hover else 1.0), ring_color[3])
+            if not is_disabled
+            else (122, 128, 138, 180)
+        )
+        jewel_col = (
+            (*scale_rgb(jewel_color[:3], 1.12 if is_hover else 1.0), jewel_color[3])
+            if not is_disabled
+            else (140, 146, 156, 200)
+        )
 
-    # 8. Inner filigree trim + top crown jewel + bottom crest clasp
-    draw = ImageDraw.Draw(canvas)
-    filigree_pts = lol_card_silhouette(
-        pad + s(7.5), pad + s(7.5), w - pad - s(7.5), h - pad - s(7.5), cut - s(3.5), peak - s(1.8)
-    )
-    draw.polygon(filigree_pts, outline=(*glow_color, 85), width=int(s(1.1)))
+        # Subtle outer halo arc + double sculpted ring
+        for r, col, wid in [
+            (s(49), (*adj_glow, 115 if is_hover else 72), int(s(1.3))),
+            (s(43), ring_col, int(s(2.7 if is_hover else 2.3))),
+            (s(37.5), (*adj_glow, 145 if is_hover else 108), int(s(1.2))),
+        ]:
+            draw.ellipse([mcx - r, mcy - r, mcx + r, mcy + r], outline=col, width=wid)
+        cr = s(36)
+        draw.ellipse([mcx - cr, mcy - cr, mcx + cr, mcy + cr], fill=(7, 11, 20, 224))
+        # 4 cardinal filigree diamonds on medallion ring
+        for ang in (0, 90, 180, 270):
+            rad = math.radians(ang)
+            px_d = mcx + math.cos(rad) * s(43.5)
+            py_d = mcy + math.sin(rad) * s(43.5)
+            d = s(4.2)
+            draw.polygon([(px_d, py_d - d), (px_d + d, py_d), (px_d, py_d + d), (px_d - d, py_d)], fill=jewel_col)
 
-    # Top crown diamond gem
-    cy_gem = pad + s(7.5)
-    draw.polygon(
-        [
-            (w * 0.5, cy_gem - s(6.5)),
-            (w * 0.5 + s(8.5), cy_gem),
-            (w * 0.5, cy_gem + s(6.5)),
-            (w * 0.5 - s(8.5), cy_gem),
-        ],
-        fill=jewel_color,
-        outline=(15, 20, 30, 230),
-    )
+        # 5. LoL ornate filigree divider below title (y = 196px)
+        div_y = s(196)
+        draw.line([(pad + s(24), div_y), (w - pad - s(24), div_y)], fill=(*adj_glow, 165 if is_hover else 125), width=int(s(1.2)))
+        draw.line([(w * 0.5 - s(56), div_y), (w * 0.5 + s(56), div_y)], fill=ring_col, width=int(s(1.9)))
+        draw.polygon(
+            [
+                (w * 0.5, div_y - s(5.5)),
+                (w * 0.5 + s(7.5), div_y),
+                (w * 0.5, div_y + s(5.5)),
+                (w * 0.5 - s(7.5), div_y),
+            ],
+            fill=jewel_col,
+            outline=(18, 16, 14, 225),
+        )
 
-    # Bottom forged clasp bar
-    by = h - pad - s(2)
-    draw.polygon(
-        [(w * 0.5 - s(34), by - s(3)), (w * 0.5 + s(34), by - s(3)), (w * 0.5 + s(26), by + s(2)), (w * 0.5 - s(26), by + s(2))],
-        fill=ring_color,
-    )
+        # 6. Soft translucent glass scrim behind description text (y = 208..296px) — no stark black box!
+        scrim = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        sdraw = ImageDraw.Draw(scrim)
+        scrim_pts = octagon_points(pad + s(16), s(212), w - pad - s(16), s(294), s(8))
+        sdraw.polygon(scrim_pts, fill=(5, 9, 18, 72))
+        canvas.alpha_composite(scrim)
 
-    return save_downsampled(canvas, name)
+        # Subtle bottom LoL keybind footer ribbon (y = 304..332px)
+        draw = ImageDraw.Draw(canvas)
+        foot_pts = octagon_points(pad + s(32), s(304), w - pad - s(32), s(331), s(6))
+        draw.polygon(
+            foot_pts,
+            fill=(*scale_rgb(adj_glow, 0.28), 165 if is_hover else 110),
+            outline=(*ring_col[:3], 220 if is_hover else 125),
+            width=int(s(1.4 if is_hover else 1.1)),
+        )
+
+        # 7. Sculpted metallic gradient outer border
+        ring_mask = Image.new("L", (w, h), 0)
+        rdraw = ImageDraw.Draw(ring_mask)
+        rdraw.polygon(outer_pts, fill=255)
+        rdraw.polygon(inner_pts, fill=0)
+        bgrad = make_diagonal_gradient(w, h, adj_border, alpha=254 if is_hover else 248)
+        border_img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        border_img.paste(bgrad, (0, 0), ring_mask)
+        canvas.alpha_composite(border_img)
+
+        # 8. Inner filigree trim + top crown gem + bottom forged clasp
+        draw = ImageDraw.Draw(canvas)
+        filigree_pts = lol_card_silhouette(
+            pad + s(7.5), pad + s(7.5), w - pad - s(7.5), h - pad - s(7.5), cut - s(3.5), peak - s(1.8)
+        )
+        draw.polygon(filigree_pts, outline=(*adj_glow, 155 if is_hover else 85), width=int(s(1.3 if is_hover else 1.0)))
+
+        # Top crown diamond gem
+        cy_gem = pad + s(8.0)
+        draw.polygon(
+            [
+                (w * 0.5, cy_gem - s(7.2)),
+                (w * 0.5 + s(9.5), cy_gem),
+                (w * 0.5, cy_gem + s(7.2)),
+                (w * 0.5 - s(9.5), cy_gem),
+            ],
+            fill=jewel_col,
+            outline=(14, 18, 28, 235),
+        )
+
+        # Bottom forged clasp bar
+        by = h - pad - s(2)
+        draw.polygon(
+            [
+                (w * 0.5 - s(38), by - s(3.2)),
+                (w * 0.5 + s(38), by - s(3.2)),
+                (w * 0.5 + s(28), by + s(2.2)),
+                (w * 0.5 - s(28), by + s(2.2)),
+            ],
+            fill=ring_col,
+        )
+
+        results[suffix] = save_downsampled(canvas, f"{base_name}{suffix}.png")
+    return results
 
 
 # ------------------------------------------------------------ Multi-state Buttons
+
+def draw_mini_dice(draw: ImageDraw.ImageDraw, cx: float, cy: float, r: float, col: tuple[int, int, int, int]) -> None:
+    """Draws a crisp isometric Hextech die icon on the left side of per-card reroll buttons."""
+    # Outer diamond/cube silhouette
+    pts = hex_points(cx, cy, r)
+    draw.polygon(pts, fill=(10, 28, 38, 230), outline=col, width=int(s(1.5)))
+    # Inner Y-edges giving 3D cube perspective
+    top = pts[0]
+    bot_l = pts[4]
+    bot_r = pts[2]
+    draw.line([(cx, cy), top], fill=col, width=int(s(1.1)))
+    draw.line([(cx, cy), bot_l], fill=col, width=int(s(1.1)))
+    draw.line([(cx, cy), bot_r], fill=col, width=int(s(1.1)))
+    # Glowing pips on faces
+    p = s(1.3)
+    for px_p, py_p in [(cx, cy - r * 0.48), (cx - r * 0.42, cy + r * 0.25), (cx + r * 0.42, cy + r * 0.25)]:
+        draw.ellipse([px_p - p, py_p - p, px_p + p, py_p + p], fill=(240, 254, 255, 250))
+
 
 def build_button_states(
     base_name: str,
@@ -378,12 +497,13 @@ def build_button_states(
     bot_rgb: tuple[int, int, int],
     border_rgb: tuple[int, int, int],
     cut_px: float = 7.0,
+    with_dice: bool = False,
 ) -> dict[str, Image.Image]:
     results = {}
     configs = [
-        ("", 1.0, 1.0, 238),
-        (".hover", 1.26, 1.32, 250),
-        (".pressed", 0.76, 0.88, 246),
+        ("", 1.0, 1.0, 240),
+        (".hover", 1.28, 1.34, 252),
+        (".pressed", 0.76, 0.88, 248),
         (".disabled", 0.45, 0.45, 145),
     ]
     for suffix, body_mul, border_mul, alpha in configs:
@@ -392,18 +512,15 @@ def build_button_states(
         cut = s(cut_px)
         canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
 
-        def scale_c(c: tuple[int, int, int], m: float) -> tuple[int, int, int]:
-            return tuple(max(0, min(255, int(v * m))) for v in c)  # type: ignore[return-value]
-
-        t_c = scale_c(top_rgb, body_mul)
-        b_c = scale_c(bot_rgb, body_mul)
-        br_c = scale_c(border_rgb, border_mul)
+        t_c = scale_rgb(top_rgb, body_mul)
+        b_c = scale_rgb(bot_rgb, body_mul)
+        br_c = scale_rgb(border_rgb, border_mul)
         if suffix == ".disabled":
             gt = int(sum(t_c) / 3)
             gb = int(sum(b_c) / 3)
             t_c = (gt, gt, gt)
             b_c = (gb, gb, gb)
-            br_c = (92, 98, 108)
+            br_c = (90, 96, 108)
 
         pts = octagon_points(pad, pad, w - pad, h - pad, cut)
         mask = Image.new("L", (w, h), 0)
@@ -415,101 +532,182 @@ def build_button_states(
         canvas.alpha_composite(body)
 
         if suffix == ".hover":
-            add_radial_glow(canvas, w * 0.5, h * 0.38, w * 0.48, h * 0.72, br_c, 88)
+            add_radial_glow(canvas, w * 0.5, h * 0.38, w * 0.48, h * 0.72, br_c, 92)
 
         draw = ImageDraw.Draw(canvas)
         draw.line(
             [(pad + cut, pad + s(2)), (w - pad - cut, pad + s(2))],
-            fill=(255, 255, 255, 105 if suffix != ".pressed" else 30),
+            fill=(255, 255, 255, 110 if suffix != ".pressed" else 30),
             width=int(s(1.2)),
         )
-        draw.polygon(pts, outline=(*br_c, 240 if suffix != ".disabled" else 125), width=int(s(2.0)))
-        # LoL Hextech side diamond studs
-        for sx in (pad + s(6.5), w - pad - s(6.5)):
+        draw.polygon(pts, outline=(*br_c, 242 if suffix != ".disabled" else 125), width=int(s(2.0)))
+
+        if with_dice:
+            draw_mini_dice(draw, pad + s(19), h * 0.5, s(9.5), (*br_c, 240 if suffix != ".disabled" else 135))
+            # Right balance diamond
+            sx = w - pad - s(10)
             sy = h * 0.5
-            d = s(3.0)
+            d = s(3.2)
             draw.polygon([(sx, sy - d), (sx + d, sy), (sx, sy + d), (sx - d, sy)], fill=(*br_c, 225))
+        else:
+            for sx in (pad + s(6.5), w - pad - s(6.5)):
+                sy = h * 0.5
+                d = s(3.0)
+                draw.polygon([(sx, sy - d), (sx + d, sy), (sx, sy + d), (sx - d, sy)], fill=(*br_c, 225))
 
         results[suffix] = save_downsampled(canvas, f"{base_name}{suffix}.png")
     return results
 
 
-# ------------------------------------------------------------ Archetype Emblems
+# ------------------------------------------------------------ 12 Archetype Emblems
 
 def build_emblem(name: str, primary: tuple[int, int, int], secondary: tuple[int, int, int], kind: str) -> Image.Image:
-    W, H = 52, 52
+    W, H = 60, 60
     w, h = W * SS, H * SS
     cx, cy = w * 0.5, h * 0.5
     canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    add_radial_glow(canvas, cx, cy, s(23), s(23), primary, 95)
+    add_radial_glow(canvas, cx, cy, s(26), s(26), primary, 105)
     draw = ImageDraw.Draw(canvas)
 
     if kind == "econ":
-        pts = [(cx, cy - s(17)), (cx + s(13), cy - s(3)), (cx, cy + s(17)), (cx - s(13), cy - s(3))]
-        draw.polygon(pts, fill=(*primary, 238), outline=(255, 250, 228, 250), width=int(s(1.8)))
-        inner = [(cx, cy - s(9.5)), (cx + s(6.5), cy - s(2)), (cx, cy + s(9.5)), (cx - s(6.5), cy - s(2))]
-        draw.polygon(inner, fill=(*secondary, 245))
-        draw.line([(cx, cy - s(17)), (cx, cy + s(17))], fill=(255, 255, 255, 175), width=int(s(1.2)))
+        pts = [(cx, cy - s(19)), (cx + s(14), cy - s(3)), (cx, cy + s(19)), (cx - s(14), cy - s(3))]
+        draw.polygon(pts, fill=(*primary, 240), outline=(255, 250, 228, 250), width=int(s(1.8)))
+        inner = [(cx, cy - s(10.5)), (cx + s(7), cy - s(2)), (cx, cy + s(10.5)), (cx - s(7), cy - s(2))]
+        draw.polygon(inner, fill=(*secondary, 248))
+        draw.line([(cx, cy - s(19)), (cx, cy + s(19))], fill=(255, 255, 255, 180), width=int(s(1.3)))
     elif kind == "offense":
-        r = s(15)
-        draw.ellipse([cx - r, cy - r, cx + r, cy + r], outline=(*primary, 240), width=int(s(2.4)))
+        r = s(17)
+        draw.ellipse([cx - r, cy - r, cx + r, cy + r], outline=(*primary, 242), width=int(s(2.4)))
         for ang in (0, 90, 180, 270):
             rad = math.radians(ang)
             draw.line(
-                [
-                    (cx + math.cos(rad) * s(11), cy + math.sin(rad) * s(11)),
-                    (cx + math.cos(rad) * s(20), cy + math.sin(rad) * s(20)),
-                ],
+                [(cx + math.cos(rad) * s(12), cy + math.sin(rad) * s(12)),
+                 (cx + math.cos(rad) * s(22), cy + math.sin(rad) * s(22))],
                 fill=(*secondary, 248),
-                width=int(s(2.4)),
+                width=int(s(2.5)),
             )
         bolt = [
-            (cx + s(2), cy - s(13)),
-            (cx - s(6.5), cy + s(1)),
-            (cx + s(1), cy + s(1)),
-            (cx - s(2), cy + s(13)),
-            (cx + s(7.5), cy - s(1)),
-            (cx, cy - s(1)),
+            (cx + s(2.5), cy - s(14.5)), (cx - s(7.5), cy + s(1)), (cx + s(1), cy + s(1)),
+            (cx - s(2.5), cy + s(14.5)), (cx + s(8.5), cy - s(1)), (cx, cy - s(1)),
         ]
-        draw.polygon(bolt, fill=(255, 248, 208, 250), outline=(*primary, 255))
+        draw.polygon(bolt, fill=(255, 248, 208, 252), outline=(*primary, 255))
     elif kind == "defense":
         shield = [
-            (cx, cy - s(17)),
-            (cx + s(15), cy - s(10.5)),
-            (cx + s(13), cy + s(5)),
-            (cx, cy + s(18)),
-            (cx - s(13), cy + s(5)),
-            (cx - s(15), cy - s(10.5)),
+            (cx, cy - s(19)), (cx + s(16.5), cy - s(12)), (cx + s(14.5), cy + s(5.5)),
+            (cx, cy + s(20)), (cx - s(14.5), cy + s(5.5)), (cx - s(16.5), cy - s(12)),
         ]
-        draw.polygon(shield, fill=(*primary, 225), outline=(238, 250, 255, 250), width=int(s(2.0)))
-        core = [(cx, cy - s(7.5)), (cx + s(6.5), cy), (cx, cy + s(8.5)), (cx - s(6.5), cy)]
-        draw.polygon(core, fill=(*secondary, 248))
+        draw.polygon(shield, fill=(*primary, 228), outline=(238, 250, 255, 252), width=int(s(2.1)))
+        core = [(cx, cy - s(8.5)), (cx + s(7.5), cy), (cx, cy + s(9.5)), (cx - s(7.5), cy)]
+        draw.polygon(core, fill=(*secondary, 250))
     elif kind == "tactics":
-        for r, al in [(s(17), 220), (s(10.5), 245)]:
-            draw.ellipse([cx - r, cy - r, cx + r, cy + r], outline=(*primary, al), width=int(s(2.1)))
-        chev1 = [(cx - s(9.5), cy - s(4)), (cx, cy - s(13)), (cx + s(9.5), cy - s(4)), (cx, cy - s(8.5))]
-        chev2 = [(cx - s(9.5), cy + s(4.5)), (cx, cy - s(4.5)), (cx + s(9.5), cy + s(4.5)), (cx, cy)]
-        draw.polygon(chev1, fill=(*secondary, 248))
-        draw.polygon(chev2, fill=(242, 253, 255, 245))
+        for r, al in [(s(19), 224), (s(11.5), 248)]:
+            draw.ellipse([cx - r, cy - r, cx + r, cy + r], outline=(*primary, al), width=int(s(2.2)))
+        chev1 = [(cx - s(10.5), cy - s(4.5)), (cx, cy - s(14.5)), (cx + s(10.5), cy - s(4.5)), (cx, cy - s(9.5))]
+        chev2 = [(cx - s(10.5), cy + s(5)), (cx, cy - s(5)), (cx + s(10.5), cy + s(5)), (cx, cy)]
+        draw.polygon(chev1, fill=(*secondary, 250))
+        draw.polygon(chev2, fill=(242, 253, 255, 248))
+    elif kind == "crit":
+        # 4-point jeweled crit starburst + diagonal crossed blades
+        star = []
+        for k in range(8):
+            ang = math.radians(k * 45 - 90)
+            rad = s(21) if k % 2 == 0 else s(6.5)
+            star.append((cx + math.cos(ang) * rad, cy + math.sin(ang) * rad))
+        draw.polygon(star, fill=(*primary, 240), outline=(255, 244, 212, 252), width=int(s(1.6)))
+        inner = []
+        for k in range(8):
+            ang = math.radians(k * 45 - 90)
+            rad = s(11) if k % 2 == 0 else s(3.8)
+            inner.append((cx + math.cos(ang) * rad, cy + math.sin(ang) * rad))
+        draw.polygon(inner, fill=(*secondary, 252))
+    elif kind == "air":
+        # Sleek swept-wing jet fighter silhouette
+        jet = [
+            (cx, cy - s(20)),
+            (cx + s(4.5), cy - s(7)),
+            (cx + s(20), cy + s(5)),
+            (cx + s(18), cy + s(9.5)),
+            (cx + s(4.5), cy + s(4)),
+            (cx + s(9.5), cy + s(16)),
+            (cx, cy + s(12.5)),
+            (cx - s(9.5), cy + s(16)),
+            (cx - s(4.5), cy + s(4)),
+            (cx - s(18), cy + s(9.5)),
+            (cx - s(20), cy + s(5)),
+            (cx - s(4.5), cy - s(7)),
+        ]
+        draw.polygon(jet, fill=(*primary, 238), outline=(235, 250, 255, 252), width=int(s(1.6)))
+        draw.line([(cx, cy - s(16)), (cx, cy + s(10))], fill=(*secondary, 250), width=int(s(2.4)))
+    elif kind == "psychic":
+        # Yuri psychic eye + concentric psi arcs
+        for r in (s(20), s(14)):
+            draw.ellipse([cx - r, cy - r, cx + r, cy + r], outline=(*primary, 200), width=int(s(1.8)))
+        eye = [
+            (cx - s(16), cy), (cx - s(7), cy - s(9)), (cx, cy - s(11)), (cx + s(7), cy - s(9)),
+            (cx + s(16), cy), (cx + s(7), cy + s(9)), (cx, cy + s(11)), (cx - s(7), cy + s(9)),
+        ]
+        draw.polygon(eye, fill=(32, 12, 58, 240), outline=(*secondary, 252), width=int(s(2.0)))
+        draw.ellipse([cx - s(6.5), cy - s(6.5), cx + s(6.5), cy + s(6.5)], fill=(*secondary, 248))
+        draw.ellipse([cx - s(2.5), cy - s(2.5), cx + s(2.5), cy + s(2.5)], fill=(255, 255, 255, 255))
+    elif kind == "prism":
+        # Optical prism triangle splitting dual refracted beams
+        draw.line([(cx - s(21), cy + s(2)), (cx - s(5), cy + s(2))], fill=(240, 252, 255, 240), width=int(s(2.6)))
+        draw.line([(cx + s(5), cy - s(2)), (cx + s(21), cy - s(11))], fill=(*primary, 250), width=int(s(2.8)))
+        draw.line([(cx + s(5), cy + s(4)), (cx + s(21), cy + s(12))], fill=(*secondary, 250), width=int(s(2.8)))
+        tri = [(cx, cy - s(16)), (cx + s(15), cy + s(13)), (cx - s(15), cy + s(13))]
+        draw.polygon(tri, fill=(40, 88, 138, 225), outline=(220, 252, 255, 255), width=int(s(2.2)))
+        inner = [(cx, cy - s(7)), (cx + s(7), cy + s(8)), (cx - s(7), cy + s(8))]
+        draw.polygon(inner, fill=(*primary, 220))
+    elif kind == "dice":
+        # Large glowing 3D Hextech die
+        pts = hex_points(cx, cy, s(19))
+        draw.polygon(pts, fill=(*primary, 210), outline=(235, 252, 255, 252), width=int(s(2.2)))
+        draw.line([(cx, cy), pts[0]], fill=(235, 252, 255, 235), width=int(s(1.8)))
+        draw.line([(cx, cy), pts[2]], fill=(235, 252, 255, 235), width=int(s(1.8)))
+        draw.line([(cx, cy), pts[4]], fill=(235, 252, 255, 235), width=int(s(1.8)))
+        for px_p, py_p in [
+            (cx, cy - s(9.5)),
+            (cx - s(7.5), cy + s(3.5)), (cx - s(4.5), cy + s(8.5)),
+            (cx + s(7.5), cy + s(3.5)), (cx + s(4.5), cy + s(8.5)),
+        ]:
+            p = s(2.4)
+            draw.ellipse([px_p - p, py_p - p, px_p + p, py_p + p], fill=(*secondary, 255))
+    elif kind == "tech":
+        # Hextech hex core + orbital gear teeth
+        for k in range(6):
+            ang = math.radians(k * 60)
+            x1 = cx + math.cos(ang) * s(13)
+            y1 = cy + math.sin(ang) * s(13)
+            x2 = cx + math.cos(ang) * s(20.5)
+            y2 = cy + math.sin(ang) * s(20.5)
+            draw.line([(x1, y1), (x2, y2)], fill=(*primary, 245), width=int(s(4.2)))
+        draw.polygon(hex_points(cx, cy, s(14.5)), fill=(16, 36, 56, 240), outline=(*primary, 252), width=int(s(2.4)))
+        draw.polygon(hex_points(cx, cy, s(7.5)), fill=(*secondary, 250))
+    elif kind == "veteran":
+        # Golden 5-point Heroic Star + twin veteran chevrons
+        star = []
+        for k in range(10):
+            ang = math.radians(k * 36 - 90)
+            rad = s(16) if k % 2 == 0 else s(7)
+            star.append((cx + math.cos(ang) * rad, cy - s(4) + math.sin(ang) * rad))
+        draw.polygon(star, fill=(*primary, 245), outline=(255, 252, 224, 255), width=int(s(1.6)))
+        chev = [(cx - s(14), cy + s(10)), (cx, cy + s(19)), (cx + s(14), cy + s(10)), (cx, cy + s(14))]
+        draw.polygon(chev, fill=(*secondary, 250))
     else:
-        r = s(16)
-        draw.ellipse([cx - r, cy - r, cx + r, cy + r], outline=(*primary, 185), width=int(s(1.7)))
-        for ox, oy, rad in [(0, -s(8.5), s(6.8)), (-s(8.5), s(6.2), s(6.8)), (s(8.5), s(6.2), s(6.8))]:
-            pts = [
-                (cx + ox, cy + oy - rad),
-                (cx + ox + rad, cy + oy),
-                (cx + ox, cy + oy + rad),
-                (cx + ox - rad, cy + oy),
-            ]
-            draw.polygon(pts, fill=(*secondary, 240), outline=(255, 248, 255, 238), width=int(s(1.4)))
+        # Swarm: tri-node hive
+        r = s(18)
+        draw.ellipse([cx - r, cy - r, cx + r, cy + r], outline=(*primary, 195), width=int(s(1.8)))
+        for ox, oy, rad in [(0, -s(9.5), s(7.5)), (-s(9.5), s(7), s(7.5)), (s(9.5), s(7), s(7.5))]:
+            pts = [(cx + ox, cy + oy - rad), (cx + ox + rad, cy + oy), (cx + ox, cy + oy + rad), (cx + ox - rad, cy + oy)]
+            draw.polygon(pts, fill=(*secondary, 242), outline=(255, 248, 255, 240), width=int(s(1.5)))
 
     return save_downsampled(canvas, name)
 
 
-# ------------------------------------------------------------ Compact HUD Panel
+# ------------------------------------------------------------ Compact 4-Slot HUD
 
 def build_hud_panel() -> Image.Image:
-    W, H = 218, 128
+    W, H = 246, 126
     w, h = W * SS, H * SS
     pad = int(s(3))
     cut = s(10)
@@ -518,18 +716,18 @@ def build_hud_panel() -> Image.Image:
     mask = Image.new("L", (w, h), 0)
     ImageDraw.Draw(mask).polygon(pts, fill=255)
 
-    grad = make_vertical_gradient(w, h, [(0.0, (12, 20, 34, 212)), (1.0, (7, 12, 22, 226))])
+    grad = make_vertical_gradient(w, h, [(0.0, (11, 20, 34, 220)), (1.0, (6, 11, 21, 232))])
     body = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     body.paste(grad, (0, 0), mask)
     canvas.alpha_composite(body)
 
     draw = ImageDraw.Draw(canvas)
-    draw.polygon(pts, outline=(196, 160, 88, 195), width=int(s(1.7)))
-    draw.rectangle([pad + cut, pad, w - pad - cut, pad + s(3)], fill=(238, 196, 102, 232))
+    draw.polygon(pts, outline=(204, 168, 92, 208), width=int(s(1.8)))
+    draw.rectangle([pad + cut, pad, w - pad - cut, pad + s(3)], fill=(242, 202, 108, 238))
     return save_downsampled(canvas, "hex_hud_panel.png")
 
 
-def build_slot_medallion(
+def build_hex_slot(
     name: str,
     rim_rgb: tuple[int, int, int],
     glow_rgb: tuple[int, int, int],
@@ -538,72 +736,64 @@ def build_slot_medallion(
     empty: bool = False,
     prismatic: bool = False,
 ) -> Image.Image:
-    W, H = 54, 54
+    """50x50 pointy-top LoL hexagonal Hextech rune medallion."""
+    W, H = 50, 50
     w, h = W * SS, H * SS
     cx, cy = w * 0.5, h * 0.5
     canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
 
     if not empty:
-        add_radial_glow(canvas, cx, cy, s(25), s(25), glow_rgb, 115)
+        add_radial_glow(canvas, cx, cy, s(24), s(24), glow_rgb, 118)
 
-    # Outer octagonal-circle Hextech medallion socket
-    r_out = s(22.5)
-    r_in = s(19.5)
+    outer_hex = hex_points(cx, cy, s(22.0))
+    inner_hex = hex_points(cx, cy, s(18.6))
+
     mask = Image.new("L", (w, h), 0)
-    ImageDraw.Draw(mask).ellipse([cx - r_in, cy - r_in, cx + r_in, cy + r_in], fill=255)
-    grad = make_vertical_gradient(w, h, [(0.0, (*fill_top, 232)), (1.0, (*fill_bot, 244))])
+    ImageDraw.Draw(mask).polygon(inner_hex, fill=255)
+    grad = make_vertical_gradient(w, h, [(0.0, (*fill_top, 236)), (1.0, (*fill_bot, 246))])
     inner = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     inner.paste(grad, (0, 0), mask)
     canvas.alpha_composite(inner)
 
-    draw = ImageDraw.Draw(canvas)
+    ring_mask = Image.new("L", (w, h), 0)
+    rm = ImageDraw.Draw(ring_mask)
+    rm.polygon(outer_hex, fill=255)
+    rm.polygon(inner_hex, fill=0)
+
     if prismatic:
-        # Iridescent multi-stop ring (cyan -> violet -> magenta)
-        ring_mask = Image.new("L", (w, h), 0)
-        rm = ImageDraw.Draw(ring_mask)
-        rm.ellipse([cx - r_out, cy - r_out, cx + r_out, cy + r_out], fill=255)
-        rm.ellipse([cx - r_in, cy - r_in, cx + r_in, cy + r_in], fill=0)
-        pgrad = make_vertical_gradient(
+        pgrad = make_diagonal_gradient(
             w,
             h,
-            [
-                (0.0, (112, 248, 255, 252)),
-                (0.45, (192, 132, 255, 252)),
-                (1.0, (255, 118, 214, 252)),
-            ],
+            [(0.0, (112, 248, 255)), (0.45, (192, 132, 255)), (1.0, (255, 118, 214))],
+            alpha=252,
         )
         ring = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         ring.paste(pgrad, (0, 0), ring_mask)
         canvas.alpha_composite(ring)
     else:
-        draw.ellipse(
-            [cx - r_out, cy - r_out, cx + r_out, cy + r_out],
-            outline=(*rim_rgb, 145 if empty else 245),
-            width=int(s(2.6 if not empty else 1.8)),
+        rgrad = make_vertical_gradient(
+            w,
+            h,
+            [
+                (0.0, (*scale_rgb(rim_rgb, 1.15), 145 if empty else 248)),
+                (1.0, (*scale_rgb(rim_rgb, 0.78), 125 if empty else 238)),
+            ],
         )
+        ring = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        ring.paste(rgrad, (0, 0), ring_mask)
+        canvas.alpha_composite(ring)
 
-    # Subtle inner filigree circle + top/bottom cardinal diamond pips
-    r_fil = s(17.5)
-    draw.ellipse(
-        [cx - r_fil, cy - r_fil, cx + r_fil, cy + r_fil],
-        outline=(*rim_rgb, 55 if empty else 105),
-        width=int(s(1.0)),
-    )
+    draw = ImageDraw.Draw(canvas)
+    draw.polygon(hex_points(cx, cy, s(16.2)), outline=(*rim_rgb, 55 if empty else 112), width=int(s(1.0)))
     if empty:
-        # Hollow center diamond for empty/pending slot
-        d = s(6.5)
-        draw.polygon(
-            [(cx, cy - d), (cx + d, cy), (cx, cy + d), (cx - d, cy)],
-            outline=(*rim_rgb, 110),
-            width=int(s(1.4)),
-        )
+        draw.polygon(hex_points(cx, cy, s(6.5)), outline=(*rim_rgb, 118), width=int(s(1.4)))
     else:
-        for dy in (-r_out, r_out):
-            d = s(3.0)
+        for vy in (outer_hex[0][1], outer_hex[3][1]):
+            d = s(2.8)
             draw.polygon(
-                [(cx, cy + dy - d), (cx + d, cy + dy), (cx, cy + dy + d), (cx - d, cy + dy)],
-                fill=(*rim_rgb, 245),
-                outline=(12, 16, 26, 220),
+                [(cx, vy - d), (cx + d, vy), (cx, vy + d), (cx - d, vy)],
+                fill=(*rim_rgb, 250),
+                outline=(10, 14, 24, 220),
             )
 
     return save_downsampled(canvas, name)
@@ -617,7 +807,7 @@ def build_tooltip_panel(
     bot_rgb: tuple[int, int, int],
     prismatic: bool = False,
 ) -> Image.Image:
-    W, H = 296, 112
+    W, H = 304, 114
     w, h = W * SS, H * SS
     pad = int(s(3))
     cut = s(10)
@@ -626,44 +816,33 @@ def build_tooltip_panel(
     mask = Image.new("L", (w, h), 0)
     ImageDraw.Draw(mask).polygon(pts, fill=255)
 
-    grad = make_vertical_gradient(w, h, [(0.0, (*top_rgb, 236)), (1.0, (*bot_rgb, 246))])
+    grad = make_vertical_gradient(w, h, [(0.0, (*top_rgb, 240)), (1.0, (*bot_rgb, 248))])
     body = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     body.paste(grad, (0, 0), mask)
     canvas.alpha_composite(body)
 
-    add_radial_glow(canvas, w * 0.16, h * 0.18, w * 0.35, h * 0.55, accent_rgb, 55)
+    add_radial_glow(canvas, w * 0.16, h * 0.18, w * 0.35, h * 0.55, accent_rgb, 58)
 
     draw = ImageDraw.Draw(canvas)
     if prismatic:
         bmask = Image.new("L", (w, h), 0)
-        ImageDraw.Draw(bmask).polygon(pts, outline=255, width=int(s(2.6)))
-        bgrad = make_vertical_gradient(
-            w,
-            h,
-            [
-                (0.0, (112, 248, 255, 250)),
-                (0.5, (192, 132, 255, 250)),
-                (1.0, (255, 118, 214, 250)),
-            ],
+        ImageDraw.Draw(bmask).polygon(pts, outline=255, width=int(s(2.8)))
+        bgrad = make_diagonal_gradient(
+            w, h, [(0.0, (112, 248, 255)), (0.5, (192, 132, 255)), (1.0, (255, 118, 214))], alpha=250
         )
         border = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         border.paste(bgrad, (0, 0), bmask)
         canvas.alpha_composite(border)
     else:
-        draw.polygon(pts, outline=(*border_rgb, 230), width=int(s(2.0)))
+        draw.polygon(pts, outline=(*border_rgb, 232), width=int(s(2.0)))
 
-    # Top glowing tier bar + subtle divider under header
-    draw.rectangle([pad + cut, pad, w - pad - cut, pad + s(3.2)], fill=(*accent_rgb, 242))
-    draw.line(
-        [(pad + s(12), s(52)), (w - pad - s(12), s(52))],
-        fill=(*border_rgb, 95),
-        width=int(s(1.1)),
-    )
+    draw.rectangle([pad + cut, pad, w - pad - cut, pad + s(3.2)], fill=(*accent_rgb, 245))
+    draw.line([(pad + s(12), s(53)), (w - pad - s(12), s(53))], fill=(*border_rgb, 102), width=int(s(1.1)))
     return save_downsampled(canvas, name)
 
 
 def build_intel_row_bg() -> Image.Image:
-    W, H = 218, 36
+    W, H = 246, 36
     w, h = W * SS, H * SS
     pad = int(s(2))
     cut = s(6)
@@ -672,221 +851,195 @@ def build_intel_row_bg() -> Image.Image:
     mask = Image.new("L", (w, h), 0)
     ImageDraw.Draw(mask).polygon(pts, fill=255)
 
-    grad = make_vertical_gradient(w, h, [(0.0, (13, 21, 36, 216)), (1.0, (8, 13, 24, 228))])
+    grad = make_vertical_gradient(w, h, [(0.0, (13, 21, 36, 220)), (1.0, (8, 13, 24, 232))])
     body = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     body.paste(grad, (0, 0), mask)
     canvas.alpha_composite(body)
 
     draw = ImageDraw.Draw(canvas)
-    draw.polygon(pts, outline=(182, 148, 84, 175), width=int(s(1.4)))
-    # Subtle left bronze-gold accent bar
-    draw.rectangle([pad + s(2), pad + cut, pad + s(4.5), h - pad - cut], fill=(224, 184, 98, 210))
+    draw.polygon(pts, outline=(186, 152, 86, 182), width=int(s(1.4)))
+    draw.rectangle([pad + s(2), pad + cut, pad + s(4.5), h - pad - cut], fill=(228, 188, 102, 218))
     return save_downsampled(canvas, "hex_intel_row.png")
 
 
 def build_preview(
     header: Image.Image,
-    cards: list[tuple[Image.Image, Image.Image, Image.Image]],
+    cards: list[tuple[Image.Image, Image.Image]],
     reroll: Image.Image,
+    reroll_hover: Image.Image,
     ghost: Image.Image,
-    badge: Image.Image,
     hud: Image.Image,
 ) -> None:
-    pw, ph = 1160, 620
-    bg = make_vertical_gradient(pw, ph, [(0.0, (30, 42, 34, 255)), (1.0, (18, 26, 22, 255))])
-    bg.alpha_composite(badge, ((pw - badge.width) // 2, 14))
+    pw, ph = 1220, 660
+    bg = make_vertical_gradient(pw, ph, [(0.0, (24, 34, 28, 255)), (1.0, (13, 20, 17, 255))])
     hud_x = pw - hud.width - 16
     hud_y = 14
     bg.alpha_composite(hud, (hud_x, hud_y))
 
-    # Composite 3 medallions + sample prismatic hover tooltip beside the HUD
-    tip = Image.open(OUT_DIR / "hex_tooltip_prism.png").convert("RGBA")
+    tip = Image.open(DIST_DIR / "hex_tooltip_prism.png").convert("RGBA")
     bg.alpha_composite(tip, (hud_x - tip.width - 8, hud_y + 8))
     for i, (slot_f, mini_f) in enumerate([
-        ("hex_slot_silver.png", "hex_mini_econ.png"),
-        ("hex_slot_gold.png", "hex_mini_defense.png"),
-        ("hex_slot_prism.png", "hex_mini_tactics.png"),
+        ("hex_slot_silver.png", "hex_mini_crit.png"),
+        ("hex_slot_gold.png", "hex_mini_air.png"),
+        ("hex_slot_prism.png", "hex_mini_psychic.png"),
+        ("hex_slot_gold.png", "hex_mini_dice.png"),
     ]):
-        sx = hud_x + 14 + i * (54 + 14)
+        sx = hud_x + 10 + i * (50 + 8)
         sy = hud_y + 34
-        bg.alpha_composite(Image.open(OUT_DIR / slot_f).convert("RGBA"), (sx, sy))
-        bg.alpha_composite(Image.open(OUT_DIR / mini_f).convert("RGBA"), (sx + 9, sy + 9))
-    bg.alpha_composite(Image.open(OUT_DIR / "hex_btn_hud.png").convert("RGBA"), (hud_x + 14, hud_y + 96))
+        bg.alpha_composite(Image.open(DIST_DIR / slot_f).convert("RGBA"), (sx, sy))
+        bg.alpha_composite(Image.open(DIST_DIR / mini_f).convert("RGBA"), (sx + 8, sy + 8))
+    bg.alpha_composite(Image.open(DIST_DIR / "hex_btn_hud.png").convert("RGBA"), (hud_x + 12, hud_y + 94))
 
-    # Composite 2 sample All-Players Intel icon rows below HUD
-    row_bg = Image.open(OUT_DIR / "hex_intel_row.png").convert("RGBA")
+    row_bg = Image.open(DIST_DIR / "hex_intel_row.png").convert("RGBA")
     for r, row_slots in enumerate([
-        [("hex_intel_slot_silver.png", "hex_micro_econ.png"), ("hex_intel_slot_gold.png", "hex_micro_defense.png"), ("hex_intel_slot_prism.png", "hex_micro_tactics.png")],
-        [("hex_intel_slot_silver.png", "hex_micro_offense.png"), ("hex_intel_slot_gold.png", "hex_micro_swarm.png"), ("hex_intel_slot_empty.png", None)],
+        [("hex_intel_slot_silver.png", "hex_micro_crit.png"), ("hex_intel_slot_gold.png", "hex_micro_air.png"), ("hex_intel_slot_prism.png", "hex_micro_psychic.png"), ("hex_intel_slot_gold.png", "hex_micro_dice.png")],
+        [("hex_intel_slot_silver.png", "hex_micro_econ.png"), ("hex_intel_slot_gold.png", "hex_micro_defense.png"), ("hex_intel_slot_prism.png", "hex_micro_prism.png"), ("hex_intel_slot_empty.png", None)],
     ]):
-        ry = hud_y + 134 + r * 38
+        ry = hud_y + 132 + r * 38
         bg.alpha_composite(row_bg, (hud_x, ry))
         for s_idx, (sf, mf) in enumerate(row_slots):
-            sx = hud_x + 218 - 14 - 30 - (2 - s_idx) * 40
-            bg.alpha_composite(Image.open(OUT_DIR / sf).convert("RGBA"), (sx, ry + 3))
+            sx = hud_x + 246 - 10 - 28 - (3 - s_idx) * 34
+            bg.alpha_composite(Image.open(DIST_DIR / sf).convert("RGBA"), (sx, ry + 4))
             if mf:
-                bg.alpha_composite(Image.open(OUT_DIR / mf).convert("RGBA"), (sx + 4, ry + 7))
+                bg.alpha_composite(Image.open(DIST_DIR / mf).convert("RGBA"), (sx + 4, ry + 8))
 
-    cx_mid = pw // 2
-    cy_mid = ph // 2 + 12
+    cx_mid = pw // 2 - 40
+    cy_mid = ph // 2 + 10
 
-    bg.alpha_composite(header, (cx_mid - header.width // 2, cy_mid - 222 - header.height // 2))
+    bg.alpha_composite(header, (cx_mid - header.width // 2, cy_mid - 232 - header.height // 2))
+    # Mock gold countdown progress bar right beneath header
+    pdraw = ImageDraw.Draw(bg)
+    pdraw.rectangle([cx_mid - 220, cy_mid - 202, cx_mid + 220, cy_mid - 196], fill=(24, 32, 46, 230))
+    pdraw.rectangle([cx_mid - 220, cy_mid - 202, cx_mid + 110, cy_mid - 196], fill=(242, 198, 92, 245))
 
-    for idx, (card, ico, btn) in enumerate(cards):
+    for idx, (card, ico) in enumerate(cards):
         cx = cx_mid + (idx - 1) * 276
-        cy = cy_mid - 4
+        cy = cy_mid - 8
         bg.alpha_composite(card, (cx - card.width // 2, cy - card.height // 2))
-        bg.alpha_composite(ico, (cx - ico.width // 2, cy - 94 - ico.height // 2))
-        bg.alpha_composite(btn, (cx - btn.width // 2, cy + 132 - btn.height // 2))
+        bg.alpha_composite(ico, (cx - ico.width // 2, cy - 86 - ico.height // 2))
+        rbtn = reroll_hover if idx == 2 else reroll
+        bg.alpha_composite(rbtn, (cx - rbtn.width // 2, cy + 198 - rbtn.height // 2))
 
-    bg.alpha_composite(reroll, (cx_mid - 110 - reroll.width // 2, cy_mid + 206 - reroll.height // 2))
-    bg.alpha_composite(ghost, (cx_mid + 106 - ghost.width // 2, cy_mid + 206 - ghost.height // 2))
+    bg.alpha_composite(ghost, (cx_mid - ghost.width // 2, cy_mid + 244 - ghost.height // 2))
     bg.save(PREVIEW_PATH, format="PNG")
 
 
 def main() -> None:
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    DIST_DIR.mkdir(parents=True, exist_ok=True)
+    if MOD_DIR.exists():
+        MOD_DIR.mkdir(parents=True, exist_ok=True)
 
     header = build_header()
     hud = build_hud_panel()
 
-    card_silver = build_lol_card(
-        "hex_card_silver.png",
-        border_stops=[(0.0, (238, 246, 255)), (0.45, (132, 162, 192)), (1.0, (206, 224, 240))],
+    # Whole-card clickable 4-state LoL cards!
+    card_silver = build_lol_card_states(
+        "hex_card_silver",
+        border_stops=[(0.0, (242, 248, 255)), (0.45, (138, 170, 202)), (1.0, (214, 232, 248))],
         body_stops=[
-            (0.0, (44, 62, 86, 242)),
-            (0.45, (23, 35, 52, 244)),
-            (1.0, (12, 18, 28, 248)),
+            (0.0, (44, 64, 92, 244)),
+            (0.45, (22, 35, 54, 246)),
+            (1.0, (11, 18, 30, 250)),
         ],
-        glow_color=(178, 214, 246),
-        ring_color=(212, 232, 248, 240),
-        jewel_color=(236, 248, 255, 250),
+        glow_color=(178, 216, 248),
+        ring_color=(218, 236, 252, 245),
+        jewel_color=(240, 250, 255, 252),
     )
-    card_gold = build_lol_card(
-        "hex_card_gold.png",
-        border_stops=[(0.0, (255, 242, 178)), (0.5, (214, 148, 36)), (1.0, (255, 220, 118))],
+    card_gold = build_lol_card_states(
+        "hex_card_gold",
+        border_stops=[(0.0, (255, 244, 184)), (0.5, (218, 152, 38)), (1.0, (255, 224, 122))],
         body_stops=[
-            (0.0, (82, 58, 18, 244)),
-            (0.45, (42, 30, 12, 246)),
-            (1.0, (18, 13, 7, 250)),
+            (0.0, (86, 60, 18, 246)),
+            (0.45, (44, 30, 12, 248)),
+            (1.0, (18, 13, 7, 252)),
         ],
-        glow_color=(248, 194, 72),
-        ring_color=(248, 210, 112, 245),
-        jewel_color=(255, 240, 172, 252),
+        glow_color=(250, 198, 76),
+        ring_color=(252, 214, 116, 248),
+        jewel_color=(255, 244, 180, 254),
     )
-    card_prism = build_lol_card(
-        "hex_card_prism.png",
+    card_prism = build_lol_card_states(
+        "hex_card_prism",
         border_stops=[
-            (0.0, (108, 246, 255)),
-            (0.35, (186, 130, 255)),
-            (0.70, (255, 114, 214)),
-            (1.0, (132, 248, 255)),
+            (0.0, (108, 248, 255)),
+            (0.35, (190, 132, 255)),
+            (0.70, (255, 116, 216)),
+            (1.0, (132, 250, 255)),
         ],
         body_stops=[
-            (0.0, (44, 48, 108, 244)),
-            (0.48, (54, 24, 82, 246)),
-            (1.0, (16, 10, 32, 250)),
+            (0.0, (44, 50, 114, 246)),
+            (0.48, (56, 24, 86, 248)),
+            (1.0, (16, 10, 34, 252)),
         ],
-        glow_color=(200, 136, 255),
-        ring_color=(148, 242, 255, 245),
-        jewel_color=(165, 250, 255, 255),
+        glow_color=(204, 138, 255),
+        ring_color=(152, 246, 255, 248),
+        jewel_color=(172, 252, 255, 255),
         prismatic=True,
     )
 
-    ico_econ = build_emblem("hex_ico_econ.png", (245, 195, 72), (255, 232, 140), "econ")
-    ico_offense = build_emblem("hex_ico_offense.png", (255, 108, 72), (255, 204, 88), "offense")
-    ico_defense = build_emblem("hex_ico_defense.png", (92, 188, 255), (175, 235, 255), "defense")
-    ico_tactics = build_emblem("hex_ico_tactics.png", (76, 236, 255), (195, 135, 255), "tactics")
-    ico_swarm = build_emblem("hex_ico_swarm.png", (190, 105, 255), (255, 110, 195), "swarm")
+    # 12 distinct vector-painted Hextech emblems
+    emblem_specs = [
+        ("econ", (246, 196, 72), (255, 234, 144)),
+        ("offense", (255, 106, 70), (255, 206, 88)),
+        ("defense", (92, 188, 255), (178, 238, 255)),
+        ("tactics", (76, 238, 255), (198, 136, 255)),
+        ("swarm", (192, 106, 255), (255, 112, 198)),
+        ("crit", (255, 122, 82), (255, 236, 152)),
+        ("air", (96, 224, 255), (225, 250, 255)),
+        ("psychic", (198, 96, 255), (255, 132, 232)),
+        ("prism", (86, 242, 255), (255, 198, 104)),
+        ("dice", (62, 216, 238), (255, 232, 138)),
+        ("tech", (82, 232, 182), (186, 255, 224)),
+        ("veteran", (255, 208, 76), (255, 244, 186)),
+    ]
+    emblems: dict[str, Image.Image] = {}
+    for stem, c1, c2 in emblem_specs:
+        ico = build_emblem(f"hex_ico_{stem}.png", c1, c2, stem)
+        emblems[stem] = ico
+        save_png(ico.resize((34, 34), Image.Resampling.LANCZOS), f"hex_mini_{stem}.png")
+        save_png(ico.resize((20, 20), Image.Resampling.LANCZOS), f"hex_micro_{stem}.png")
 
-    # 36x36 mini emblems (HUD medallions) & 22x22 micro emblems (Intel rows)
-    for stem, src_img in [
-        ("econ", ico_econ),
-        ("offense", ico_offense),
-        ("defense", ico_defense),
-        ("tactics", ico_tactics),
-        ("swarm", ico_swarm),
-    ]:
-        src_img.resize((36, 36), Image.Resampling.LANCZOS).save(
-            OUT_DIR / f"hex_mini_{stem}.png", format="PNG", optimize=True
-        )
-        src_img.resize((22, 22), Image.Resampling.LANCZOS).save(
-            OUT_DIR / f"hex_micro_{stem}.png", format="PNG", optimize=True
-        )
+    # 50x50 pointy-top LoL hexagonal rune slots
+    slot_empty = build_hex_slot("hex_slot_empty.png", (148, 126, 84), (80, 96, 120), (14, 22, 36), (8, 13, 22), empty=True)
+    slot_silver = build_hex_slot("hex_slot_silver.png", (210, 232, 250), (170, 212, 246), (36, 54, 78), (14, 22, 36))
+    slot_gold = build_hex_slot("hex_slot_gold.png", (250, 212, 114), (248, 192, 68), (78, 54, 18), (24, 16, 8))
+    slot_prism = build_hex_slot("hex_slot_prism.png", (150, 244, 255), (206, 136, 255), (46, 36, 98), (18, 10, 38), prismatic=True)
 
-    # 54x54 circular tier-rimmed HUD slot medallions
-    slot_empty = build_slot_medallion(
-        "hex_slot_empty.png", (142, 122, 82), (80, 96, 120), (14, 22, 36), (8, 13, 22), empty=True
-    )
-    slot_silver = build_slot_medallion(
-        "hex_slot_silver.png", (206, 228, 248), (170, 212, 246), (36, 54, 78), (14, 22, 36)
-    )
-    slot_gold = build_slot_medallion(
-        "hex_slot_gold.png", (248, 210, 112), (248, 192, 68), (76, 54, 18), (24, 16, 8)
-    )
-    slot_prism = build_slot_medallion(
-        "hex_slot_prism.png",
-        (148, 242, 255),
-        (206, 136, 255),
-        (46, 36, 98),
-        (18, 10, 38),
-        prismatic=True,
-    )
-
-    # 30x30 mini medallions & row strip for All-Players Intel board
     for stem, src_slot in [
         ("empty", slot_empty),
         ("silver", slot_silver),
         ("gold", slot_gold),
         ("prism", slot_prism),
     ]:
-        src_slot.resize((30, 30), Image.Resampling.LANCZOS).save(
-            OUT_DIR / f"hex_intel_slot_{stem}.png", format="PNG", optimize=True
-        )
+        save_png(src_slot.resize((28, 28), Image.Resampling.LANCZOS), f"hex_intel_slot_{stem}.png")
     build_intel_row_bg()
 
-    # 296x112 tier-colored hover tooltip panels
-    build_tooltip_panel(
-        "hex_tooltip_empty.png", (180, 148, 86), (218, 180, 98), (14, 22, 36), (8, 12, 22)
-    )
-    build_tooltip_panel(
-        "hex_tooltip_silver.png", (196, 222, 246), (218, 238, 255), (26, 40, 60), (11, 18, 28)
-    )
-    build_tooltip_panel(
-        "hex_tooltip_gold.png", (244, 200, 96), (255, 224, 132), (54, 38, 14), (18, 12, 6)
-    )
-    build_tooltip_panel(
-        "hex_tooltip_prism.png",
-        (148, 242, 255),
-        (188, 134, 255),
-        (38, 28, 78),
-        (14, 9, 28),
-        prismatic=True,
-    )
+    # 304x114 tier-colored LoL hover tooltip panels
+    build_tooltip_panel("hex_tooltip_empty.png", (184, 152, 88), (222, 184, 100), (14, 22, 36), (8, 12, 22))
+    build_tooltip_panel("hex_tooltip_silver.png", (198, 224, 248), (220, 240, 255), (26, 40, 62), (11, 18, 28))
+    build_tooltip_panel("hex_tooltip_gold.png", (246, 202, 98), (255, 226, 134), (56, 39, 14), (18, 12, 6))
+    build_tooltip_panel("hex_tooltip_prism.png", (150, 244, 255), (190, 136, 255), (38, 28, 80), (14, 9, 28), prismatic=True)
 
-    btn_silver = build_button_states("hex_btn_silver", 204, 32, (56, 82, 112), (26, 40, 60), (195, 222, 246))
-    btn_gold = build_button_states("hex_btn_gold", 204, 32, (148, 104, 28), (82, 52, 12), (252, 218, 122))
-    btn_prism = build_button_states("hex_btn_prism", 204, 32, (106, 48, 152), (48, 24, 92), (132, 244, 255))
-
-    btn_reroll = build_button_states("hex_btn_reroll", 204, 32, (24, 92, 114), (12, 50, 66), (112, 228, 246))
-    btn_ghost = build_button_states("hex_btn_ghost", 172, 32, (42, 48, 62), (22, 26, 36), (192, 164, 102))
-    btn_badge = build_button_states("hex_btn_badge", 408, 28, (24, 52, 88), (12, 26, 48), (238, 198, 104), cut_px=6.0)
-    build_button_states("hex_btn_hud", 190, 22, (26, 44, 70), (14, 24, 42), (206, 170, 96), cut_px=5.0)
-    _ = (slot_empty, slot_silver, slot_gold, slot_prism)
+    # Per-card Hextech Dice Reroll button (216x32, with 3D die icon)
+    btn_reroll = build_button_states(
+        "hex_btn_reroll", 216, 32, (20, 88, 112), (10, 46, 62), (112, 232, 248), with_dice=True
+    )
+    btn_ghost = build_button_states("hex_btn_ghost", 180, 30, (34, 42, 58), (16, 22, 34), (206, 172, 102))
+    build_button_states("hex_btn_badge", 380, 28, (22, 50, 86), (10, 24, 46), (242, 202, 106), cut_px=6.0)
+    build_button_states("hex_btn_hud", 222, 22, (24, 42, 68), (12, 22, 40), (208, 172, 98), cut_px=5.0)
 
     build_preview(
         header,
         [
-            (card_silver, ico_econ, btn_silver[""]),
-            (card_gold, ico_offense, btn_gold[""]),
-            (card_prism, ico_tactics, btn_prism[""]),
+            (card_silver[""], emblems["crit"]),
+            (card_gold[""], emblems["air"]),
+            (card_prism[".hover"], emblems["psychic"]),
         ],
         btn_reroll[""],
+        btn_reroll[".hover"],
         btn_ghost[""],
-        btn_badge[""],
         hud,
     )
-    print("Generated LoL Arena-style Hextech UI assets!")
+    print("Generated LoL ARAM Mayhem-style Hextech UI assets (whole-card buttons, dice rerolls, 12 emblems, hex slots)!")
 
 
 if __name__ == "__main__":

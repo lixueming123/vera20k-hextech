@@ -48,10 +48,15 @@ pub struct HouseSlot {
     /// Periodic effect timers (last triggered frame).
     pub last_subsidy: AtomicI32,
     pub last_building_heal: AtomicI32,
+    pub last_vehicle_heal: AtomicI32,
     pub last_iron: AtomicI32,
     pub last_paradrop: AtomicI32,
     pub last_orbital: AtomicI32,
     pub last_iron_tide_heal: AtomicI32,
+    /// Frame at which `P14_SECRET_PROTOCOL` temporary `IgnorePrerequisites` expires (`0` = inactive).
+    pub ignore_prereq_until: AtomicI32,
+    /// `1` when `P15_ENCORE_DRAFT` has queued a bonus Gold round (slot 4) for this house.
+    pub encore_pending: AtomicU32,
 }
 
 impl HouseSlot {
@@ -66,10 +71,13 @@ impl HouseSlot {
         ai_pick_frame: AtomicI32::new(0),
         last_subsidy: AtomicI32::new(0),
         last_building_heal: AtomicI32::new(0),
+        last_vehicle_heal: AtomicI32::new(0),
         last_iron: AtomicI32::new(0),
         last_paradrop: AtomicI32::new(0),
         last_orbital: AtomicI32::new(0),
         last_iron_tide_heal: AtomicI32::new(0),
+        ignore_prereq_until: AtomicI32::new(0),
+        encore_pending: AtomicU32::new(0),
     };
 
     pub fn is_active(&self) -> bool {
@@ -98,6 +106,7 @@ impl HouseSlot {
             (p & 0xFF) as u8,
             ((p >> 8) & 0xFF) as u8,
             ((p >> 16) & 0xFF) as u8,
+            ((p >> 24) & 0xFF) as u8,
         ]
     }
 
@@ -106,7 +115,10 @@ impl HouseSlot {
         if round_idx < MAX_ROUNDS {
             arr[round_idx] = aug_id;
         }
-        let packed = (arr[0] as u32) | ((arr[1] as u32) << 8) | ((arr[2] as u32) << 16);
+        let packed = (arr[0] as u32)
+            | ((arr[1] as u32) << 8)
+            | ((arr[2] as u32) << 16)
+            | ((arr[3] as u32) << 24);
         self.picked_packed.store(packed, Relaxed);
         let new_mask = self.mask() | augment_bit(aug_id);
         self.mask.store(new_mask, Relaxed);
@@ -122,16 +134,24 @@ static PLAN: AtomicI64 = AtomicI64::new(0);
 /// Rounds already started (`0..=3`, mirrored in `HexRound`).
 pub static STARTED_ROUND: AtomicU32 = AtomicU32::new(0);
 
-/// Lazy-enabled heavy trigger handles (kept disabled until someone picks P02/P03/P07).
+/// Lazy-enabled heavy trigger handles (kept disabled until someone picks their augment).
 pub static TRIG_FIRE_DECIDE: AtomicI64 = AtomicI64::new(NO_HANDLE);
 pub static TRIG_DAMAGE_DECIDE: AtomicI64 = AtomicI64::new(NO_HANDLE);
 pub static TRIG_BERSERK: AtomicI64 = AtomicI64::new(NO_HANDLE);
+pub static TRIG_REFLECT: AtomicI64 = AtomicI64::new(NO_HANDLE);
+pub static TRIG_PROMOTED: AtomicI64 = AtomicI64::new(NO_HANDLE);
 
 /// Queue of units whose fatal hit was intercepted by Second Wind (P03) inside
 /// read-only `on_decide`, to be buffed immediately in `on_frame`.
 const SW_CAP: usize = 32;
 static SW_QUEUE: [AtomicI64; SW_CAP] = [const { AtomicI64::new(NO_HANDLE) }; SW_CAP];
 static SW_LEN: AtomicU32 = AtomicU32::new(0);
+
+/// Queue of Collector (P13) executions decided in `on_decide`: `(killer_house, victim_unit)`.
+const COLL_CAP: usize = 32;
+static COLL_HOUSE: [AtomicI64; COLL_CAP] = [const { AtomicI64::new(NO_HANDLE) }; COLL_CAP];
+static COLL_CELL: [AtomicI64; COLL_CAP] = [const { AtomicI64::new(NO_HANDLE) }; COLL_CAP];
+static COLL_LEN: AtomicU32 = AtomicU32::new(0);
 
 /// Queue of berserk-tracked units (P07) so we can cleanly strip the red tint
 /// and buff if they get healed back above 50% HP.
@@ -252,12 +272,45 @@ pub fn enable_lazy_trigger_for(aug_id: u8) {
         id::P02_DOUBLE_SALVO | id::P10_IRON_TIDE | id::P11_PRISM_MATRIX => {
             TRIG_FIRE_DECIDE.load(Relaxed)
         }
-        id::P03_SECOND_WIND => TRIG_DAMAGE_DECIDE.load(Relaxed),
-        id::P07_BERSERKER_BLOOD | id::G04_REACTIVE_ARMOR => TRIG_BERSERK.load(Relaxed),
+        id::P03_SECOND_WIND
+        | id::S09_JEWELED_ROUNDS
+        | id::G10_GIANT_SLAYER
+        | id::G12_ARMOR_PIERCER
+        | id::P13_THE_COLLECTOR => TRIG_DAMAGE_DECIDE.load(Relaxed),
+        id::P07_BERSERKER_BLOOD => TRIG_BERSERK.load(Relaxed),
+        id::G04_REACTIVE_ARMOR => TRIG_REFLECT.load(Relaxed),
+        id::G11_VETERAN_CRADLE => TRIG_PROMOTED.load(Relaxed),
         _ => NO_HANDLE,
     };
     if handle != NO_HANDLE {
         let _ = TriggerRef(handle).set_enabled(true);
+    }
+}
+
+pub fn queue_collector_exec(house: House, cell: Cell) {
+    let len = COLL_LEN.load(Relaxed) as usize;
+    if len < COLL_CAP {
+        COLL_HOUSE[len].store(house.0, Relaxed);
+        COLL_CELL[len].store(cell.0, Relaxed);
+        COLL_LEN.store((len + 1) as u32, Relaxed);
+    }
+}
+
+pub fn drain_collector_exec(mut f: impl FnMut(House, Cell)) {
+    let len = (COLL_LEN.swap(0, Relaxed) as usize).min(COLL_CAP);
+    if len == 0 {
+        return;
+    }
+    let mut houses = [NO_HANDLE; COLL_CAP];
+    let mut cells = [NO_HANDLE; COLL_CAP];
+    for i in 0..len {
+        houses[i] = COLL_HOUSE[i].swap(NO_HANDLE, Relaxed);
+        cells[i] = COLL_CELL[i].swap(NO_HANDLE, Relaxed);
+    }
+    for i in 0..len {
+        if houses[i] != NO_HANDLE {
+            f(House(houses[i]), Cell(cells[i]));
+        }
     }
 }
 

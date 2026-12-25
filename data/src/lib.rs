@@ -6,30 +6,39 @@ pub mod augments;
 
 pub use augments::{AUGMENTS, AugmentDef, Faction, Tier, by_id, id, tier_name};
 
-/// Number of augment draft rounds per match.
-pub const MAX_ROUNDS: usize = 3;
+/// Number of scheduled augment draft rounds per match.
+pub const BASE_ROUNDS: usize = 3;
 
-/// Logic frames at which each draft round fires (15 frames = 1 game second).
+/// Maximum augment slots a house can hold (3 scheduled rounds + 1 bonus from `P15_ENCORE_DRAFT`).
+pub const MAX_ROUNDS: usize = 4;
+
+/// Logic frames at which each scheduled draft round fires (15 frames = 1 game second).
 /// - Round 1: 0:20 (300 frames)
 /// - Round 2: 3:00 (2700 frames)
 /// - Round 3: 6:30 (5850 frames)
-pub const ROUND_FRAMES: [i32; MAX_ROUNDS] = [300, 2700, 5850];
+pub const ROUND_FRAMES: [i32; BASE_ROUNDS] = [300, 2700, 5850];
 
 /// Selection window per round in logic frames.
 /// 1800 frames = ~30s at fast GameSpeed=1 (~60 fps) or 120s at classic 15 fps.
 pub const PICK_WINDOW_FRAMES: i32 = 1800;
 
-/// Free rerolls granted per player per round.
-pub const FREE_REROLLS_PER_ROUND: i64 = 1;
+/// Free independent rerolls granted per card slot per round (LoL ARAM Mayhem style).
+pub const FREE_REROLLS_PER_SLOT: u8 = 1;
+
+/// Extra independent rerolls per card slot granted by `S10_DICE_MANIAC`.
+pub const DICE_MANIAC_BONUS_REROLLS: u8 = 2;
 
 /// Maximum combatant houses tracked in module memory.
 pub const MAX_HOUSES: usize = 32;
 
-/// Client -> Sim message opcodes (kept to 2-3 bytes).
+/// Maximum player rows displayed in the client All-Players Intel overlay.
+pub const MAX_INTEL_ROWS: usize = 8;
+
+/// Client -> Sim message opcodes (kept to 3 bytes).
 pub mod msg {
-    /// `[OP_PICK, round (1..=3), slot (0..=2)]`
+    /// `[OP_PICK, round (1..=4), slot (0..=2)]`
     pub const OP_PICK: u8 = 1;
-    /// `[OP_REROLL, round (1..=3)]`
+    /// `[OP_REROLL, round (1..=4), slot (0..=2)]` — rerolls a single card slot (LoL style).
     pub const OP_REROLL: u8 = 2;
 }
 
@@ -39,107 +48,113 @@ pub mod notify {
     pub const OFFER: &str = "HexOffer";
     /// Payload: `[round, augment_id, auto_picked (0/1)]`
     pub const PICKED: &str = "HexPicked";
-    /// Payload: `[round, tier, card0, card1, card2, rerolls_left]`
+    /// Payload: `[round, tier, card0, card1, card2, slot_idx, slot_rerolls_left]`
     pub const REROLLED: &str = "HexRerolled";
     /// Payload: `[augment_id, count, cell_x_lo, cell_x_hi, cell_y_lo, cell_y_hi]`
     pub const SPAWN: &str = "HexSpawn";
 }
 
-/// Returns the PNG emblem filename for an augment's visual archetype.
-pub const fn augment_icon(aug_id: u8) -> &'static str {
+/// Maps an augment ID to its archetype key (12 distinct LoL-style Hextech icons).
+pub const fn augment_icon_key(aug_id: u8) -> &'static str {
     match aug_id {
-        id::S01_WAR_BONDS
-        | id::S02_RAPID_ENGINEERING
-        | id::S08_FIELD_SALVAGE
-        | id::P08_ARMS_RACE => "hex_ico_econ.png",
-
+        id::S01_WAR_BONDS | id::S08_FIELD_SALVAGE => "econ",
+        id::S02_RAPID_ENGINEERING | id::P08_ARMS_RACE | id::P14_SECRET_PROTOCOL => "tech",
+        id::S03_ELITE_DRAFT | id::G11_VETERAN_CRADLE | id::P03_SECOND_WIND | id::P12_KILL_FRENZY => {
+            "veteran"
+        }
+        id::S04_IRON_BASTION
+        | id::S11_FIELD_REPAIR
+        | id::G04_REACTIVE_ARMOR
+        | id::G06_IRON_SUPPORT
+        | id::P10_IRON_TIDE => "defense",
+        id::S05_RECON_COMMAND | id::S06_BLITZ_MARCH | id::G03_GHOST_ARMOR | id::P05_CHRONO_VANGUARD => {
+            "tactics"
+        }
         id::S07_LONG_BARRELS
         | id::G01_BLOOD_BOUNTY
         | id::G07_OVERCLOCK_LOADER
         | id::P01_GLASS_CANNON
         | id::P02_DOUBLE_SALVO
-        | id::P04_ORBITAL_STRIKE
-        | id::P07_BERSERKER_BLOOD
-        | id::P11_PRISM_MATRIX => "hex_ico_offense.png",
+        | id::P07_BERSERKER_BLOOD => "offense",
+        id::S09_JEWELED_ROUNDS | id::G10_GIANT_SLAYER | id::G12_ARMOR_PIERCER | id::P13_THE_COLLECTOR => {
+            "crit"
+        }
+        id::S10_DICE_MANIAC | id::P15_ENCORE_DRAFT => "dice",
+        id::G09_AIR_SUPREMACY => "air",
+        id::P09_PSYCHIC_OVERCLOCK => "psychic",
+        id::P04_ORBITAL_STRIKE | id::P11_PRISM_MATRIX => "prism",
+        _ => "swarm",
+    }
+}
 
-        id::S04_IRON_BASTION
-        | id::G04_REACTIVE_ARMOR
-        | id::G06_IRON_SUPPORT
-        | id::P03_SECOND_WIND
-        | id::P10_IRON_TIDE => "hex_ico_defense.png",
-
-        id::S05_RECON_COMMAND
-        | id::S06_BLITZ_MARCH
-        | id::G03_GHOST_ARMOR
-        | id::P05_CHRONO_VANGUARD
-        | id::P09_PSYCHIC_OVERCLOCK => "hex_ico_tactics.png",
-
+/// Returns the 64x64 card emblem PNG filename for an augment.
+pub const fn augment_icon(aug_id: u8) -> &'static str {
+    match augment_icon_key(aug_id).as_bytes()[0] {
+        b'e' => "hex_ico_econ.png",
+        b'o' => "hex_ico_offense.png",
+        b'd' => match augment_icon_key(aug_id).as_bytes()[1] {
+            b'i' => "hex_ico_dice.png",
+            _ => "hex_ico_defense.png",
+        },
+        b't' => match augment_icon_key(aug_id).as_bytes()[1] {
+            b'e' => "hex_ico_tech.png",
+            _ => "hex_ico_tactics.png",
+        },
+        b'c' => "hex_ico_crit.png",
+        b'a' => "hex_ico_air.png",
+        b'p' => match augment_icon_key(aug_id).as_bytes()[1] {
+            b's' => "hex_ico_psychic.png",
+            _ => "hex_ico_prism.png",
+        },
+        b'v' => "hex_ico_veteran.png",
         _ => "hex_ico_swarm.png",
     }
 }
 
-/// Maps an augment ID to its 36x36 mini archetype emblem PNG (HUD medallions).
+/// Maps an augment ID to its 36x36 mini archetype emblem PNG (HUD hexagonal slots).
 pub const fn augment_mini_icon(aug_id: u8) -> &'static str {
-    match aug_id {
-        id::S01_WAR_BONDS
-        | id::S02_RAPID_ENGINEERING
-        | id::S08_FIELD_SALVAGE
-        | id::P08_ARMS_RACE => "hex_mini_econ.png",
-
-        id::S07_LONG_BARRELS
-        | id::G01_BLOOD_BOUNTY
-        | id::G07_OVERCLOCK_LOADER
-        | id::P01_GLASS_CANNON
-        | id::P02_DOUBLE_SALVO
-        | id::P04_ORBITAL_STRIKE
-        | id::P07_BERSERKER_BLOOD
-        | id::P11_PRISM_MATRIX => "hex_mini_offense.png",
-
-        id::S04_IRON_BASTION
-        | id::G04_REACTIVE_ARMOR
-        | id::G06_IRON_SUPPORT
-        | id::P03_SECOND_WIND
-        | id::P10_IRON_TIDE => "hex_mini_defense.png",
-
-        id::S05_RECON_COMMAND
-        | id::S06_BLITZ_MARCH
-        | id::G03_GHOST_ARMOR
-        | id::P05_CHRONO_VANGUARD
-        | id::P09_PSYCHIC_OVERCLOCK => "hex_mini_tactics.png",
-
+    match augment_icon_key(aug_id).as_bytes()[0] {
+        b'e' => "hex_mini_econ.png",
+        b'o' => "hex_mini_offense.png",
+        b'd' => match augment_icon_key(aug_id).as_bytes()[1] {
+            b'i' => "hex_mini_dice.png",
+            _ => "hex_mini_defense.png",
+        },
+        b't' => match augment_icon_key(aug_id).as_bytes()[1] {
+            b'e' => "hex_mini_tech.png",
+            _ => "hex_mini_tactics.png",
+        },
+        b'c' => "hex_mini_crit.png",
+        b'a' => "hex_mini_air.png",
+        b'p' => match augment_icon_key(aug_id).as_bytes()[1] {
+            b's' => "hex_mini_psychic.png",
+            _ => "hex_mini_prism.png",
+        },
+        b'v' => "hex_mini_veteran.png",
         _ => "hex_mini_swarm.png",
     }
 }
 
 /// Maps an augment ID to its 22x22 micro archetype emblem PNG (All-Players Intel rows).
 pub const fn augment_micro_icon(aug_id: u8) -> &'static str {
-    match aug_id {
-        id::S01_WAR_BONDS
-        | id::S02_RAPID_ENGINEERING
-        | id::S08_FIELD_SALVAGE
-        | id::P08_ARMS_RACE => "hex_micro_econ.png",
-
-        id::S07_LONG_BARRELS
-        | id::G01_BLOOD_BOUNTY
-        | id::G07_OVERCLOCK_LOADER
-        | id::P01_GLASS_CANNON
-        | id::P02_DOUBLE_SALVO
-        | id::P04_ORBITAL_STRIKE
-        | id::P07_BERSERKER_BLOOD
-        | id::P11_PRISM_MATRIX => "hex_micro_offense.png",
-
-        id::S04_IRON_BASTION
-        | id::G04_REACTIVE_ARMOR
-        | id::G06_IRON_SUPPORT
-        | id::P03_SECOND_WIND
-        | id::P10_IRON_TIDE => "hex_micro_defense.png",
-
-        id::S05_RECON_COMMAND
-        | id::S06_BLITZ_MARCH
-        | id::G03_GHOST_ARMOR
-        | id::P05_CHRONO_VANGUARD
-        | id::P09_PSYCHIC_OVERCLOCK => "hex_micro_tactics.png",
-
+    match augment_icon_key(aug_id).as_bytes()[0] {
+        b'e' => "hex_micro_econ.png",
+        b'o' => "hex_micro_offense.png",
+        b'd' => match augment_icon_key(aug_id).as_bytes()[1] {
+            b'i' => "hex_micro_dice.png",
+            _ => "hex_micro_defense.png",
+        },
+        b't' => match augment_icon_key(aug_id).as_bytes()[1] {
+            b'e' => "hex_micro_tech.png",
+            _ => "hex_micro_tactics.png",
+        },
+        b'c' => "hex_micro_crit.png",
+        b'a' => "hex_micro_air.png",
+        b'p' => match augment_icon_key(aug_id).as_bytes()[1] {
+            b's' => "hex_micro_psychic.png",
+            _ => "hex_micro_prism.png",
+        },
+        b'v' => "hex_micro_veteran.png",
         _ => "hex_micro_swarm.png",
     }
 }
@@ -148,42 +163,67 @@ pub const fn augment_micro_icon(aug_id: u8) -> &'static str {
 pub mod var {
     /// Global Public: packed 3-round tier plan: `t0 | (t1 << 4) | (t2 << 8)`.
     pub const TIER_PLAN: &str = "HexTierPlan";
-    /// Global Public: current round started (0..=3).
+    /// Global Public: current scheduled round started (0..=3).
     pub const ROUND: &str = "HexRound";
-    /// House Public: picked augments packed: `p1 | (p2 << 8) | (p3 << 16)`.
+    /// House Public: picked augments packed: `p0 | (p1 << 8) | (p2 << 16) | (p3 << 24)`.
     pub const PICKED: &str = "HexPicked";
-    /// House Private: pending offer round (0 = none, 1..=3 = active).
+    /// House Private: pending offer round (0 = none, 1..=4 = active).
     pub const OFFER_ROUND: &str = "HexOfferRound";
     /// House Private: packed 3 offered augment IDs: `c0 | (c1 << 8) | (c2 << 16) | (tier << 24)`.
     pub const OFFER_CARDS: &str = "HexOfferCards";
     /// House Private: deadline logic frame for the active offer.
     pub const OFFER_DEADLINE: &str = "HexOfferDeadline";
-    /// House Private: remaining rerolls for the active offer.
+    /// House Private: packed per-card rerolls: `r0 | (r1 << 8) | (r2 << 16)`.
     pub const REROLLS: &str = "HexRerolls";
     /// Object Private: 1 once Second Wind (P03) has triggered on this unit.
     pub const SECOND_WIND_USED: &str = "HexSWUsed";
+    /// Object Private: 1 for free bonus/summoned units (never refunded by S08 Field Salvage).
+    pub const FREE_UNIT: &str = "HexFreeUnit";
+    /// Object Private: Kill Frenzy (P12) stack count (0..=5).
+    pub const FRENZY_STACKS: &str = "HexFrenzy";
 }
 
-/// Packs 3 round tiers (each 1..=3) into one `i64`.
-pub const fn pack_tier_plan(tiers: [Tier; MAX_ROUNDS]) -> i64 {
+/// Packs 3 scheduled round tiers (each 1..=3) into one `i64`.
+pub const fn pack_tier_plan(tiers: [Tier; BASE_ROUNDS]) -> i64 {
     (tiers[0] as i64) | ((tiers[1] as i64) << 4) | ((tiers[2] as i64) << 8)
 }
 
-/// Unpacks round `round_idx` (0..3) tier from `HexTierPlan`.
+/// Unpacks round `round_idx` (0..3) tier from `HexTierPlan`; slot 3 is the bonus Gold round.
 pub const fn unpack_plan_tier(packed: i64, round_idx: usize) -> Option<Tier> {
-    if round_idx >= MAX_ROUNDS {
+    if round_idx == 3 {
+        return Some(Tier::Gold);
+    }
+    if round_idx >= BASE_ROUNDS {
         return None;
     }
     Tier::from_u8(((packed >> (round_idx * 4)) & 0xF) as u8)
 }
 
-/// Packs up to 3 picked augment IDs (`0` for empty) into one `i64`.
+/// Packs up to 4 picked augment IDs (`0` for empty) into one `i64`.
 pub const fn pack_picked(picked: [u8; MAX_ROUNDS]) -> i64 {
-    (picked[0] as i64) | ((picked[1] as i64) << 8) | ((picked[2] as i64) << 16)
+    (picked[0] as i64)
+        | ((picked[1] as i64) << 8)
+        | ((picked[2] as i64) << 16)
+        | ((picked[3] as i64) << 24)
 }
 
-/// Unpacks 3 picked augment IDs from `HexPicked`.
+/// Unpacks 4 picked augment IDs from `HexPicked`.
 pub const fn unpack_picked(packed: i64) -> [u8; MAX_ROUNDS] {
+    [
+        (packed & 0xFF) as u8,
+        ((packed >> 8) & 0xFF) as u8,
+        ((packed >> 16) & 0xFF) as u8,
+        ((packed >> 24) & 0xFF) as u8,
+    ]
+}
+
+/// Packs 3 per-card reroll counts into one `i64`.
+pub const fn pack_rerolls(r: [u8; 3]) -> i64 {
+    (r[0] as i64) | ((r[1] as i64) << 8) | ((r[2] as i64) << 16)
+}
+
+/// Unpacks 3 per-card reroll counts from `HexRerolls`.
+pub const fn unpack_rerolls(packed: i64) -> [u8; 3] {
     [
         (packed & 0xFF) as u8,
         ((packed >> 8) & 0xFF) as u8,
@@ -210,7 +250,7 @@ pub const fn unpack_offer(packed: i64) -> ([u8; 3], Option<Tier>) {
     (cards, tier)
 }
 
-/// Bit mask corresponding to augment `id` (`1..=24`).
+/// Bit mask corresponding to augment `id` (`1..=63`).
 pub const fn augment_bit(id: u8) -> u64 {
     if id == 0 || id >= 64 {
         0
@@ -222,7 +262,7 @@ pub const fn augment_bit(id: u8) -> u64 {
 /// Builds a `u64` augment mask from packed `HexPicked`.
 pub const fn mask_from_picked(packed: i64) -> u64 {
     let p = unpack_picked(packed);
-    augment_bit(p[0]) | augment_bit(p[1]) | augment_bit(p[2])
+    augment_bit(p[0]) | augment_bit(p[1]) | augment_bit(p[2]) | augment_bit(p[3])
 }
 
 /// Zero-allocation UTF-8 line builder (avoids `core::fmt` which emits an

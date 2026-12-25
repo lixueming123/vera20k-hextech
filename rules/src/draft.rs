@@ -1,11 +1,13 @@
-//! Augment draft scheduler: tier plan roll, weighted 3-card offers, rerolls,
-//! human pick validation, timeout fallback and AI auto-picking.
+//! Augment draft scheduler: tier plan roll, weighted 3-card offers, LoL-style
+//! per-card independent rerolls, bonus 4th-round encore, human pick validation,
+//! timeout fallback and AI auto-picking.
 
 use core::sync::atomic::Ordering::Relaxed;
 
 use hextech_data::{
-    AUGMENTS, FREE_REROLLS_PER_ROUND, Faction, Line, MAX_ROUNDS, PICK_WINDOW_FRAMES, ROUND_FRAMES,
-    Tier, augment_bit, by_id, pack_offer, pack_tier_plan, tier_name, unpack_offer,
+    AUGMENTS, BASE_ROUNDS, DICE_MANIAC_BONUS_REROLLS, FREE_REROLLS_PER_SLOT, Faction, Line,
+    MAX_ROUNDS, PICK_WINDOW_FRAMES, ROUND_FRAMES, Tier, augment_bit, by_id, id, pack_offer,
+    pack_rerolls, pack_tier_plan, tier_name, unpack_offer, unpack_rerolls,
 };
 use vera20k_sdk::get;
 use vera20k_sdk::prelude::*;
@@ -48,19 +50,32 @@ pub fn roll_tier_plan() {
     log(line.as_str());
 }
 
-/// Runs once per second (`frame % 15 == 0`) to trigger rounds, AI picks and
-/// human timeout fallbacks.
+/// Runs once per second (`frame % 15 == 0`) to trigger rounds, bonus encore
+/// drafts (`P15_ENCORE_DRAFT`), AI picks and human timeout fallbacks.
 pub fn tick_draft(now: i32) {
-    // 1. Check whether the next scheduled round should open.
+    // 1. Check whether the next scheduled round (1..=3) should open.
     let started = state::STARTED_ROUND.load(Relaxed) as usize;
-    if started < MAX_ROUNDS && now >= ROUND_FRAMES[started] {
+    if started < BASE_ROUNDS && now >= ROUND_FRAMES[started] {
         let next_round = (started + 1) as u8;
         state::STARTED_ROUND.store(u32::from(next_round), Relaxed);
         let _ = ROUND.set(i64::from(next_round));
         open_round(next_round, now);
     }
 
-    // 2. Process pending AI auto-picks and human timeout auto-picks.
+    // 2. Open bonus Round 4 (Gold) for any house that picked `P15_ENCORE_DRAFT`
+    // and currently has no open offer.
+    for slot in state::active_slots() {
+        let house = slot.house();
+        if get(house, Prop::IsDefeated) == Ok(1) {
+            continue;
+        }
+        if slot.encore_pending.load(Relaxed) != 0 && OFFER_ROUND.get(house).unwrap_or(0) <= 0 {
+            slot.encore_pending.store(0, Relaxed);
+            open_offer_for_slot(slot, 4, Tier::Gold, now);
+        }
+    }
+
+    // 3. Process pending AI auto-picks and human timeout auto-picks.
     for slot in state::active_slots() {
         let house = slot.house();
         if get(house, Prop::IsDefeated) == Ok(1) {
@@ -87,6 +102,45 @@ pub fn tick_draft(now: i32) {
     }
 }
 
+fn per_slot_rerolls_for(mask: u64) -> [u8; 3] {
+    let base = if (mask & augment_bit(id::S10_DICE_MANIAC)) != 0 {
+        FREE_REROLLS_PER_SLOT + DICE_MANIAC_BONUS_REROLLS
+    } else {
+        FREE_REROLLS_PER_SLOT
+    };
+    [base, base, base]
+}
+
+fn open_offer_for_slot(slot: &state::HouseSlot, round_num: u8, tier: Tier, now: i32) {
+    let house = slot.house();
+    let deadline = now + PICK_WINDOW_FRAMES;
+    // If a previous round somehow remained open, force-pick slot 0 first.
+    let prev = OFFER_ROUND.get(house).unwrap_or(0);
+    if prev > 0 {
+        commit_pick(house, prev as u8, 0, true);
+    }
+    let cards = roll_three_cards(
+        tier,
+        slot.side().to_faction(),
+        slot.mask(),
+        !slot.is_human(),
+        [0, 0, 0],
+    );
+    let packed = pack_offer(cards, tier);
+    let _ = OFFER_CARDS.set(house, packed);
+    let _ = OFFER_DEADLINE.set(house, i64::from(deadline));
+    let _ = REROLLS.set(house, pack_rerolls(per_slot_rerolls_for(slot.mask())));
+    let _ = OFFER_ROUND.set(house, i64::from(round_num));
+
+    if slot.is_human() {
+        let payload = [round_num, tier as u8, cards[0], cards[1], cards[2]];
+        let _ = HEX_OFFER.send(house, &payload);
+    } else {
+        // Deterministic 1..2 second delay so AI choices look natural.
+        slot.ai_pick_frame.store(now + random(15, 35), Relaxed);
+    }
+}
+
 fn open_round(round_num: u8, now: i32) {
     let tier = state::round_tier(round_num);
     let mut announce = Line::<160>::new();
@@ -95,40 +149,15 @@ fn open_round(round_num: u8, now: i32) {
         .num(i64::from(round_num))
         .text(" 轮【")
         .text(tier_name(tier))
-        .text("】强化已发放！按 F6 展开/收起，Alt+1/2/3 选择，Alt+R 刷新。");
+        .text("】强化已发放！点击卡片选择，点卡下骰子单卡刷新，F6 收起/展开。");
     log(announce.as_str());
 
-    let deadline = now + PICK_WINDOW_FRAMES;
     for slot in state::active_slots() {
         let house = slot.house();
         if get(house, Prop::IsDefeated) == Ok(1) {
             continue;
         }
-        // If a previous round somehow remained open, force-pick slot 0 first.
-        let prev = OFFER_ROUND.get(house).unwrap_or(0);
-        if prev > 0 {
-            commit_pick(house, prev as u8, 0, true);
-        }
-        let cards = roll_three_cards(
-            tier,
-            slot.side().to_faction(),
-            slot.mask(),
-            !slot.is_human(),
-            [0, 0, 0],
-        );
-        let packed = pack_offer(cards, tier);
-        let _ = OFFER_CARDS.set(house, packed);
-        let _ = OFFER_DEADLINE.set(house, i64::from(deadline));
-        let _ = REROLLS.set(house, FREE_REROLLS_PER_ROUND);
-        let _ = OFFER_ROUND.set(house, i64::from(round_num));
-
-        if slot.is_human() {
-            let payload = [round_num, tier as u8, cards[0], cards[1], cards[2]];
-            let _ = HEX_OFFER.send(house, &payload);
-        } else {
-            // Deterministic 1..2 second delay so AI choices look natural.
-            slot.ai_pick_frame.store(now + random(15, 35), Relaxed);
-        }
+        open_offer_for_slot(slot, round_num, tier, now);
     }
 }
 
@@ -146,9 +175,10 @@ pub fn handle_pick_msg(sender: House, round_num: u8, slot_idx: u8) {
     commit_pick(sender, round_num, slot_idx as usize, false);
 }
 
-/// Validates and applies a player's `OP_REROLL` message.
-pub fn handle_reroll_msg(sender: House, round_num: u8) {
-    if round_num == 0 || (round_num as usize) > MAX_ROUNDS {
+/// Validates and applies a player's `OP_REROLL` message for a single card slot
+/// (`slot_idx` in `0..3`, LoL ARAM Mayhem style).
+pub fn handle_reroll_msg(sender: House, round_num: u8, slot_idx: u8) {
+    if slot_idx >= 3 || round_num == 0 || (round_num as usize) > MAX_ROUNDS {
         return;
     }
     if get(sender, Prop::IsDefeated) == Ok(1) {
@@ -157,24 +187,50 @@ pub fn handle_reroll_msg(sender: House, round_num: u8) {
     if OFFER_ROUND.get(sender).unwrap_or(0) != i64::from(round_num) {
         return;
     }
-    let left = REROLLS.get(sender).unwrap_or(0);
-    if left <= 0 {
+    let mut rerolls = unpack_rerolls(REROLLS.get(sender).unwrap_or(0));
+    let s = slot_idx as usize;
+    if rerolls[s] == 0 {
         return;
     }
     let Some(slot) = state::slot_of(sender) else {
         return;
     };
-    let (prev_cards, tier_opt) = unpack_offer(OFFER_CARDS.get(sender).unwrap_or(0));
+    let (mut cards, tier_opt) = unpack_offer(OFFER_CARDS.get(sender).unwrap_or(0));
     let tier = tier_opt.unwrap_or_else(|| state::round_tier(round_num));
-    let cards = roll_three_cards(
+
+    let excluded_groups = excluded_groups_of(slot.mask());
+    // Never duplicate the other two currently shown cards, and prefer not rolling the same card.
+    let mut taken_mask = slot.mask();
+    for (i, &cid) in cards.iter().enumerate() {
+        if i != s && cid != 0 {
+            taken_mask |= augment_bit(cid);
+        }
+    }
+    let old_card = cards[s];
+    let replacement = weighted_pick(
         tier,
         slot.side().to_faction(),
-        slot.mask(),
+        taken_mask,
+        excluded_groups,
         false,
-        prev_cards,
-    );
-    let new_left = left - 1;
-    let _ = REROLLS.set(sender, new_left);
+        [old_card, 0, 0],
+    )
+    .or_else(|| {
+        weighted_pick(
+            tier,
+            slot.side().to_faction(),
+            taken_mask,
+            excluded_groups,
+            false,
+            [0, 0, 0],
+        )
+    });
+
+    if let Some(new_id) = replacement {
+        cards[s] = new_id;
+    }
+    rerolls[s] -= 1;
+    let _ = REROLLS.set(sender, pack_rerolls(rerolls));
     let _ = OFFER_CARDS.set(sender, pack_offer(cards, tier));
 
     let payload = [
@@ -183,7 +239,8 @@ pub fn handle_reroll_msg(sender: House, round_num: u8) {
         cards[0],
         cards[1],
         cards[2],
-        new_left as u8,
+        slot_idx,
+        rerolls[s],
     ];
     let _ = HEX_REROLLED.send(sender, &payload);
 }
@@ -238,7 +295,6 @@ fn pick_best_for_ai(cards: [u8; 3]) -> usize {
     let mut best_score = 0u32;
     for (idx, &cid) in cards.iter().enumerate() {
         let w = by_id(cid).map_or(1, |d| u32::from(d.ai_weight));
-        // Add a small deterministic jitter so AI variety stays lively.
         let score = w.saturating_mul(10) + (random(0, 99) as u32);
         if score > best_score {
             best_score = score;
@@ -248,8 +304,18 @@ fn pick_best_for_ai(cards: [u8; 3]) -> usize {
     best_slot
 }
 
+fn excluded_groups_of(owned_mask: u64) -> u32 {
+    let mut excluded_groups = 0u32;
+    for def in &AUGMENTS {
+        if (owned_mask & augment_bit(def.id)) != 0 && def.excl_group != 0 {
+            excluded_groups |= 1u32 << def.excl_group;
+        }
+    }
+    excluded_groups
+}
+
 /// Rolls 3 distinct augments of `tier` matching `faction`, avoiding already-picked
-/// cards, exclusivity-group conflicts, and (when possible) `avoid` cards from a reroll.
+/// cards, exclusivity-group conflicts, and (when possible) `avoid` cards.
 fn roll_three_cards(
     tier: Tier,
     faction: Faction,
@@ -257,17 +323,11 @@ fn roll_three_cards(
     for_ai: bool,
     avoid: [u8; 3],
 ) -> [u8; 3] {
-    let mut excluded_groups = 0u32;
-    for def in &AUGMENTS {
-        if (owned_mask & augment_bit(def.id)) != 0 && def.excl_group != 0 {
-            excluded_groups |= 1u32 << def.excl_group;
-        }
-    }
+    let excluded_groups = excluded_groups_of(owned_mask);
 
     let mut result = [0u8; 3];
     let mut chosen_mask = owned_mask;
     for slot in &mut result {
-        // First pass: also skip `avoid` cards.
         let pick = weighted_pick(tier, faction, chosen_mask, excluded_groups, for_ai, avoid)
             .or_else(|| {
                 weighted_pick(tier, faction, chosen_mask, excluded_groups, for_ai, [0, 0, 0])

@@ -1,4 +1,4 @@
-//! Complete 24-card Hextech Augment catalog (8 Silver, 8 Gold, 8 Prismatic).
+//! Complete 38-card Hextech Augment catalog (11 Silver, 12 Gold, 15 Prismatic).
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -27,9 +27,9 @@ pub const fn tier_name(tier: Tier) -> &'static str {
     }
 }
 
-/// Stable numeric IDs for all 24 augments (`1..=24`).
+/// Stable numeric IDs for all 38 augments (`1..=38`).
 pub mod id {
-    // Silver (1..=8)
+    // Silver (1..=8, 28..=30)
     pub const S01_WAR_BONDS: u8 = 1;
     pub const S02_RAPID_ENGINEERING: u8 = 2;
     pub const S03_ELITE_DRAFT: u8 = 3;
@@ -39,7 +39,7 @@ pub mod id {
     pub const S07_LONG_BARRELS: u8 = 7;
     pub const S08_FIELD_SALVAGE: u8 = 8;
 
-    // Gold (9..=16)
+    // Gold (9..=16, 31..=34)
     pub const G01_BLOOD_BOUNTY: u8 = 9;
     pub const G02_RAD_MARTYRDOM: u8 = 10;
     pub const G03_GHOST_ARMOR: u8 = 11;
@@ -49,7 +49,7 @@ pub mod id {
     pub const G07_OVERCLOCK_LOADER: u8 = 15;
     pub const G08_ELITE_PARADROP: u8 = 16;
 
-    // Prismatic (17..=27)
+    // Prismatic (17..=27, 35..=38)
     pub const P01_GLASS_CANNON: u8 = 17;
     pub const P02_DOUBLE_SALVO: u8 = 18;
     pub const P03_SECOND_WIND: u8 = 19;
@@ -62,6 +62,23 @@ pub mod id {
     pub const P09_PSYCHIC_OVERCLOCK: u8 = 25;
     pub const P10_IRON_TIDE: u8 = 26;
     pub const P11_PRISM_MATRIX: u8 = 27;
+
+    // New Silver (28..=30)
+    pub const S09_JEWELED_ROUNDS: u8 = 28;
+    pub const S10_DICE_MANIAC: u8 = 29;
+    pub const S11_FIELD_REPAIR: u8 = 30;
+
+    // New Gold (31..=34)
+    pub const G09_AIR_SUPREMACY: u8 = 31;
+    pub const G10_GIANT_SLAYER: u8 = 32;
+    pub const G11_VETERAN_CRADLE: u8 = 33;
+    pub const G12_ARMOR_PIERCER: u8 = 34;
+
+    // New Prismatic (35..=38)
+    pub const P12_KILL_FRENZY: u8 = 35;
+    pub const P13_THE_COLLECTOR: u8 = 36;
+    pub const P14_SECRET_PROTOCOL: u8 = 37;
+    pub const P15_ENCORE_DRAFT: u8 = 38;
 }
 
 /// Faction restriction for an augment (`Any` = all factions).
@@ -93,7 +110,7 @@ pub struct AugmentDef {
     pub excl_group: u8,
 }
 
-pub const AUGMENTS: [AugmentDef; 27] = [
+pub const AUGMENTS: [AugmentDef; 38] = [
     // ======================== SILVER (8) ========================
     AugmentDef {
         id: id::S01_WAR_BONDS,
@@ -416,10 +433,145 @@ pub const AUGMENTS: [AugmentDef; 27] = [
         faction: Faction::Allied,
         name: "光棱矩阵",
         desc_line1: "光棱/幻影/超时空射程+2/火力+25%",
-        desc_line2: "射速+35%，光棱系双光束折射，赠光棱",
+        desc_line2: "射速+35%/双光束折射，赠光棱",
         tag: "盟军专属",
         weight: 160,
         ai_weight: 140,
+        excl_group: 0,
+    },
+    // ======================== NEW SILVER (3) ========================
+    AugmentDef {
+        id: id::S09_JEWELED_ROUNDS,
+        tier: Tier::Silver,
+        faction: Faction::Any,
+        name: "珠光弹头",
+        desc_line1: "全军所有单位攻击获得 20% 暴击率",
+        desc_line2: "暴击命中时造成 150% 伤害",
+        tag: "暴击",
+        weight: 100,
+        ai_weight: 110,
+        excl_group: 0,
+    },
+    AugmentDef {
+        id: id::S10_DICE_MANIAC,
+        tier: Tier::Silver,
+        faction: Faction::Any,
+        name: "掷骰狂人",
+        desc_line1: "立即获得 $1000 军费补助",
+        desc_line2: "之后每轮每张卡 +2 次独立刷新",
+        tag: "刷新",
+        weight: 95,
+        ai_weight: 40,
+        excl_group: 0,
+    },
+    AugmentDef {
+        id: id::S11_FIELD_REPAIR,
+        tier: Tier::Silver,
+        faction: Faction::Any,
+        name: "战地急修",
+        desc_line1: "己方所有受损地面载具每 5 秒",
+        desc_line2: "自动修复 3% 最大生命值",
+        tag: "续航",
+        weight: 100,
+        ai_weight: 110,
+        excl_group: 0,
+    },
+    // ======================== NEW GOLD (4) ========================
+    AugmentDef {
+        id: id::G09_AIR_SUPREMACY,
+        tier: Tier::Gold,
+        faction: Faction::Any,
+        name: "制空霸权",
+        desc_line1: "空军移速+25%/甲+30%/射速+30%",
+        desc_line2: "立即获赠老兵主力空中单位增援",
+        tag: "空军",
+        weight: 95,
+        ai_weight: 90,
+        excl_group: 0,
+    },
+    AugmentDef {
+        id: id::G10_GIANT_SLAYER,
+        tier: Tier::Gold,
+        faction: Faction::Any,
+        name: "巨人杀手",
+        desc_line1: "己方步兵与轻型载具(生命<450)",
+        desc_line2: "攻击重型载具时造成 +35% 额外伤害",
+        tag: "反重甲",
+        weight: 100,
+        ai_weight: 105,
+        excl_group: 0,
+    },
+    AugmentDef {
+        id: id::G11_VETERAN_CRADLE,
+        tier: Tier::Gold,
+        faction: Faction::Any,
+        name: "老兵摇篮",
+        desc_line1: "全军击杀获取双倍晋升经验",
+        desc_line2: "升星立即回满血并获 8 秒金光狂暴",
+        tag: "晋升",
+        weight: 100,
+        ai_weight: 110,
+        excl_group: 0,
+    },
+    AugmentDef {
+        id: id::G12_ARMOR_PIERCER,
+        tier: Tier::Gold,
+        faction: Faction::Any,
+        name: "破盾穿甲",
+        desc_line1: "全军火力 +15%、暴击率 +15%",
+        desc_line2: "对建筑与重型目标额外 +20% 伤害",
+        tag: "穿甲",
+        weight: 100,
+        ai_weight: 115,
+        excl_group: 0,
+    },
+    // ======================== NEW PRISMATIC (4) ========================
+    AugmentDef {
+        id: id::P12_KILL_FRENZY,
+        tier: Tier::Prismatic,
+        faction: Faction::Any,
+        name: "海牛狂热",
+        desc_line1: "每次击杀叠 1 层狂热(上限 5 层)",
+        desc_line2: "满层获得射速 +50% 与移速 +30%",
+        tag: "连杀",
+        weight: 100,
+        ai_weight: 115,
+        excl_group: 0,
+    },
+    AugmentDef {
+        id: id::P13_THE_COLLECTOR,
+        tier: Tier::Prismatic,
+        faction: Faction::Any,
+        name: "收集者处决",
+        desc_line1: "全军暴击率 +30%(暴击伤害 175%)",
+        desc_line2: "直接处决 <15% 血敌军并赏 $150",
+        tag: "处决",
+        weight: 100,
+        ai_weight: 115,
+        excl_group: 0,
+    },
+    AugmentDef {
+        id: id::P14_SECRET_PROTOCOL,
+        tier: Tier::Prismatic,
+        faction: Faction::Any,
+        name: "秘密科技协议",
+        desc_line1: "立即召唤 2 辆跨阵营三星顶级重坦",
+        desc_line2: "且 45 秒内全阵营建造无视科技前提",
+        tag: "黑科技",
+        weight: 95,
+        ai_weight: 105,
+        excl_group: 0,
+    },
+    AugmentDef {
+        id: id::P15_ENCORE_DRAFT,
+        tier: Tier::Prismatic,
+        faction: Faction::Any,
+        name: "再接再厉",
+        desc_line1: "立即获得 $1200 并额外开启",
+        desc_line2: "1 轮黄金级海克斯三选一(共 4 槽)",
+        tag: "额外强化",
+        weight: 90,
+        ai_weight: 100,
         excl_group: 0,
     },
 ];

@@ -26,6 +26,9 @@ pub const HEX_REFLECT_WH: &str = "HexReflectWH";
 /// Dedicated precision anti-army orbital strike warhead for `P04_ORBITAL_STRIKE`
 /// (tight spread, minimal 15% building damage so it can never one-shot a base).
 pub const HEX_ORBITAL_WH: &str = "HexOrbitalWH";
+/// Dedicated enemy-only radiation martyrdom warhead for `G02_RAD_MARTYRDOM`
+/// (solid anti-infantry & anti-vehicle verses, never harms allies).
+pub const HEX_RAD_DEATH_WH: &str = "HexRadDeathWH";
 
 /// Fast ROF cap for doubled multi-target mind-control weapons so units can
 /// capture consecutive targets smoothly without sitting idle for 7-13 seconds.
@@ -386,6 +389,19 @@ pub fn apply_rules_patches() {
     patch_mastermind_overload_table();
     register_reflect_warhead();
     register_orbital_warhead();
+    register_rad_death_warhead();
+}
+
+fn register_rad_death_warhead() {
+    let _ = Rules::set("Warheads", "903", HEX_RAD_DEATH_WH);
+    // Strong vs infantry and vehicles, modest vs buildings; applied only to enemies in code.
+    let _ = Rules::set(
+        HEX_RAD_DEATH_WH,
+        "Verses",
+        "100%,100%,100%,85%,80%,75%,25%,25%,25%,0%,0%",
+    );
+    let _ = Rules::set(HEX_RAD_DEATH_WH, "CellSpread", "0");
+    let _ = Rules::set(HEX_RAD_DEATH_WH, "AffectsAllies", "no");
 }
 
 fn register_reflect_warhead() {

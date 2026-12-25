@@ -26,6 +26,8 @@ vera20k_sdk::vars! {
     pub static OFFER_DEADLINE: HouseVar = ("HexOfferDeadline", Private, 0);
     pub static REROLLS: HouseVar = ("HexRerolls", Private, 0);
     pub static SECOND_WIND_USED: ObjectVar = ("HexSWUsed", Private, 0);
+    pub static FREE_UNIT: ObjectVar = ("HexFreeUnit", Private, 0);
+    pub static FRENZY_STACKS: ObjectVar = ("HexFrenzy", Private, 0);
 }
 
 vera20k_sdk::notify_names! {
@@ -41,6 +43,8 @@ const EV_KILL_VEHICLE: i32 = 2;
 const EV_KILL_OTHER: i32 = 3;
 const EV_BERSERK: i32 = 4;
 const EV_STOCK_MIND_FIRE: i32 = 5;
+const EV_REFLECT: i32 = 6;
+const EV_PROMOTED: i32 = 7;
 
 const DEC_TAKE_DAMAGE: i32 = 10;
 const DEC_FIRE: i32 = 11;
@@ -58,7 +62,7 @@ fn setup_triggers() {
     let kill_veh = Trigger::on(Event::KILLED).enqueue(EV_KILL_VEHICLE).done().ok();
     let kill_other = Trigger::on(Event::KILLED).enqueue(EV_KILL_OTHER).done().ok();
 
-    // Heavy triggers start disabled until at least one house picks P02/P03/P07.
+    // Heavy triggers start disabled until at least one house picks their augment.
     let berserk = Trigger::on(Event::TAKE_DAMAGE)
         .disabled()
         .where_prop(Prop::HealthPercent, Op::Lt, 50)
@@ -67,6 +71,26 @@ fn setup_triggers() {
         .ok();
     if let Some(t) = berserk {
         state::TRIG_BERSERK.store(t.0, Relaxed);
+    }
+
+    // Separate unfiltered TAKE_DAMAGE trigger for G04 Reactive Armor so it reflects
+    // at 1..100% HP (never gated on HealthPercent < 50).
+    let reflect = Trigger::on(Event::TAKE_DAMAGE)
+        .disabled()
+        .enqueue(EV_REFLECT)
+        .done()
+        .ok();
+    if let Some(t) = reflect {
+        state::TRIG_REFLECT.store(t.0, Relaxed);
+    }
+
+    let promoted = Trigger::on(Event::PROMOTED)
+        .disabled()
+        .enqueue(EV_PROMOTED)
+        .done()
+        .ok();
+    if let Some(t) = promoted {
+        state::TRIG_PROMOTED.store(t.0, Relaxed);
     }
 
     let dec_dmg = Trigger::on(Event::TAKE_DAMAGE)
@@ -99,19 +123,29 @@ fn setup_triggers() {
             if let Some(t) = birth {
                 let _ = t.bind(ty);
             }
+            // Bind synchronous damage decisions across all combat categories for
+            // crits (S09/G12/P13), Giant Slayer (G10), Armor Piercer (G12) and Second Wind (P03).
+            if matches!(cat, 0..=3) {
+                if let Some(t) = dec_dmg {
+                    let _ = t.bind(ty);
+                }
+            }
             match cat {
                 // Vehicle
                 1 => {
                     if let Some(t) = kill_veh {
                         let _ = t.bind(ty);
                     }
-                    if let Some(t) = dec_dmg {
-                        let _ = t.bind(ty);
-                    }
                     if let Some(t) = dec_fire {
                         let _ = t.bind(ty);
                     }
                     if let Some(t) = berserk {
+                        let _ = t.bind(ty);
+                    }
+                    if let Some(t) = reflect {
+                        let _ = t.bind(ty);
+                    }
+                    if let Some(t) = promoted {
                         let _ = t.bind(ty);
                     }
                 }
@@ -121,6 +155,12 @@ fn setup_triggers() {
                         let _ = t.bind(ty);
                     }
                     if let Some(t) = berserk {
+                        let _ = t.bind(ty);
+                    }
+                    if let Some(t) = reflect {
+                        let _ = t.bind(ty);
+                    }
+                    if let Some(t) = promoted {
                         let _ = t.bind(ty);
                     }
                 }
@@ -154,8 +194,8 @@ fn setup_triggers() {
 }
 
 fn tick() {
-    // Immediate same-frame flush for Second Wind (P03) intercepts.
-    effects::flush_second_wind();
+    // Immediate same-frame flush for Second Wind (P03) and Collector (P13) intercepts.
+    effects::flush_same_frame();
 
     let now = frame();
     if now % 15 != 0 {
@@ -173,8 +213,8 @@ fn handle_message(sender: House, data: &[u8]) {
         msg::OP_PICK if data.len() == 3 => {
             draft::handle_pick_msg(sender, data[1], data[2]);
         }
-        msg::OP_REROLL if data.len() == 2 => {
-            draft::handle_reroll_msg(sender, data[1]);
+        msg::OP_REROLL if data.len() == 3 => {
+            draft::handle_reroll_msg(sender, data[1], data[2]);
         }
         _ => {}
     }
@@ -189,6 +229,8 @@ vera20k_sdk::on_events!(
     EV_KILL_OTHER => effects::on_killed_other,
     EV_BERSERK => effects::on_take_damage_berserk,
     EV_STOCK_MIND_FIRE => effects::on_stock_mind_fire,
+    EV_REFLECT => effects::on_take_damage_reflect,
+    EV_PROMOTED => effects::on_promoted,
 );
 vera20k_sdk::on_decide!(
     shared_delivery:
