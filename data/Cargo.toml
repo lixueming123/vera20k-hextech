@@ -1,0 +1,9 @@
+[package]
+name = "hextech-data"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Shared augment definitions, protocol constants and no_std text helpers for Hextech Protocol"
+
+[lib]
+path = "src/lib.rs"

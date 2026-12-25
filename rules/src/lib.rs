@@ -1,0 +1,198 @@
+//! Hextech Protocol — `rules.wasm` (lockstep simulation module).
+//!
+//! Runs identically on every peer (desktop and browser), automatically
+//! serialized into saves and included in multiplayer frame checksums.
+#![no_std]
+
+mod draft;
+mod effects;
+mod rules_patch;
+mod state;
+
+use core::sync::atomic::Ordering::Relaxed;
+
+use hextech_data::msg;
+use vera20k_sdk::get;
+use vera20k_sdk::prelude::*;
+
+// ------------------------------------------------ Declared variables & notify
+
+vera20k_sdk::vars! {
+    pub static TIER_PLAN: GlobalVar = ("HexTierPlan", Public, 0);
+    pub static ROUND: GlobalVar = ("HexRound", Public, 0);
+    pub static PICKED: HouseVar = ("HexPicked", Public, 0);
+    pub static OFFER_ROUND: HouseVar = ("HexOfferRound", Private, 0);
+    pub static OFFER_CARDS: HouseVar = ("HexOfferCards", Private, 0);
+    pub static OFFER_DEADLINE: HouseVar = ("HexOfferDeadline", Private, 0);
+    pub static REROLLS: HouseVar = ("HexRerolls", Private, 0);
+    pub static SECOND_WIND_USED: ObjectVar = ("HexSWUsed", Private, 0);
+}
+
+vera20k_sdk::notify_names! {
+    pub static HEX_OFFER: Notify = "HexOffer";
+    pub static HEX_PICKED: Notify = "HexPicked";
+    pub static HEX_REROLLED: Notify = "HexRerolled";
+    pub static HEX_SPAWN: Notify = "HexSpawn";
+}
+
+// Dispatch keys for delivered events and synchronous decisions.
+const EV_BIRTH: i32 = 1;
+const EV_KILL_VEHICLE: i32 = 2;
+const EV_KILL_OTHER: i32 = 3;
+const EV_BERSERK: i32 = 4;
+const EV_STOCK_MIND_FIRE: i32 = 5;
+
+const DEC_TAKE_DAMAGE: i32 = 10;
+const DEC_FIRE: i32 = 11;
+
+// ------------------------------------------------------------- Lifecycle
+
+fn start() {
+    state::init_houses();
+    draft::roll_tier_plan();
+    setup_triggers();
+}
+
+fn setup_triggers() {
+    let birth = Trigger::on(Event::BIRTH).enqueue(EV_BIRTH).done().ok();
+    let kill_veh = Trigger::on(Event::KILLED).enqueue(EV_KILL_VEHICLE).done().ok();
+    let kill_other = Trigger::on(Event::KILLED).enqueue(EV_KILL_OTHER).done().ok();
+
+    // Heavy triggers start disabled until at least one house picks P02/P03/P07.
+    let berserk = Trigger::on(Event::TAKE_DAMAGE)
+        .disabled()
+        .where_prop(Prop::HealthPercent, Op::Lt, 50)
+        .enqueue(EV_BERSERK)
+        .done()
+        .ok();
+    if let Some(t) = berserk {
+        state::TRIG_BERSERK.store(t.0, Relaxed);
+    }
+
+    let dec_dmg = Trigger::on(Event::TAKE_DAMAGE)
+        .disabled()
+        .decide_sync(DEC_TAKE_DAMAGE)
+        .ok();
+    if let Some(t) = dec_dmg {
+        state::TRIG_DAMAGE_DECIDE.store(t.0, Relaxed);
+    }
+
+    let dec_fire = Trigger::on(Event::FIRE)
+        .disabled()
+        .decide_sync(DEC_FIRE)
+        .ok();
+    if let Some(t) = dec_fire {
+        state::TRIG_FIRE_DECIDE.store(t.0, Relaxed);
+    }
+
+    // Bind every TechnoType once during scenario start (generous 5M one-time budget).
+    let mut buf = [0i64; 64];
+    let mut after = 0;
+    loop {
+        let Ok((n, next)) = Find::types(TypeRef::any(NameKind::TechnoType)).page(&mut buf, after)
+        else {
+            break;
+        };
+        for &raw in &buf[..n] {
+            let ty = TypeRef(raw);
+            let cat = get(ty, Prop::Category).unwrap_or(-1);
+            if let Some(t) = birth {
+                let _ = t.bind(ty);
+            }
+            match cat {
+                // Vehicle
+                1 => {
+                    if let Some(t) = kill_veh {
+                        let _ = t.bind(ty);
+                    }
+                    if let Some(t) = dec_dmg {
+                        let _ = t.bind(ty);
+                    }
+                    if let Some(t) = dec_fire {
+                        let _ = t.bind(ty);
+                    }
+                    if let Some(t) = berserk {
+                        let _ = t.bind(ty);
+                    }
+                }
+                // Infantry or Aircraft
+                0 | 2 => {
+                    if let Some(t) = kill_other {
+                        let _ = t.bind(ty);
+                    }
+                    if let Some(t) = berserk {
+                        let _ = t.bind(ty);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if next == 0 {
+            break;
+        }
+        after = next;
+    }
+
+    // Also bind fire decisions to Kirov (`ZEP`, Aircraft) and Prism Tower (`ATESLA`, Building)
+    // for faction-exclusive Prismatic augments (`P10_IRON_TIDE`, `P11_PRISM_MATRIX`).
+    if let Some(t) = dec_fire {
+        for special in ["ZEP", "ATESLA"] {
+            if let Ok(ty) = TypeRef::techno_type(special) {
+                let _ = t.bind(ty);
+            }
+        }
+    }
+
+    // Track captures by stock (non-P09) Masterminds so they still overload at 4..5 captives
+    // while `[CombatDamage] OverloadCount` starts at 5 for clean P09 `MIND2` behavior.
+    if let Ok(mind_ty) = TypeRef::techno_type("MIND") {
+        let _ = Trigger::on(Event::FIRE)
+            .bind(mind_ty)
+            .enqueue(EV_STOCK_MIND_FIRE)
+            .done();
+    }
+}
+
+fn tick() {
+    // Immediate same-frame flush for Second Wind (P03) intercepts.
+    effects::flush_second_wind();
+
+    let now = frame();
+    if now % 15 != 0 {
+        return;
+    }
+    draft::tick_draft(now);
+    effects::tick_periodic(now);
+}
+
+fn handle_message(sender: House, data: &[u8]) {
+    let Some(&op) = data.first() else {
+        return;
+    };
+    match op {
+        msg::OP_PICK if data.len() == 3 => {
+            draft::handle_pick_msg(sender, data[1], data[2]);
+        }
+        msg::OP_REROLL if data.len() == 2 => {
+            draft::handle_reroll_msg(sender, data[1]);
+        }
+        _ => {}
+    }
+}
+
+vera20k_sdk::on_rules!(rules_patch::apply_rules_patches);
+vera20k_sdk::on_scenario_start!(start);
+vera20k_sdk::on_frame!(tick);
+vera20k_sdk::on_events!(
+    EV_BIRTH => effects::on_birth,
+    EV_KILL_VEHICLE => effects::on_killed_vehicle,
+    EV_KILL_OTHER => effects::on_killed_other,
+    EV_BERSERK => effects::on_take_damage_berserk,
+    EV_STOCK_MIND_FIRE => effects::on_stock_mind_fire,
+);
+vera20k_sdk::on_decide!(
+    shared_delivery:
+    DEC_TAKE_DAMAGE => effects::decide_take_damage,
+    DEC_FIRE => effects::decide_fire,
+);
+vera20k_sdk::on_message!(shared_delivery: handle_message);

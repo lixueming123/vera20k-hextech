@@ -1,0 +1,14 @@
+[package]
+name = "hextech-rules"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Hextech Protocol rules.wasm: lockstep augment drafting, modifiers, triggers and AI drafting"
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+hextech-data = { path = "../data" }
+vera20k-sdk = { path = "../../wasm-sdk/rust/vera20k-sdk" }
