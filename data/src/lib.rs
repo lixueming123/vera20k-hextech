@@ -175,10 +175,20 @@ pub mod var {
     pub const OFFER_DEADLINE: &str = "HexOfferDeadline";
     /// House Private: packed per-card rerolls: `r0 | (r1 << 8) | (r2 << 16)`.
     pub const REROLLS: &str = "HexRerolls";
+    /// House Private: target logic frame for next G06 Iron Curtain recharge (`0` = inactive).
+    pub const IRON_NEXT: &str = "HexIronNext";
+    /// House Private: target logic frame for next G08 Elite Paradrop (`0` = inactive).
+    pub const PARADROP_NEXT: &str = "HexDropNext";
+    /// House Private: target logic frame for next P04 Orbital Strike (`0` = inactive).
+    pub const ORBITAL_NEXT: &str = "HexOrbNext";
+    /// House Private: logic frame when P14 Secret Protocol free-tech expires (`0` = inactive).
+    pub const SECRET_UNTIL: &str = "HexSecUntil";
     /// Object Private: 1 once Second Wind (P03) has triggered on this unit.
     pub const SECOND_WIND_USED: &str = "HexSWUsed";
     /// Object Private: 1 for free bonus/summoned units (never refunded by S08 Field Salvage).
     pub const FREE_UNIT: &str = "HexFreeUnit";
+    /// Object Private: 1 once on-map birth hooks (S03/G05/passives) have finalized for this object.
+    pub const BIRTH_DONE: &str = "HexBirthDone";
     /// Object Private: Kill Frenzy (P12) stack count (0..=5).
     pub const FRENZY_STACKS: &str = "HexFrenzy";
 }

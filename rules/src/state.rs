@@ -159,6 +159,19 @@ const BERSERK_CAP: usize = 128;
 static BERSERK_UNITS: [AtomicI64; BERSERK_CAP] = [const { AtomicI64::new(NO_HANDLE) }; BERSERK_CAP];
 static BERSERK_LEN: AtomicU32 = AtomicU32::new(0);
 
+/// Queue of newly created in-limbo factory objects (`OnMap == 0` at `Event::BIRTH`)
+/// waiting to exit onto the map (`OnMap == 1`) before finalizing G05/S03/P09/passives.
+const LIMBO_CAP: usize = 128;
+static LIMBO_UNITS: [AtomicI64; LIMBO_CAP] = [const { AtomicI64::new(NO_HANDLE) }; LIMBO_CAP];
+static LIMBO_LEN: AtomicU32 = AtomicU32::new(0);
+
+/// In-memory mirror of free/summoned unit handles so `S08_FIELD_SALVAGE` and
+/// `G05_SWARM_DOCTRINE` still recognize free units even if `ObjectVar::get`
+/// returns `Status::Gone` on a dead object during `Event::KILLED`.
+const FREE_CAP: usize = 256;
+static FREE_HANDLES: [AtomicI64; FREE_CAP] = [const { AtomicI64::new(NO_HANDLE) }; FREE_CAP];
+static FREE_CURSOR: AtomicU32 = AtomicU32::new(0);
+
 pub fn set_plan(packed: i64) {
     PLAN.store(packed, Relaxed);
 }
@@ -501,6 +514,77 @@ pub fn retain_berserk(mut keep: impl FnMut(Techno) -> bool) {
         slot.store(NO_HANDLE, Relaxed);
     }
     BERSERK_LEN.store(write as u32, Relaxed);
+}
+
+pub fn track_limbo(unit: Techno) {
+    if unit.is_none() {
+        return;
+    }
+    let len = (LIMBO_LEN.load(Relaxed) as usize).min(LIMBO_CAP);
+    for slot in &LIMBO_UNITS[..len] {
+        if slot.load(Relaxed) == unit.0 {
+            return;
+        }
+    }
+    if len < LIMBO_CAP {
+        LIMBO_UNITS[len].store(unit.0, Relaxed);
+        LIMBO_LEN.store((len + 1) as u32, Relaxed);
+    }
+}
+
+pub fn retain_limbo(mut keep: impl FnMut(Techno) -> bool) {
+    let len = (LIMBO_LEN.load(Relaxed) as usize).min(LIMBO_CAP);
+    if len == 0 {
+        return;
+    }
+    // Snapshot current entries so callbacks spawning new objects cannot corrupt iteration.
+    let mut local = [NO_HANDLE; LIMBO_CAP];
+    for (dst, src) in local[..len].iter_mut().zip(&LIMBO_UNITS[..len]) {
+        *dst = src.swap(NO_HANDLE, Relaxed);
+    }
+    LIMBO_LEN.store(0, Relaxed);
+    for &raw in &local[..len] {
+        if raw != NO_HANDLE && keep(Techno(raw)) {
+            track_limbo(Techno(raw));
+        }
+    }
+}
+
+pub fn record_free_unit(unit: Techno) {
+    if unit.is_none() || is_free_unit_cached(unit) {
+        return;
+    }
+    for slot in &FREE_HANDLES {
+        if slot.load(Relaxed) == NO_HANDLE {
+            slot.store(unit.0, Relaxed);
+            return;
+        }
+    }
+    let idx = (FREE_CURSOR.fetch_add(1, Relaxed) as usize) % FREE_CAP;
+    FREE_HANDLES[idx].store(unit.0, Relaxed);
+}
+
+pub fn is_free_unit_cached(unit: Techno) -> bool {
+    if unit.is_none() {
+        return false;
+    }
+    for slot in &FREE_HANDLES {
+        if slot.load(Relaxed) == unit.0 {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn clear_free_unit(unit: Techno) {
+    if unit.is_none() {
+        return;
+    }
+    for slot in &FREE_HANDLES {
+        if slot.load(Relaxed) == unit.0 {
+            slot.store(NO_HANDLE, Relaxed);
+        }
+    }
 }
 
 fn eq_ignore_ascii_case(a: &str, b: &str) -> bool {

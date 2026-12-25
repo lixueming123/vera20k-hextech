@@ -25,8 +25,13 @@ vera20k_sdk::vars! {
     pub static OFFER_CARDS: HouseVar = ("HexOfferCards", Private, 0);
     pub static OFFER_DEADLINE: HouseVar = ("HexOfferDeadline", Private, 0);
     pub static REROLLS: HouseVar = ("HexRerolls", Private, 0);
+    pub static IRON_NEXT: HouseVar = ("HexIronNext", Private, 0);
+    pub static PARADROP_NEXT: HouseVar = ("HexDropNext", Private, 0);
+    pub static ORBITAL_NEXT: HouseVar = ("HexOrbNext", Private, 0);
+    pub static SECRET_UNTIL: HouseVar = ("HexSecUntil", Private, 0);
     pub static SECOND_WIND_USED: ObjectVar = ("HexSWUsed", Private, 0);
     pub static FREE_UNIT: ObjectVar = ("HexFreeUnit", Private, 0);
+    pub static BIRTH_DONE: ObjectVar = ("HexBirthDone", Private, 0);
     pub static FRENZY_STACKS: ObjectVar = ("HexFrenzy", Private, 0);
 }
 
@@ -63,9 +68,11 @@ fn setup_triggers() {
     let kill_other = Trigger::on(Event::KILLED).enqueue(EV_KILL_OTHER).done().ok();
 
     // Heavy triggers start disabled until at least one house picks their augment.
+    // Note: Do not pre-filter HealthPercent < 50 on the trigger itself because
+    // a hit crossing from >=50% to <50% HP must activate Berserker Blood right away;
+    // `on_take_damage_berserk` checks post-damage HealthPercent < 50.
     let berserk = Trigger::on(Event::TAKE_DAMAGE)
         .disabled()
-        .where_prop(Prop::HealthPercent, Op::Lt, 50)
         .enqueue(EV_BERSERK)
         .done()
         .ok();
@@ -164,6 +171,12 @@ fn setup_triggers() {
                         let _ = t.bind(ty);
                     }
                 }
+                // Building (defense towers can promote and benefit from G11 Veteran Cradle)
+                3 => {
+                    if let Some(t) = promoted {
+                        let _ = t.bind(ty);
+                    }
+                }
                 _ => {}
             }
         }
@@ -198,6 +211,11 @@ fn tick() {
     effects::flush_same_frame();
 
     let now = frame();
+    // Poll recently queued factory units so G05/S03/passives fire as soon as they
+    // exit onto the map (`OnMap == 1`) without touching cancelled limbo orders.
+    if now % 5 == 0 {
+        effects::poll_limbo_births();
+    }
     if now % 15 != 0 {
         return;
     }

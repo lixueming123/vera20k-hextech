@@ -226,6 +226,11 @@ static INTEL_ROWS: [IntelRow; MAX_INTEL_ROWS] = [const { IntelRow::NEW }; MAX_IN
 static INTEL_EMPTY_BG: Item = Item::NEW;
 static INTEL_EMPTY_TXT: Item = Item::NEW;
 
+// Floating live cooldown strip for timed augments (G06 Iron Curtain, G08 Paradrop,
+// P04 Orbital Strike, P14 Secret Protocol), aligned with the 15-fps superweapon clock.
+static TIMER_BG: Item = Item::NEW;
+static TIMER_LBL: Item = Item::NEW;
+
 // Floating Hextech hover tooltip card (304 x 114, placed cleanly to the left of HUD)
 static TOOLTIP_BG: Item = Item::NEW;
 static TOOLTIP_TITLE: Item = Item::NEW;
@@ -261,6 +266,10 @@ static VAR_OFFER_ROUND: ClientVar = ClientVar::new(var::OFFER_ROUND);
 static VAR_OFFER_CARDS: ClientVar = ClientVar::new(var::OFFER_CARDS);
 static VAR_OFFER_DEADLINE: ClientVar = ClientVar::new(var::OFFER_DEADLINE);
 static VAR_REROLLS: ClientVar = ClientVar::new(var::REROLLS);
+static VAR_IRON_NEXT: ClientVar = ClientVar::new(var::IRON_NEXT);
+static VAR_PARADROP_NEXT: ClientVar = ClientVar::new(var::PARADROP_NEXT);
+static VAR_ORBITAL_NEXT: ClientVar = ClientVar::new(var::ORBITAL_NEXT);
+static VAR_SECRET_UNTIL: ClientVar = ClientVar::new(var::SECRET_UNTIL);
 
 static NOTIFY_OFFER: NotifyName = NotifyName::new(notify::OFFER);
 static NOTIFY_PICKED: NotifyName = NotifyName::new(notify::PICKED);
@@ -715,9 +724,37 @@ fn start() {
     INTEL_EMPTY_TXT.label("暂无阵营激活海克斯");
     INTEL_EMPTY_TXT.show(false);
 
-    // 5b. Floating Hextech hover tooltip card (304 x 114, placed cleanly to the left of HUD)
+    // 5b. Live cooldown timer strip (246 x 32, left of HUD, visible only when timed augments active)
     const TIP_X: i64 = SIDEBAR_OFFSET + 254;
-    const TIP_Y: i64 = HUD_TOP + 6;
+    TIMER_BG.create(
+        NodeKind::Image,
+        root,
+        &[
+            (Prop::Hold, TOP_RIGHT),
+            (Prop::X, TIP_X),
+            (Prop::Y, HUD_TOP),
+            (Prop::Width, 246),
+            (Prop::Height, 32),
+        ],
+    );
+    TIMER_BG.art("hex_intel_row.png");
+    TIMER_BG.show(false);
+
+    TIMER_LBL.create(
+        NodeKind::Text,
+        root,
+        &[
+            (Prop::Hold, TOP_RIGHT),
+            (Prop::X, TIP_X + 12),
+            (Prop::Y, HUD_TOP + 8),
+            (Prop::Width, 222),
+            (Prop::Backdrop, 0),
+        ],
+    );
+    TIMER_LBL.show(false);
+
+    // 5c. Floating Hextech hover tooltip card (304 x 114, cleanly below the timer strip)
+    const TIP_Y: i64 = HUD_TOP + 38;
     TOOLTIP_BG.create(
         NodeKind::Image,
         root,
@@ -1050,7 +1087,91 @@ fn render_hud(now: i32, me: House, is_spec: bool) {
         hide_intel_rows();
     }
 
+    render_timers(now, me, is_spec, my_picked);
     render_tooltip(now, me, is_spec, plan, my_picked);
+}
+
+fn append_mmss<const N: usize>(line: &mut Line<N>, frames_left: i32) {
+    let secs = (frames_left.max(0) + 14) / 15;
+    let mins = secs / 60;
+    let rem = secs % 60;
+    line.num(i64::from(mins)).text(":");
+    if rem < 10 {
+        line.text("0");
+    }
+    line.num(i64::from(rem));
+}
+
+fn has_picked(picked: [u8; MAX_ROUNDS], aug_id: u8) -> bool {
+    picked.iter().any(|&p| p == aug_id)
+}
+
+fn render_timers(now: i32, me: House, is_spec: bool, my_picked: [u8; MAX_ROUNDS]) {
+    if is_spec || me.is_none() {
+        TIMER_BG.show(false);
+        TIMER_LBL.show(false);
+        return;
+    }
+
+    let mut line = Line::<160>::new();
+    let mut count = 0usize;
+
+    if has_picked(my_picked, id::G06_IRON_SUPPORT) {
+        let next = VAR_IRON_NEXT.get_house(me).unwrap_or(0) as i32;
+        if next > 0 {
+            if count > 0 {
+                line.text(" · ");
+            }
+            line.text("铁幕 ");
+            append_mmss(&mut line, next - now);
+            count += 1;
+        }
+    }
+
+    if has_picked(my_picked, id::P14_SECRET_PROTOCOL) {
+        let until = VAR_SECRET_UNTIL.get_house(me).unwrap_or(0) as i32;
+        if until > now {
+            if count > 0 {
+                line.text(" · ");
+            }
+            line.text("科技 ");
+            append_mmss(&mut line, until - now);
+            count += 1;
+        }
+    }
+
+    if has_picked(my_picked, id::G08_ELITE_PARADROP) {
+        let next = VAR_PARADROP_NEXT.get_house(me).unwrap_or(0) as i32;
+        if next > 0 {
+            if count > 0 {
+                line.text(" · ");
+            }
+            line.text("伞兵 ");
+            append_mmss(&mut line, next - now);
+            count += 1;
+        }
+    }
+
+    if has_picked(my_picked, id::P04_ORBITAL_STRIKE) {
+        let next = VAR_ORBITAL_NEXT.get_house(me).unwrap_or(0) as i32;
+        if next > 0 {
+            if count > 0 {
+                line.text(" · ");
+            }
+            line.text("天基 ");
+            append_mmss(&mut line, next - now);
+            count += 1;
+        }
+    }
+
+    if count > 0 {
+        TIMER_BG.show(true);
+        TIMER_LBL.label(line.as_str());
+        TIMER_LBL.show(true);
+    } else {
+        TIMER_BG.show(false);
+        TIMER_LBL.show(false);
+    }
 }
 
 fn hide_intel_rows() {
@@ -1091,12 +1212,43 @@ fn render_tooltip(now: i32, me: House, is_spec: bool, plan: i64, my_picked: [u8;
             TOOLTIP_BG.art(tooltip_bg_art(Some(def.tier)));
             TOOLTIP_TITLE.label(def.name);
 
-            let mut tag = Line::<64>::new();
+            let mut tag = Line::<80>::new();
             tag.text("◆ ")
                 .text(tier_name(def.tier))
                 .text(" · ")
-                .text(def.tag)
-                .text(" ◆");
+                .text(def.tag);
+            match def.id {
+                id::G06_IRON_SUPPORT => {
+                    let next = VAR_IRON_NEXT.get_house(me).unwrap_or(0) as i32;
+                    if next > 0 {
+                        tag.text(" · 下次 ");
+                        append_mmss(&mut tag, next - now);
+                    }
+                }
+                id::G08_ELITE_PARADROP => {
+                    let next = VAR_PARADROP_NEXT.get_house(me).unwrap_or(0) as i32;
+                    if next > 0 {
+                        tag.text(" · 下次 ");
+                        append_mmss(&mut tag, next - now);
+                    }
+                }
+                id::P04_ORBITAL_STRIKE => {
+                    let next = VAR_ORBITAL_NEXT.get_house(me).unwrap_or(0) as i32;
+                    if next > 0 {
+                        tag.text(" · 下次 ");
+                        append_mmss(&mut tag, next - now);
+                    }
+                }
+                id::P14_SECRET_PROTOCOL => {
+                    let until = VAR_SECRET_UNTIL.get_house(me).unwrap_or(0) as i32;
+                    if until > now {
+                        tag.text(" · 剩余 ");
+                        append_mmss(&mut tag, until - now);
+                    }
+                }
+                _ => {}
+            }
+            tag.text(" ◆");
             TOOLTIP_TAG.label(tag.as_str());
             TOOLTIP_DESC1.label(def.desc_line1);
             TOOLTIP_DESC2.label(def.desc_line2);
@@ -1396,9 +1548,17 @@ fn on_notify(e: &ClientEventRecord) {
         let count = i64::from(data[1]);
         let cx = u16::from_le_bytes([data[2], data[3]]);
         let cy = u16::from_le_bytes([data[4], data[5]]);
-        let _ = Local::play_speech("EVA_ReinforcementsHaveArrived");
+        let speech = if aug_id == id::G06_IRON_SUPPORT {
+            "EVA_IronCurtainReady"
+        } else {
+            "EVA_ReinforcementsHaveArrived"
+        };
+        let _ = Local::play_speech(speech);
         let mut msg_line = Line::<160>::new();
         match aug_id {
+            id::G06_IRON_SUPPORT => {
+                msg_line.text("紧急铁幕支援：免费铁幕装置已补充就绪！");
+            }
             id::P05_CHRONO_VANGUARD => {
                 msg_line
                     .text("超时空奇袭：")
