@@ -331,3 +331,103 @@ impl<const N: usize> Default for Line<N> {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_ids_and_lookup_are_contiguous_and_unique() {
+        assert_eq!(AUGMENTS.len(), 38);
+        let mut silver = 0;
+        let mut gold = 0;
+        let mut prism = 0;
+        for (i, def) in AUGMENTS.iter().enumerate() {
+            let expected_id = (i + 1) as u8;
+            assert_eq!(def.id, expected_id, "augment at index {i} has wrong id");
+            let looked = by_id(expected_id).expect("by_id must find every augment");
+            assert_eq!(looked.id, def.id);
+            assert_eq!(looked.name, def.name);
+            assert!(!def.name.is_empty());
+            assert!(!def.desc_line1.is_empty());
+            assert!(!def.desc_line2.is_empty());
+            assert!(!def.tag.is_empty());
+            assert!(def.weight > 0);
+            match def.tier {
+                Tier::Silver => silver += 1,
+                Tier::Gold => gold += 1,
+                Tier::Prismatic => prism += 1,
+            }
+        }
+        assert_eq!((silver, gold, prism), (11, 12, 15));
+        assert!(by_id(0).is_none());
+        assert!(by_id(39).is_none());
+    }
+
+    #[test]
+    fn all_augments_map_to_valid_12_archetype_icons() {
+        let valid_keys = [
+            "econ", "offense", "defense", "tactics", "swarm", "crit", "air", "psychic", "prism",
+            "dice", "tech", "veteran",
+        ];
+        let mut used = [false; 12];
+        for def in &AUGMENTS {
+            let key = augment_icon_key(def.id);
+            let idx = valid_keys
+                .iter()
+                .position(|&k| k == key)
+                .expect("augment icon key must be one of the 12 archetypes");
+            used[idx] = true;
+            assert!(augment_icon(def.id).starts_with("hex_ico_"));
+            assert!(augment_icon(def.id).ends_with(".png"));
+            assert!(augment_mini_icon(def.id).starts_with("hex_mini_"));
+            assert!(augment_micro_icon(def.id).starts_with("hex_micro_"));
+        }
+        assert!(used.iter().all(|&u| u), "every archetype icon should be used");
+    }
+
+    #[test]
+    fn pack_unpack_roundtrips_for_4_slots_and_per_card_rerolls() {
+        let picked = [
+            id::S10_DICE_MANIAC,
+            id::G09_AIR_SUPREMACY,
+            id::P15_ENCORE_DRAFT,
+            id::G12_ARMOR_PIERCER,
+        ];
+        let packed = pack_picked(picked);
+        assert_eq!(unpack_picked(packed), picked);
+        let mask = mask_from_picked(packed);
+        for &a in &picked {
+            assert_ne!(mask & augment_bit(a), 0);
+        }
+        assert_eq!(mask & augment_bit(id::S01_WAR_BONDS), 0);
+
+        let rerolls = [3, 1, 0];
+        assert_eq!(unpack_rerolls(pack_rerolls(rerolls)), rerolls);
+
+        let offer = [id::P12_KILL_FRENZY, id::P13_THE_COLLECTOR, id::P14_SECRET_PROTOCOL];
+        let (out_cards, out_tier) = unpack_offer(pack_offer(offer, Tier::Prismatic));
+        assert_eq!(out_cards, offer);
+        assert_eq!(out_tier, Some(Tier::Prismatic));
+
+        let plan = pack_tier_plan([Tier::Silver, Tier::Gold, Tier::Prismatic]);
+        assert_eq!(unpack_plan_tier(plan, 0), Some(Tier::Silver));
+        assert_eq!(unpack_plan_tier(plan, 1), Some(Tier::Gold));
+        assert_eq!(unpack_plan_tier(plan, 2), Some(Tier::Prismatic));
+        assert_eq!(unpack_plan_tier(plan, 3), Some(Tier::Gold));
+        assert_eq!(unpack_plan_tier(plan, 4), None);
+    }
+
+    #[test]
+    fn line_builder_formats_numbers_and_never_splits_utf8() {
+        let mut line = Line::<16>::new();
+        line.text("海克斯").num(-42).text("测试截断测试");
+        let s = line.as_str();
+        assert!(s.starts_with("海克斯-42"));
+        assert!(s.len() <= 16);
+
+        let mut zero = Line::<8>::new();
+        zero.num(0);
+        assert_eq!(zero.as_str(), "0");
+    }
+}
