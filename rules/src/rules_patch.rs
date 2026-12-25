@@ -429,6 +429,9 @@ fn register_orbital_warhead() {
     let _ = Rules::set(HEX_ORBITAL_WH, "Wall", "no");
     let _ = Rules::set(HEX_ORBITAL_WH, "Wood", "no");
     let _ = Rules::set(HEX_ORBITAL_WH, "AffectsAllies", "no");
+    let _ = Rules::set(HEX_ORBITAL_WH, "Bright", "yes");
+    let _ = Rules::set(HEX_ORBITAL_WH, "Sparky", "yes");
+    let _ = Rules::set(HEX_ORBITAL_WH, "AnimList", "EXPLOLB,TWLT070,S_BANG48");
 }
 
 #[allow(clippy::too_many_arguments)]

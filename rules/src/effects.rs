@@ -46,7 +46,7 @@ const GRP_G12_FIRE: i32 = 215;
 const GRP_P01_FIRE: i32 = 301;
 const GRP_P01_ROF: i32 = 302;
 const GRP_P01_ARMOR: i32 = 303;
-const GRP_P03_ARMOR: i32 = 304;
+const GRP_P03_SPEED: i32 = 304;
 const GRP_P03_ROF: i32 = 305;
 const GRP_P03_TINT: i32 = 306;
 const GRP_P07_FIRE: i32 = 307;
@@ -73,6 +73,32 @@ const SOVIET_HEAVY: &[&str] = &["HTNK", "APOC", "TTNK", "ZEP"];
 const SOVIET_SALVO: &[&str] = &["APOC", "ZEP"];
 const ALLIED_PRISM_CORE: &[&str] = &["SREF", "ATESLA", "MGTK", "CLEG"];
 const ALLIED_PRISM_DOUBLE: &[&str] = &["SREF", "ATESLA"];
+/// Suicide/self-detonating units excluded from P03 Second Wind invulnerability.
+const SECOND_WIND_EXCLUDED: &[&str] = &["DTRUCK", "TERROR"];
+/// The 6 retail superweapon buildings whose superweapon has `DisableableFromShell=yes`.
+/// When a player picks `P14_SECRET_PROTOCOL` in a match with the lobby Super Weapons switch
+/// OFF, the engine allows building them (via `IgnorePrerequisites`) but suppresses native
+/// provider grants; we bridge them with `one_time_super_weapon` cycles tied to building life.
+const P14_SUPERWEAPON_BUILDINGS: [(&str, &str); 6] = [
+    ("NAMISL", "NukeSpecial"),
+    ("GAWEAT", "LightningStormSpecial"),
+    ("YAPPET", "PsychicDominatorSpecial"),
+    ("NAIRON", "IronCurtainSpecial"),
+    ("GACSPH", "ChronoSphereSpecial"),
+    ("YAGNTC", "GeneticConverterSpecial"),
+];
+
+// Centralized timing constants (logic frames: 15 frames = 1 game sec, 60 frames = 1 real sec at 60 TPS).
+const SUBSIDY_INTERVAL_FRAMES: i32 = 900;         // S01: 60 game sec (15s @ 60 TPS)
+const REGEN_INTERVAL_FRAMES: i32 = 120;           // S04/S11: 8 game sec (2s @ 60 TPS)
+const IRON_INTERVAL_FRAMES: i32 = 4500;           // G06: 5 game min (75s @ 60 TPS, matches stock Iron Curtain)
+const PARADROP_INTERVAL_FRAMES: i32 = 3600;       // G08: 4 game min (60s @ 60 TPS, matches stock Paradrop)
+const VETERAN_FURY_DURATION_FRAMES: i32 = 360;    // G11: 24 game sec (6s @ 60 TPS)
+const SECOND_WIND_DURATION_FRAMES: i32 = 300;     // P03: 20 game sec (5s @ 60 TPS)
+const SECOND_WIND_COOLDOWN_FRAMES: i32 = 3600;    // P03: 240 game sec / 4 min (60s @ 60 TPS)
+const ORBITAL_INTERVAL_FRAMES: i32 = 2700;        // P04: 3 game min (45s @ 60 TPS)
+const ORBITAL_RETRY_FRAMES: i32 = 300;            // P04: 20 game sec (5s @ 60 TPS) when no visible enemies
+const IRON_TIDE_HEAL_INTERVAL_FRAMES: i32 = 120;  // P10: 8 game sec (2s @ 60 TPS)
 
 // ------------------------------------------------------------ Pick handler
 
@@ -141,21 +167,22 @@ pub fn on_augment_picked(slot: &HouseSlot, aug_id: u8) {
         id::G06_IRON_SUPPORT => {
             grant_super_weapon_any(house, &["IronCurtainSpecial", "ForceShieldSpecial"]);
             slot.last_iron.store(now, Relaxed);
-            let _ = IRON_NEXT.set(house, i64::from(now + 2700));
+            let _ = IRON_NEXT.set(house, i64::from(now + IRON_INTERVAL_FRAMES));
         }
         id::G08_ELITE_PARADROP => {
             spawn_elite_paradrop(slot);
             slot.last_paradrop.store(now, Relaxed);
-            let _ = PARADROP_NEXT.set(house, i64::from(now + 900));
+            let _ = PARADROP_NEXT.set(house, i64::from(now + PARADROP_INTERVAL_FRAMES));
         }
         id::P04_ORBITAL_STRIKE => {
-            if run_orbital_strike(house) {
+            if run_orbital_strike(slot) {
                 slot.last_orbital.store(now, Relaxed);
-                let _ = ORBITAL_NEXT.set(house, i64::from(now + 900));
+                let _ = ORBITAL_NEXT.set(house, i64::from(now + ORBITAL_INTERVAL_FRAMES));
             } else {
-                // No enemy mobile units currently in vision: retry in 10s instead of waiting 60s.
-                slot.last_orbital.store(now - 750, Relaxed);
-                let _ = ORBITAL_NEXT.set(house, i64::from(now + 150));
+                // No enemy mobile units currently in vision: retry after ORBITAL_RETRY_FRAMES.
+                slot.last_orbital
+                    .store(now - (ORBITAL_INTERVAL_FRAMES - ORBITAL_RETRY_FRAMES), Relaxed);
+                let _ = ORBITAL_NEXT.set(house, i64::from(now + ORBITAL_RETRY_FRAMES));
             }
         }
         id::P05_CHRONO_VANGUARD => {
@@ -239,10 +266,7 @@ pub fn on_augment_picked(slot: &HouseSlot, aug_id: u8) {
         }
         id::P14_SECRET_PROTOCOL => {
             spawn_secret_protocol(slot);
-            let _ = set(house, Prop::IgnorePrerequisites, 1);
-            let until = now + 675;
-            slot.ignore_prereq_until.store(until, Relaxed);
-            let _ = SECRET_UNTIL.set(house, i64::from(until));
+            enable_secret_protocol_window(slot, now);
         }
         id::P15_ENCORE_DRAFT => {
             let _ = Action::add_money(house, 1200);
@@ -790,6 +814,17 @@ fn handle_killed(event: KilledEvent, victim_is_vehicle: bool) {
             let _ = Action::heal(killer, heal_amt);
         }
     }
+    // P03: Second Wind kill-sustain — kills scored during active invulnerability heal 30% max HP.
+    if has(killer_mask, id::P03_SECOND_WIND) {
+        let now = frame();
+        let sw_until = SECOND_WIND_USED.get(killer).unwrap_or(0) as i32;
+        if sw_until > now || state::second_wind_contains(killer) {
+            if let Ok(strength) = get(killer, Prop::Strength) {
+                let heal_amt = ((strength * 30 / 100).max(20)) as i32;
+                let _ = Action::heal(killer, heal_amt);
+            }
+        }
+    }
     if has(killer_mask, id::G11_VETERAN_CRADLE) && victim_cost > 0 && !victim_is_slave {
         let _ = Action::add_experience(killer, victim_cost);
     }
@@ -881,7 +916,7 @@ pub fn on_take_damage_reflect(event: TakeDamageEvent) {
     }
 }
 
-/// G11 Veteran Cradle — on unit promotion, heal to full + 8s golden fury buff.
+/// G11 Veteran Cradle — on unit promotion, heal to full + 24s (6s @ 60 TPS) golden fury buff.
 pub fn on_promoted(event: PromotedEvent) {
     let unit = event.object();
     let Ok(house) = unit.owner() else {
@@ -898,7 +933,7 @@ pub fn on_promoted(event: PromotedEvent) {
         Prop::FirepowerMultiplier,
         ModifierOp::Multiply,
         fixed(1.25),
-        120,
+        VETERAN_FURY_DURATION_FRAMES,
         0,
         GRP_G11_FIRE,
     );
@@ -907,7 +942,7 @@ pub fn on_promoted(event: PromotedEvent) {
         Prop::SpeedMultiplier,
         ModifierOp::Multiply,
         fixed(1.20),
-        120,
+        VETERAN_FURY_DURATION_FRAMES,
         0,
         GRP_G11_SPEED,
     );
@@ -916,7 +951,7 @@ pub fn on_promoted(event: PromotedEvent) {
         Prop::TintColor,
         ModifierOp::Override,
         0xFFD840,
-        120,
+        VETERAN_FURY_DURATION_FRAMES,
         0,
         GRP_G11_TINT,
     );
@@ -1075,10 +1110,15 @@ pub fn decide_take_damage(mut d: TakeDamageDecision) {
         }
     }
 
-    // 2. Victim-side P03 (Second Wind) for vehicles — enforces the full 4-second (60-frame)
-    // unkillable window engine-agnostically (works both in retail YR and Phobos builds).
+    // 2. Victim-side P03 (Second Wind) for all mobile combat units (Infantry, Vehicle, Aircraft,
+    // excluding suicide units) — 300-frame (5s @ 60 TPS / 20 game sec) unkillable fury with
+    // 3600-frame (240 game sec / 60s @ 60 TPS) per-unit cooldown.
     let victim_mask = state::house_mask(victim_house);
-    if victim_cat == Some(Category::Vehicle)
+    let sw_eligible = matches!(
+        victim_cat,
+        Some(Category::Infantry | Category::Vehicle | Category::Aircraft)
+    ) && !matches_any_type(victim, SECOND_WIND_EXCLUDED);
+    if sw_eligible
         && has(victim_mask, id::P03_SECOND_WIND)
         && victim_hp > 0
         && dmg >= victim_hp
@@ -1087,7 +1127,8 @@ pub fn decide_take_damage(mut d: TakeDamageDecision) {
             d.set_result((victim_hp - 1).max(0));
             return;
         }
-        if sw_until == 0 {
+        let sw_ready = sw_until == 0 || now >= sw_until + SECOND_WIND_COOLDOWN_FRAMES;
+        if sw_ready {
             d.set_result((victim_hp - 1).max(0));
             state::queue_second_wind(victim);
             return;
@@ -1107,7 +1148,10 @@ pub fn decide_take_damage(mut d: TakeDamageDecision) {
 /// P02 (Double Salvo), P10 (Iron Tide: APOC/ZEP), and P11 (Prism Matrix: SREF/ATESLA)
 /// duplicate primary projectiles cleanly; stacking two grants a 3-shot burst.
 pub fn decide_fire(mut d: FireDecision) {
-    if d.slot() != 0 {
+    // Allow primary slot 0 as well as Gattling ground stages (even indices 0, 2, 4),
+    // while keeping odd secondary / AA weapon slots (1, 3, 5) excluded.
+    let slot = d.slot();
+    if slot < 0 || (slot & 1) != 0 {
         return;
     }
     let shooter = d.shooter();
@@ -1150,43 +1194,56 @@ pub fn decide_fire(mut d: FireDecision) {
     }
 }
 
-/// Drains queued Second Wind (P03) and Collector execute (P13) activations right away.
+/// Drains queued Second Wind (P03) activations, applies exact-frame post-invulnerability
+/// survival heals (25% max HP), and flushes Collector execute (P13) bounties right away.
 pub fn flush_same_frame() {
     let now = frame();
-    let sw_expire = i64::from((now + 60).max(1));
+    // Apply 25% max-HP survival heal on the exact frame P03 invulnerability expires.
+    state::drain_expired_second_wind(now, |unit| {
+        if let (Ok(hp), Ok(strength)) = (get(unit, Prop::Health), get(unit, Prop::Strength)) {
+            if hp > 0 && strength > 0 {
+                let heal_amt = ((strength * 25 / 100).max(15)) as i32;
+                let _ = Action::heal(unit, heal_amt);
+            }
+        }
+    });
+
+    let sw_expire = (now + SECOND_WIND_DURATION_FRAMES).max(1);
     state::drain_second_wind(|unit| {
-        if SECOND_WIND_USED.get(unit) != Ok(0) {
+        let prev = SECOND_WIND_USED.get(unit).unwrap_or(0) as i32;
+        if prev > 0 && now < prev + SECOND_WIND_COOLDOWN_FRAMES {
             return;
         }
-        if SECOND_WIND_USED.set(unit, sw_expire).is_err() {
+        if SECOND_WIND_USED.set(unit, i64::from(sw_expire)).is_err() {
             return;
         }
-        // Keep the vehicle genuinely locked at >=1 HP for the 4-second (60-frame) window
-        // while double armor protects any healed HP and ROF boosts counterattack firepower.
+        state::track_second_wind_active(unit, sw_expire);
+        // Lock at >=1 HP for 300 frames (5s @ 60 TPS / 20 game sec) with doubled ROF
+        // and +30% move speed for genuine counterattack / disengagement power.
         let _ = Modifier::new(
             unit,
             Prop::Unkillable,
             ModifierOp::Override,
             1,
-            60,
+            SECOND_WIND_DURATION_FRAMES,
             0,
             GRP_P03_UNKILLABLE,
         );
         let _ = Modifier::new(
             unit,
-            Prop::ArmorMultiplier,
+            Prop::SpeedMultiplier,
             ModifierOp::Multiply,
-            fixed(2.0),
-            60,
+            fixed(1.30),
+            SECOND_WIND_DURATION_FRAMES,
             0,
-            GRP_P03_ARMOR,
+            GRP_P03_SPEED,
         );
         let _ = Modifier::new(
             unit,
             Prop::ROFMultiplier,
             ModifierOp::Multiply,
-            fixed(0.67),
-            60,
+            fixed(0.50),
+            SECOND_WIND_DURATION_FRAMES,
             0,
             GRP_P03_ROF,
         );
@@ -1195,7 +1252,7 @@ pub fn flush_same_frame() {
             Prop::TintColor,
             ModifierOp::Override,
             0xFFD700,
-            60,
+            SECOND_WIND_DURATION_FRAMES,
             0,
             GRP_P03_TINT,
         );
@@ -1249,36 +1306,48 @@ pub fn tick_periodic(now: i32) {
             upgrade_existing_psychic_assets(house, mask);
         }
 
-        // S01: +$300 every 30s (450 frames).
-        if has(mask, id::S01_WAR_BONDS) && now - slot.last_subsidy.load(Relaxed) >= 450 {
+        // S01: +$300 every 60 game sec (900 frames; 15s @ 60 TPS).
+        if has(mask, id::S01_WAR_BONDS)
+            && now - slot.last_subsidy.load(Relaxed) >= SUBSIDY_INTERVAL_FRAMES
+        {
             slot.last_subsidy.store(now, Relaxed);
             let _ = Action::add_money(house, 300);
         }
 
-        // S04: Heal buildings 3% every 5s (75 frames).
-        if has(mask, id::S04_IRON_BASTION) && now - slot.last_building_heal.load(Relaxed) >= 75 {
+        // S04: Heal buildings 3% every 8 game sec (120 frames; 2s @ 60 TPS).
+        if has(mask, id::S04_IRON_BASTION)
+            && now - slot.last_building_heal.load(Relaxed) >= REGEN_INTERVAL_FRAMES
+        {
             slot.last_building_heal.store(now, Relaxed);
             heal_buildings(house);
         }
 
-        // S11: Field Repair — heal damaged vehicles 3% every 5s (75 frames).
-        if has(mask, id::S11_FIELD_REPAIR) && now - slot.last_vehicle_heal.load(Relaxed) >= 75 {
+        // S11: Field Repair — heal damaged vehicles 3% every 8 game sec (120 frames; 2s @ 60 TPS).
+        if has(mask, id::S11_FIELD_REPAIR)
+            && now - slot.last_vehicle_heal.load(Relaxed) >= REGEN_INTERVAL_FRAMES
+        {
             slot.last_vehicle_heal.store(now, Relaxed);
             heal_vehicles(house);
         }
 
-        // P14: Secret Protocol — expire temporary IgnorePrerequisites after 45s.
+        // P14: Secret Protocol — expire temporary IgnorePrerequisites after 8 min (7200 frames).
         let until = slot.ignore_prereq_until.load(Relaxed);
         if until > 0 && now >= until {
-            slot.ignore_prereq_until.store(0, Relaxed);
-            let _ = SECRET_UNTIL.set(house, 0);
-            let _ = set(house, Prop::IgnorePrerequisites, 0);
+            expire_secret_protocol_window(slot);
         }
 
-        // G06: Recharge free Iron Curtain every 3 min (2700 frames, aligned with SW clock).
-        if has(mask, id::G06_IRON_SUPPORT) && now - slot.last_iron.load(Relaxed) >= 2700 {
+        // P14: Keep superweapon buildings built via Secret Protocol functional with full
+        // countdown timers even in matches where the lobby "Super Weapons" option is OFF.
+        if has(mask, id::P14_SECRET_PROTOCOL) {
+            sync_p14_superweapons(slot);
+        }
+
+        // G06: Recharge free Iron Curtain every 5 game min (4500 frames; 75s @ 60 TPS, matches stock).
+        if has(mask, id::G06_IRON_SUPPORT)
+            && now - slot.last_iron.load(Relaxed) >= IRON_INTERVAL_FRAMES
+        {
             slot.last_iron.store(now, Relaxed);
-            let _ = IRON_NEXT.set(house, i64::from(now + 2700));
+            let _ = IRON_NEXT.set(house, i64::from(now + IRON_INTERVAL_FRAMES));
             grant_super_weapon_any(house, &["IronCurtainSpecial", "ForceShieldSpecial"]);
             if slot.is_human() {
                 let payload = [id::G06_IRON_SUPPORT, 1, 0, 0, 0, 0];
@@ -1286,27 +1355,34 @@ pub fn tick_periodic(now: i32) {
             }
         }
 
-        // G08: Elite 5-man infantry drop every 60s (900 frames).
-        if has(mask, id::G08_ELITE_PARADROP) && now - slot.last_paradrop.load(Relaxed) >= 900 {
+        // G08: Elite 5-man infantry drop every 4 game min (3600 frames; 60s @ 60 TPS, matches stock Paradrop).
+        if has(mask, id::G08_ELITE_PARADROP)
+            && now - slot.last_paradrop.load(Relaxed) >= PARADROP_INTERVAL_FRAMES
+        {
             slot.last_paradrop.store(now, Relaxed);
-            let _ = PARADROP_NEXT.set(house, i64::from(now + 900));
+            let _ = PARADROP_NEXT.set(house, i64::from(now + PARADROP_INTERVAL_FRAMES));
             spawn_elite_paradrop(slot);
         }
 
-        // P04: Precision orbital strike on visible enemy mobile units every 60s (900 frames).
-        if has(mask, id::P04_ORBITAL_STRIKE) && now - slot.last_orbital.load(Relaxed) >= 900 {
-            if run_orbital_strike(house) {
+        // P04: Precision orbital strike on visible enemy mobile units every 3 game min (2700 frames; 45s @ 60 TPS).
+        if has(mask, id::P04_ORBITAL_STRIKE)
+            && now - slot.last_orbital.load(Relaxed) >= ORBITAL_INTERVAL_FRAMES
+        {
+            if run_orbital_strike(slot) {
                 slot.last_orbital.store(now, Relaxed);
-                let _ = ORBITAL_NEXT.set(house, i64::from(now + 900));
+                let _ = ORBITAL_NEXT.set(house, i64::from(now + ORBITAL_INTERVAL_FRAMES));
             } else {
-                // Retry in 10s (150 frames) once enemy mobile units enter vision.
-                slot.last_orbital.store(now - 750, Relaxed);
-                let _ = ORBITAL_NEXT.set(house, i64::from(now + 150));
+                // Retry in 20 game sec (300 frames; 5s @ 60 TPS) once enemy mobile units enter vision.
+                slot.last_orbital
+                    .store(now - (ORBITAL_INTERVAL_FRAMES - ORBITAL_RETRY_FRAMES), Relaxed);
+                let _ = ORBITAL_NEXT.set(house, i64::from(now + ORBITAL_RETRY_FRAMES));
             }
         }
 
-        // P10: Iron Tide — Soviet heavy armor regenerates 5% HP every 4s (60 frames).
-        if has(mask, id::P10_IRON_TIDE) && now - slot.last_iron_tide_heal.load(Relaxed) >= 60 {
+        // P10: Iron Tide — Soviet heavy armor regenerates 5% HP every 8 game sec (120 frames; 2s @ 60 TPS).
+        if has(mask, id::P10_IRON_TIDE)
+            && now - slot.last_iron_tide_heal.load(Relaxed) >= IRON_TIDE_HEAL_INTERVAL_FRAMES
+        {
             slot.last_iron_tide_heal.store(now, Relaxed);
             heal_soviet_heavy(house);
         }
@@ -1970,6 +2046,116 @@ fn spawn_secret_protocol(slot: &HouseSlot) {
     }
 }
 
+/// 8 game minutes (`480` game seconds at 15 fps; ~2 real minutes at 60 fps):
+/// comfortably enough to build two `$5000` Superweapons sequentially on 1 ConYard
+/// (`2 * 3132 = 6264` frames + ~62s click/placement/power margin).
+const SECRET_PROTOCOL_DURATION_FRAMES: i32 = 7200;
+
+/// Identical-cameo faction duplicate TechnoTypes temporarily hidden during P14 so
+/// the sidebar does not show 3 identical Engineers, 4 Attack Dogs, or 2 Airfields.
+/// Re-allowed on window expiry so capturing enemy barracks later still works normally.
+fn p14_temp_duplicate_types(slot: &HouseSlot) -> [&'static str; 5] {
+    let (dup_eng1, dup_eng2) = match slot.side() {
+        Side::Allied => ("SENGINEER", "YENGINEER"),
+        Side::Soviet => ("ENGINEER", "YENGINEER"),
+        Side::Yuri => ("ENGINEER", "SENGINEER"),
+    };
+    let dup_airfield = if state::is_americans(slot.house()) {
+        "GAAIRC"
+    } else {
+        "AMRADR"
+    };
+    ["YDOG", "YADOG", dup_eng1, dup_eng2, dup_airfield]
+}
+
+fn enable_secret_protocol_window(slot: &HouseSlot, now: i32) {
+    let house = slot.house();
+    // Forbid every non-multiplayer / unbuildable / internal-clone TechnoType BEFORE
+    // enabling `IgnorePrerequisites = 1` so the sidebar stays 100% clean (0 MISSING CAMEO).
+    state::for_each_non_playable_type(|ty| {
+        let _ = Action::allow_type(house, ty, false);
+    });
+    for dup_name in p14_temp_duplicate_types(slot) {
+        if let Ok(ty) = TypeRef::techno_type(dup_name) {
+            let _ = Action::allow_type(house, ty, false);
+        }
+    }
+    let _ = set(house, Prop::IgnorePrerequisites, 1);
+    let until = now + SECRET_PROTOCOL_DURATION_FRAMES;
+    slot.ignore_prereq_until.store(until, Relaxed);
+    let _ = SECRET_UNTIL.set(house, i64::from(until));
+}
+
+fn expire_secret_protocol_window(slot: &HouseSlot) {
+    let house = slot.house();
+    slot.ignore_prereq_until.store(0, Relaxed);
+    let _ = SECRET_UNTIL.set(house, 0);
+    for dup_name in p14_temp_duplicate_types(slot) {
+        if let Ok(ty) = TypeRef::techno_type(dup_name) {
+            let _ = Action::allow_type(house, ty, true);
+        }
+    }
+    let _ = set(house, Prop::IgnorePrerequisites, 0);
+}
+
+/// Ensures superweapon buildings constructed via `P14_SECRET_PROTOCOL` charge and fire
+/// normally even when the lobby `SuperWeapons` toggle is OFF.
+///
+/// - When `SuperWeapons` is ON: native `grant_provided_supers` activates the superweapon
+///   as soon as construction finishes, so `Find::super_weapons()` is already non-empty
+///   and this fallback is a no-op (preserving 100% native low-power/sell/destroy logic).
+/// - When `SuperWeapons` is OFF: once a building finishes construction (`OnMap == 1`,
+///   `UnderConstruction == 0`) and its superweapon is not active, we grant a charging
+///   `one_time_super_weapon` (`TAction 33`, starts at 0% with the normal 5m/10m timer).
+///   Firing consumes it and the next second starts the next recharge cycle if the building
+///   still stands; selling/losing the building resets any P14-granted charge to 0% so
+///   building-and-selling cannot be exploited.
+fn sync_p14_superweapons(slot: &HouseSlot) {
+    let house = slot.house();
+    let mut granted = slot.p14_sw_granted_mask.load(Relaxed);
+    let mut changed = false;
+    for (idx, &(bldg_name, sw_name)) in P14_SUPERWEAPON_BUILDINGS.iter().enumerate() {
+        let bit = 1u32 << idx;
+        let (Ok(bldg_ty), Ok(sw_ty)) = (
+            TypeRef::techno_type(bldg_name),
+            TypeRef::super_weapon(sw_name),
+        ) else {
+            continue;
+        };
+        let owns_ready_bldg = Find::objects()
+            .owned_by(house)
+            .of_type(bldg_ty)
+            .where_prop(Prop::OnMap, Op::Eq, 1)
+            .where_prop(Prop::UnderConstruction, Op::Eq, 0)
+            .first()
+            != NO_HANDLE;
+        let sw_active = Find::super_weapons()
+            .owned_by(house)
+            .of_type(sw_ty)
+            .first()
+            != NO_HANDLE;
+        if owns_ready_bldg {
+            if !sw_active && Action::one_time_super_weapon(house, sw_ty).is_ok() {
+                // `one_time_super_weapon` starts ready; reset immediately so it runs
+                // the full normal recharge countdown from 0% just like a native silo.
+                let _ = Action::super_weapon_reset(house, sw_ty);
+                granted |= bit;
+                changed = true;
+            }
+        } else if (granted & bit) != 0 {
+            if sw_active {
+                let _ = Action::super_weapon_reset(house, sw_ty);
+            } else {
+                granted &= !bit;
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        slot.p14_sw_granted_mask.store(granted, Relaxed);
+    }
+}
+
 fn heal_buildings(house: House) {
     let mut buf = [0i64; 64];
     let mut after = 0;
@@ -2097,15 +2283,20 @@ fn notify_spawn(slot: &HouseSlot, aug_id: u8, count: u8, cell: Cell) {
 }
 
 /// Precision anti-army orbital strike: locks onto up to 3 distinct visible enemy
-/// mobile units (never targets buildings/ConYards, never double-stacks the same cell).
-/// Returns `true` if at least 1 strike fired.
-fn run_orbital_strike(house: House) -> bool {
+/// mobile units (never targets buildings/ConYards, never strikes shrouded fog,
+/// never double-stacks the same cell). Returns `true` if at least 1 strike fired.
+fn run_orbital_strike(slot: &HouseSlot) -> bool {
+    let house = slot.house();
     let Some(wh) = first_warhead(&[HEX_ORBITAL_WH, "AP", "SA"]) else {
         return false;
     };
-    let anim = first_anim(&["TWLT036", "S_BANG48", "TWLT070"]);
+    // Layered orbital strike VFX (all verified finite `loop_count=0`, `next=None`):
+    // sky-to-ground ion beam + lightning blast fireball + expanding shockwave ring.
+    let beam_anim = first_anim(&["IONBEAM"]);
+    let blast_anim = first_anim(&["EXPLOLB", "TWLT070", "S_BANG48"]);
+    let ring_anim = first_anim(&["RING1", "TWLT070"]);
 
-    // Collect distinct, well-separated enemy mobile unit cells in vision.
+    // Collect distinct, well-separated enemy mobile unit cells currently IN VISION.
     let mut targets = [Cell(NO_HANDLE); 24];
     let mut tcount = 0usize;
     let mut buf = [0i64; 64];
@@ -2113,6 +2304,7 @@ fn run_orbital_strike(house: House) -> bool {
     for _ in 0..4 {
         let Ok((n, next)) = Find::objects()
             .seen_by(house)
+            .where_prop(Prop::Visible, Op::Eq, 1)
             .where_prop(Prop::Relation, Op::Eq, Relation::Enemy as i64)
             .where_prop(Prop::OnMap, Op::Eq, 1)
             .page(&mut buf, after)
@@ -2163,18 +2355,27 @@ fn run_orbital_strike(house: House) -> bool {
         return false;
     }
 
-    // Strike up to 3 distinct targets without replacement.
+    // Strike up to 3 distinct visible targets without replacement.
     let strikes = tcount.min(3);
+    let mut last_pick = Cell(NO_HANDLE);
     for _ in 0..strikes {
         let idx = random(0, (tcount - 1) as i32) as usize;
         let pick = targets[idx];
         tcount -= 1;
         targets[idx] = targets[tcount];
-        if let Some(a) = anim {
+        if let Some(a) = beam_anim {
+            let _ = Action::spawn_anim(pick, a);
+        }
+        if let Some(a) = blast_anim {
+            let _ = Action::spawn_anim(pick, a);
+        }
+        if let Some(a) = ring_anim {
             let _ = Action::spawn_anim(pick, a);
         }
         let _ = Action::detonate_warhead(pick, wh, 150);
+        last_pick = pick;
     }
+    notify_spawn(slot, id::P04_ORBITAL_STRIKE, strikes as u8, last_pick);
     true
 }
 
@@ -2419,6 +2620,16 @@ fn grant_super_weapon_any(house: House, names: &[&str]) {
         if let Ok(sw) = TypeRef::super_weapon(name) {
             if Action::one_time_super_weapon(house, sw).is_ok() {
                 let _ = Action::super_weapon_set_charge(house, sw, 100);
+                // Clear any P14 building-bridge ownership bit so G06/P08 gifted SWs
+                // are never reset if the house does not own the corresponding silo.
+                if let Some(slot) = state::slot_of(house) {
+                    for (idx, &(_, sw_name)) in P14_SUPERWEAPON_BUILDINGS.iter().enumerate() {
+                        if state::eq_ignore_ascii_case(sw_name, name) {
+                            let cur = slot.p14_sw_granted_mask.load(Relaxed);
+                            slot.p14_sw_granted_mask.store(cur & !(1u32 << idx), Relaxed);
+                        }
+                    }
+                }
                 return;
             }
         }

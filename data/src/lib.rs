@@ -12,11 +12,12 @@ pub const BASE_ROUNDS: usize = 3;
 /// Maximum augment slots a house can hold (3 scheduled rounds + 1 bonus from `P15_ENCORE_DRAFT`).
 pub const MAX_ROUNDS: usize = 4;
 
-/// Logic frames at which each scheduled draft round fires (15 frames = 1 game second).
-/// - Round 1: 0:20 (300 frames)
-/// - Round 2: 3:00 (2700 frames)
-/// - Round 3: 6:30 (5850 frames)
-pub const ROUND_FRAMES: [i32; BASE_ROUNDS] = [300, 2700, 5850];
+/// Logic frames at which each scheduled draft round fires (15 frames = 1 game second;
+/// 60 frames = 1 real second at 60 TPS fast speed):
+/// - Round 1: 0:20 (300 frames / ~5s @ 60 TPS) — right after MCV deploys
+/// - Round 2: 4:00 (3600 frames / 60s @ 60 TPS) — right around War Factory completion
+/// - Round 3: 10:00 (9000 frames / 150s @ 60 TPS) — right around Battle Lab + Industrial Plant completion
+pub const ROUND_FRAMES: [i32; BASE_ROUNDS] = [300, 3600, 9000];
 
 /// Selection window per round in logic frames.
 /// 1800 frames = ~30s at fast GameSpeed=1 (~60 fps) or 120s at classic 15 fps.

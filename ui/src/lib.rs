@@ -2184,16 +2184,26 @@ fn on_notify(e: &ClientEventRecord) {
         let count = i64::from(data[1]);
         let cx = u16::from_le_bytes([data[2], data[3]]);
         let cy = u16::from_le_bytes([data[4], data[5]]);
-        let speech = if aug_id == id::G06_IRON_SUPPORT {
-            "EVA_IronCurtainReady"
-        } else {
-            "EVA_ReinforcementsHaveArrived"
+        let speech = match aug_id {
+            id::G06_IRON_SUPPORT => "EVA_IronCurtainReady",
+            id::P04_ORBITAL_STRIKE => "EVA_LightningStormCreated",
+            _ => "EVA_ReinforcementsHaveArrived",
         };
         let _ = Local::play_speech(speech);
         let mut msg_line = Line::<160>::new();
         match aug_id {
             id::G06_IRON_SUPPORT => {
                 msg_line.text("紧急铁幕支援：免费铁幕装置已补充就绪！");
+            }
+            id::P04_ORBITAL_STRIKE => {
+                msg_line
+                    .text("天基打击：已对 ")
+                    .num(count)
+                    .text(" 处视野内敌方野战部队发动轨道轰炸 @ (")
+                    .num(i64::from(cx))
+                    .text(", ")
+                    .num(i64::from(cy))
+                    .text(")！");
             }
             id::P05_CHRONO_VANGUARD => {
                 msg_line
@@ -2251,7 +2261,7 @@ fn on_notify(e: &ClientEventRecord) {
                     .num(i64::from(cx))
                     .text(", ")
                     .num(i64::from(cy))
-                    .text(")，45 秒全科技解锁！");
+                    .text(")，8 分钟全阵营科技解锁！");
             }
             _ => return,
         }

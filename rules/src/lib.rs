@@ -126,6 +126,9 @@ fn setup_triggers() {
         };
         for &raw in &buf[..n] {
             let ty = TypeRef(raw);
+            if !is_normal_multiplayer_type(ty) {
+                state::push_non_playable_type(ty);
+            }
             let cat = get(ty, Prop::Category).unwrap_or(-1);
             if let Some(t) = birth {
                 let _ = t.bind(ty);
@@ -204,6 +207,60 @@ fn setup_triggers() {
             .enqueue(EV_STOCK_MIND_FIRE)
             .done();
     }
+}
+
+/// Returns `true` only for normal multiplayer-buildable TechnoTypes:
+/// - `TechLevel` in `1..=10` (post-map-override, so civilians, animals, campaign/cut
+///   units, `MISSING CAMEO` placeholders, internal clones like `YURI2`, and dry-map
+///   shipyards are excluded automatically)
+/// - positive `Cost`
+/// - not `Slaved=yes`
+/// - `Owner=` lists at least one playable multiplayer country.
+fn is_normal_multiplayer_type(ty: TypeRef) -> bool {
+    let tl = get(ty, Prop::TechLevel).unwrap_or(-1);
+    if !(1..=10).contains(&tl) {
+        return false;
+    }
+    let cost = get(ty, Prop::Cost).unwrap_or(0);
+    if cost <= 0 {
+        return false;
+    }
+    let mut name_buf = [0u8; 64];
+    let Ok(ty_name) = vera20k_sdk::name_of(NameKind::TechnoType, ty.id(), &mut name_buf) else {
+        return false;
+    };
+    let mut val_buf = [0u8; 256];
+    if let Ok(slaved) = Rules::get(ty_name, "Slaved", &mut val_buf) {
+        let b = state::trim_ascii(slaved).as_bytes();
+        if matches!(b.first(), Some(b'y' | b'Y' | b't' | b'T' | b'1')) {
+            return false;
+        }
+    }
+    let Ok(owners) = Rules::get(ty_name, "Owner", &mut val_buf) else {
+        return false;
+    };
+    const PLAYABLE: [&str; 10] = [
+        "British",
+        "French",
+        "Germans",
+        "Americans",
+        "Alliance",
+        "Russians",
+        "Confederation",
+        "Africans",
+        "Arabs",
+        "YuriCountry",
+    ];
+    for entry in owners.split(',') {
+        let trimmed = state::trim_ascii(entry);
+        if PLAYABLE
+            .iter()
+            .any(|p| state::eq_ignore_ascii_case(trimmed, p))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn tick() {

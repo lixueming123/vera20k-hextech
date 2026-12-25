@@ -55,6 +55,9 @@ pub struct HouseSlot {
     pub last_iron_tide_heal: AtomicI32,
     /// Frame at which `P14_SECRET_PROTOCOL` temporary `IgnorePrerequisites` expires (`0` = inactive).
     pub ignore_prereq_until: AtomicI32,
+    /// Bitmask of the 6 shell-disableable superweapons currently granted by the P14 fallback
+    /// (for matches where the lobby `SuperWeapons` switch is OFF).
+    pub p14_sw_granted_mask: AtomicU32,
     /// `1` when `P15_ENCORE_DRAFT` has queued a bonus Gold round (slot 4) for this house.
     pub encore_pending: AtomicU32,
 }
@@ -77,6 +80,7 @@ impl HouseSlot {
         last_orbital: AtomicI32::new(0),
         last_iron_tide_heal: AtomicI32::new(0),
         ignore_prereq_until: AtomicI32::new(0),
+        p14_sw_granted_mask: AtomicU32::new(0),
         encore_pending: AtomicU32::new(0),
     };
 
@@ -147,6 +151,14 @@ const SW_CAP: usize = 32;
 static SW_QUEUE: [AtomicI64; SW_CAP] = [const { AtomicI64::new(NO_HANDLE) }; SW_CAP];
 static SW_LEN: AtomicU32 = AtomicU32::new(0);
 
+/// Active Second Wind (P03) units awaiting exact expiry frame (`now >= expire`)
+/// to receive the 25% max-HP post-invulnerability survival heal.
+const SW_ACTIVE_CAP: usize = 128;
+static SW_ACTIVE_UNITS: [AtomicI64; SW_ACTIVE_CAP] =
+    [const { AtomicI64::new(NO_HANDLE) }; SW_ACTIVE_CAP];
+static SW_ACTIVE_EXPIRE: [AtomicI32; SW_ACTIVE_CAP] = [const { AtomicI32::new(0) }; SW_ACTIVE_CAP];
+static SW_ACTIVE_LEN: AtomicU32 = AtomicU32::new(0);
+
 /// Queue of Collector (P13) executions decided in `on_decide`: `(killer_house, victim_unit)`.
 const COLL_CAP: usize = 32;
 static COLL_HOUSE: [AtomicI64; COLL_CAP] = [const { AtomicI64::new(NO_HANDLE) }; COLL_CAP];
@@ -171,6 +183,17 @@ static LIMBO_LEN: AtomicU32 = AtomicU32::new(0);
 const FREE_CAP: usize = 256;
 static FREE_HANDLES: [AtomicI64; FREE_CAP] = [const { AtomicI64::new(NO_HANDLE) }; FREE_CAP];
 static FREE_CURSOR: AtomicU32 = AtomicU32::new(0);
+
+/// Cached list of non-multiplayer / unbuildable TechnoTypes (TechLevel outside
+/// `1..=10`, zero/negative Cost, no playable Owner, or `Slaved=yes`), populated
+/// once during `setup_triggers`. `P14_SECRET_PROTOCOL` forbids these via
+/// `Action::allow_type(..., false)` before setting `IgnorePrerequisites = 1` so
+/// civilians, animals, campaign/cut units, `MISSING CAMEO` placeholders, dry-map
+/// shipyards, and internal clones (`YURI2`, etc.) never pollute the sidebar.
+const NON_PLAYABLE_CAP: usize = 1024;
+static NON_PLAYABLE_TYPES: [AtomicI64; NON_PLAYABLE_CAP] =
+    [const { AtomicI64::new(NO_HANDLE) }; NON_PLAYABLE_CAP];
+static NON_PLAYABLE_LEN: AtomicU32 = AtomicU32::new(0);
 
 pub fn set_plan(packed: i64) {
     PLAN.store(packed, Relaxed);
@@ -506,6 +529,50 @@ pub fn drain_second_wind(mut f: impl FnMut(Techno)) {
     }
 }
 
+pub fn track_second_wind_active(unit: Techno, expire_frame: i32) {
+    let len = (SW_ACTIVE_LEN.load(Relaxed) as usize).min(SW_ACTIVE_CAP);
+    for i in 0..len {
+        if SW_ACTIVE_UNITS[i].load(Relaxed) == unit.0 {
+            SW_ACTIVE_EXPIRE[i].store(expire_frame, Relaxed);
+            return;
+        }
+    }
+    if len < SW_ACTIVE_CAP {
+        SW_ACTIVE_UNITS[len].store(unit.0, Relaxed);
+        SW_ACTIVE_EXPIRE[len].store(expire_frame, Relaxed);
+        SW_ACTIVE_LEN.store((len + 1) as u32, Relaxed);
+    }
+}
+
+pub fn drain_expired_second_wind(now: i32, mut on_expire: impl FnMut(Techno)) {
+    let len = (SW_ACTIVE_LEN.load(Relaxed) as usize).min(SW_ACTIVE_CAP);
+    if len == 0 {
+        return;
+    }
+    let mut write = 0usize;
+    for read in 0..len {
+        let raw = SW_ACTIVE_UNITS[read].load(Relaxed);
+        let exp = SW_ACTIVE_EXPIRE[read].load(Relaxed);
+        if raw == NO_HANDLE {
+            continue;
+        }
+        if now >= exp {
+            on_expire(Techno(raw));
+        } else {
+            if write != read {
+                SW_ACTIVE_UNITS[write].store(raw, Relaxed);
+                SW_ACTIVE_EXPIRE[write].store(exp, Relaxed);
+            }
+            write += 1;
+        }
+    }
+    for i in write..len {
+        SW_ACTIVE_UNITS[i].store(NO_HANDLE, Relaxed);
+        SW_ACTIVE_EXPIRE[i].store(0, Relaxed);
+    }
+    SW_ACTIVE_LEN.store(write as u32, Relaxed);
+}
+
 pub fn track_berserk(unit: Techno) {
     let len = (BERSERK_LEN.load(Relaxed) as usize).min(BERSERK_CAP);
     for slot in &BERSERK_UNITS[..len] {
@@ -608,7 +675,41 @@ pub fn clear_free_unit(unit: Techno) {
     }
 }
 
-fn eq_ignore_ascii_case(a: &str, b: &str) -> bool {
+pub fn push_non_playable_type(ty: TypeRef) {
+    if ty.is_none() {
+        return;
+    }
+    let idx = NON_PLAYABLE_LEN.load(Relaxed) as usize;
+    if idx < NON_PLAYABLE_CAP {
+        NON_PLAYABLE_TYPES[idx].store(ty.0, Relaxed);
+        NON_PLAYABLE_LEN.store((idx + 1) as u32, Relaxed);
+    }
+}
+
+pub fn for_each_non_playable_type(mut f: impl FnMut(TypeRef)) {
+    let len = (NON_PLAYABLE_LEN.load(Relaxed) as usize).min(NON_PLAYABLE_CAP);
+    for slot in &NON_PLAYABLE_TYPES[..len] {
+        let raw = slot.load(Relaxed);
+        if raw != NO_HANDLE {
+            f(TypeRef(raw));
+        }
+    }
+}
+
+pub fn is_americans(house: House) -> bool {
+    let Ok(country_ref) = get(house, Prop::Country) else {
+        return false;
+    };
+    let mut name_buf = [0u8; 64];
+    let Ok(country_name) =
+        vera20k_sdk::name_of(NameKind::Country, TypeRef(country_ref).id(), &mut name_buf)
+    else {
+        return false;
+    };
+    eq_ignore_ascii_case(country_name, "Americans")
+}
+
+pub fn eq_ignore_ascii_case(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     if a.len() != b.len() {
         return false;
@@ -623,7 +724,7 @@ fn eq_ignore_ascii_case(a: &str, b: &str) -> bool {
     true
 }
 
-fn trim_ascii(s: &str) -> &str {
+pub fn trim_ascii(s: &str) -> &str {
     let bytes = s.as_bytes();
     let mut start = 0;
     let mut end = bytes.len();
