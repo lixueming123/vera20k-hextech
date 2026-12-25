@@ -234,6 +234,12 @@ fn handle_message(sender: House, data: &[u8]) {
         msg::OP_REROLL if data.len() == 3 => {
             draft::handle_reroll_msg(sender, data[1], data[2]);
         }
+        msg::OP_DEBUG_GRANT if data.len() == 3 => {
+            draft::handle_debug_grant(sender, data[1], data[2]);
+        }
+        msg::OP_DEBUG_TRIGGER_ROUND if data.len() == 3 => {
+            draft::handle_debug_trigger_round(sender, data[1]);
+        }
         _ => {}
     }
 }

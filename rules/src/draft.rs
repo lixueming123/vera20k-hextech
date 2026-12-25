@@ -259,7 +259,13 @@ fn commit_pick(house: House, round_num: u8, slot_idx: usize, auto_picked: bool) 
     if aug_id == 0 {
         return;
     }
-    let round_idx = (round_num.saturating_sub(1) as usize).min(MAX_ROUNDS - 1);
+    let preferred = (round_num.saturating_sub(1) as usize).min(MAX_ROUNDS - 1);
+    let existing = slot.picked();
+    let round_idx = if existing[preferred] == 0 {
+        preferred
+    } else {
+        existing.iter().position(|&p| p == 0).unwrap_or(preferred)
+    };
     let packed = slot.record_pick(round_idx, aug_id);
     let _ = PICKED.set(house, packed);
     state::enable_lazy_trigger_for(aug_id);
@@ -288,6 +294,76 @@ fn commit_pick(house: House, round_num: u8, slot_idx: usize, auto_picked: bool) 
         }
         log(line.as_str());
     }
+}
+
+/// Single-player debug/sandbox helper: grants `aug_id` immediately to the house
+/// at `target_house_idx`. Refused in any multiplayer match (`human_count != 1`).
+pub fn handle_debug_grant(sender: House, target_house_idx: u8, aug_id: u8) {
+    if !state::is_single_player() {
+        return;
+    }
+    if !state::slot_of(sender).is_some_and(|s| s.is_human()) {
+        return;
+    }
+    let Some(def) = by_id(aug_id) else {
+        return;
+    };
+    let Some(target) = state::slot_by_house_index(target_house_idx) else {
+        return;
+    };
+    let target_house = target.house();
+    if get(target_house, Prop::IsDefeated) == Ok(1) {
+        return;
+    }
+    if (target.mask() & augment_bit(aug_id)) != 0 {
+        return;
+    }
+
+    let existing = target.picked();
+    let slot_idx = existing
+        .iter()
+        .position(|&p| p == 0)
+        .unwrap_or(MAX_ROUNDS - 1);
+    let packed = target.record_pick(slot_idx, aug_id);
+    let _ = PICKED.set(target_house, packed);
+    state::enable_lazy_trigger_for(aug_id);
+    effects::on_augment_picked(target, aug_id);
+
+    let mode_tag = if target_house == sender { 2 } else { 3 };
+    let payload = [(slot_idx + 1) as u8, aug_id, mode_tag];
+    let _ = HEX_PICKED.send(sender, &payload);
+
+    let mut line = Line::<160>::new();
+    line.text("【海克斯测试】已为");
+    if target.is_human() {
+        line.text("玩家#");
+    } else {
+        line.text("电脑#");
+    }
+    line.num(i64::from(target.house_index.load(Relaxed) + 1))
+        .text(" 注入【")
+        .text(def.name)
+        .text("】");
+    log(line.as_str());
+}
+
+/// Single-player debug/sandbox helper: opens a 3-card draft offer immediately
+/// for the local human player (`tier_override`: 0 = next planned tier, 1..=3 = Silver/Gold/Prismatic).
+pub fn handle_debug_trigger_round(sender: House, tier_override: u8) {
+    if !state::is_single_player() {
+        return;
+    }
+    let Some(slot) = state::slot_of(sender) else {
+        return;
+    };
+    if !slot.is_human() || get(sender, Prop::IsDefeated) == Ok(1) {
+        return;
+    }
+    let existing = slot.picked();
+    let round_idx = existing.iter().position(|&p| p == 0).unwrap_or(0);
+    let round_num = (round_idx + 1).min(MAX_ROUNDS) as u8;
+    let tier = Tier::from_u8(tier_override).unwrap_or_else(|| state::round_tier(round_num));
+    open_offer_for_slot(slot, round_num, tier, frame());
 }
 
 fn pick_best_for_ai(cards: [u8; 3]) -> usize {

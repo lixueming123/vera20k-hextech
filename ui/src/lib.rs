@@ -13,12 +13,13 @@
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::Relaxed};
 
 use hextech_data::{
-    BASE_ROUNDS, Line, MAX_HOUSES, MAX_INTEL_ROWS, MAX_ROUNDS, PICK_WINDOW_FRAMES, ROUND_FRAMES,
-    Tier, augment_icon, augment_micro_icon, augment_mini_icon, by_id, id, msg, notify, tier_name,
-    unpack_offer, unpack_picked, unpack_plan_tier, unpack_rerolls, var,
+    AUGMENTS, BASE_ROUNDS, Faction, Line, MAX_HOUSES, MAX_INTEL_ROWS, MAX_ROUNDS,
+    PICK_WINDOW_FRAMES, ROUND_FRAMES, Tier, augment_bit, augment_icon, augment_micro_icon,
+    augment_mini_icon, by_id, id, mask_from_picked, msg, notify, tier_name, unpack_offer,
+    unpack_picked, unpack_plan_tier, unpack_rerolls, var,
 };
-use vera20k_sdk::Find;
 use vera20k_sdk::client::{self, prelude::*};
+use vera20k_sdk::{Find, Relation};
 
 // ------------------------------------------------------------------ Layout
 
@@ -188,13 +189,21 @@ static HUD_SLOT_ICONS: [Item; MAX_ROUNDS] = [const { Item::NEW }; MAX_ROUNDS];
 static INTEL_BTN: Item = Item::NEW;
 static INTEL_LBL: Item = Item::NEW;
 
+const ROW_REL_ENEMY: u32 = 0;
+const ROW_REL_SELF: u32 = 1;
+const ROW_REL_ALLY: u32 = 2;
+const ROW_FLAG_DEFEATED: u32 = 0x10;
+
 struct IntelRow {
     bg: Item,
     label: Item,
     frames: [Item; MAX_ROUNDS],
     icons: [Item; MAX_ROUNDS],
-    house_idx: AtomicU32,
+    /// 1-based display row matching the in-game Diplomacy / Kills dialog order.
+    display_num: AtomicU32,
     is_human: AtomicBool,
+    country_code: AtomicU32,
+    rel_flags: AtomicU32,
     picked_packed: AtomicU32,
     visible: AtomicBool,
 }
@@ -205,8 +214,10 @@ impl IntelRow {
         label: Item::NEW,
         frames: [const { Item::NEW }; MAX_ROUNDS],
         icons: [const { Item::NEW }; MAX_ROUNDS],
-        house_idx: AtomicU32::new(0),
+        display_num: AtomicU32::new(0),
         is_human: AtomicBool::new(false),
+        country_code: AtomicU32::new(0),
+        rel_flags: AtomicU32::new(0),
         picked_packed: AtomicU32::new(0),
         visible: AtomicBool::new(false),
     };
@@ -238,9 +249,34 @@ static TOOLTIP_TAG: Item = Item::NEW;
 static TOOLTIP_DESC1: Item = Item::NEW;
 static TOOLTIP_DESC2: Item = Item::NEW;
 
+// Single-player Debug Augment Picker (`Shift+F8`, auto-disabled in multiplayer)
+const DBG_GRID_SLOTS: usize = 16;
+static DBG_BG: Item = Item::NEW;
+static DBG_TITLE: Item = Item::NEW;
+static DBG_TAB_SILVER: Item = Item::NEW;
+static DBG_TAB_GOLD: Item = Item::NEW;
+static DBG_TAB_PRISM: Item = Item::NEW;
+static DBG_TARGET_BTN: Item = Item::NEW;
+static DBG_DRAFT_BTN: Item = Item::NEW;
+static DBG_CLOSE_BTN: Item = Item::NEW;
+static DBG_GRID: [Item; DBG_GRID_SLOTS] = [const { Item::NEW }; DBG_GRID_SLOTS];
+static DBG_DESC1: Item = Item::NEW;
+static DBG_DESC2: Item = Item::NEW;
+
 // Local UI state
 static EXPANDED: AtomicBool = AtomicBool::new(false);
 static INTEL_OPEN: AtomicBool = AtomicBool::new(false);
+static DEBUG_OPEN: AtomicBool = AtomicBool::new(false);
+/// Selected tier tab inside Debug Picker (`1` Silver, `2` Gold, `3` Prismatic).
+static DEBUG_TIER: AtomicU32 = AtomicU32::new(3);
+/// Target ordinal among active combatant houses (`0` = self, `1..` = AI/other).
+static DEBUG_TARGET_ORD: AtomicU32 = AtomicU32::new(0);
+/// Resolved engine `House::Index` (`0..31`) of the current Debug Picker target.
+static DEBUG_TARGET_HOUSE_IDX: AtomicU32 = AtomicU32::new(0);
+/// Currently displayed `aug_id` for each of the 14 Debug Picker buttons.
+static DEBUG_SLOT_IDS: [AtomicU32; DBG_GRID_SLOTS] = [const { AtomicU32::new(0) }; DBG_GRID_SLOTS];
+/// Hovered Debug Picker slot (`-1` = none, `0..14` = grid button index).
+static DEBUG_HOVERED: AtomicI32 = AtomicI32::new(-1);
 /// Hover target encoding: `-1` none, `0..MAX_ROUNDS` own HUD hex slot,
 /// `100 + row * MAX_ROUNDS + slot` Intel hex slot.
 static HOVERED_TARGET: AtomicI32 = AtomicI32::new(-1);
@@ -257,6 +293,7 @@ static HK_PICK3: AtomicI32 = AtomicI32::new(-1);
 static HK_REROLL1: AtomicI32 = AtomicI32::new(-1);
 static HK_REROLL2: AtomicI32 = AtomicI32::new(-1);
 static HK_REROLL3: AtomicI32 = AtomicI32::new(-1);
+static HK_DEBUG: AtomicI32 = AtomicI32::new(-1);
 
 // Simulation declared variables & notifications
 static VAR_TIER_PLAN: ClientVar = ClientVar::new(var::TIER_PLAN);
@@ -654,10 +691,10 @@ fn start() {
                 (Prop::Hold, TOP_RIGHT),
                 (
                     Prop::X,
-                    INTEL_RIGHT_INSET + 4 * INTEL_SLOT_W + 3 * INTEL_SLOT_GAP + 8,
+                    INTEL_RIGHT_INSET + 4 * INTEL_SLOT_W + 3 * INTEL_SLOT_GAP + 6,
                 ),
                 (Prop::Y, ry + 10),
-                (Prop::Width, 88),
+                (Prop::Width, 90),
                 (Prop::Backdrop, 0),
             ],
         );
@@ -824,8 +861,161 @@ fn start() {
     );
     TOOLTIP_DESC2.show(false);
 
+    // 5c. Single-player Debug Augment Picker (`Shift+F8`, hidden by default, 26 nodes total)
+    DBG_BG.create(
+        NodeKind::Image,
+        root,
+        &[
+            (Prop::Hold, MIDDLE),
+            (Prop::X, 0),
+            (Prop::Y, 0),
+            (Prop::Width, 580),
+            (Prop::Height, 438),
+        ],
+    );
+    DBG_BG.art("hex_debug_panel.png");
+    DBG_BG.show(false);
+
+    DBG_TITLE.create(
+        NodeKind::Text,
+        root,
+        &[
+            (Prop::Hold, MIDDLE),
+            (Prop::X, 0),
+            (Prop::Y, -199),
+            (Prop::Backdrop, 0),
+        ],
+    );
+    DBG_TITLE.label("海克斯测试选卡器  [Shift+F8 开关 · 仅单人局生效]");
+    DBG_TITLE.show(false);
+
+    DBG_TAB_SILVER.create(
+        NodeKind::Button,
+        root,
+        &[
+            (Prop::Hold, MIDDLE),
+            (Prop::X, -232),
+            (Prop::Y, -163),
+            (Prop::Width, 84),
+            (Prop::Height, 26),
+        ],
+    );
+    DBG_TAB_SILVER.button(false, false);
+
+    DBG_TAB_GOLD.create(
+        NodeKind::Button,
+        root,
+        &[
+            (Prop::Hold, MIDDLE),
+            (Prop::X, -142),
+            (Prop::Y, -163),
+            (Prop::Width, 84),
+            (Prop::Height, 26),
+        ],
+    );
+    DBG_TAB_GOLD.button(false, false);
+
+    DBG_TAB_PRISM.create(
+        NodeKind::Button,
+        root,
+        &[
+            (Prop::Hold, MIDDLE),
+            (Prop::X, -52),
+            (Prop::Y, -163),
+            (Prop::Width, 84),
+            (Prop::Height, 26),
+        ],
+    );
+    DBG_TAB_PRISM.button(false, false);
+
+    DBG_TARGET_BTN.create(
+        NodeKind::Button,
+        root,
+        &[
+            (Prop::Hold, MIDDLE),
+            (Prop::X, 61),
+            (Prop::Y, -163),
+            (Prop::Width, 126),
+            (Prop::Height, 26),
+        ],
+    );
+    DBG_TARGET_BTN.button(false, false);
+
+    DBG_DRAFT_BTN.create(
+        NodeKind::Button,
+        root,
+        &[
+            (Prop::Hold, MIDDLE),
+            (Prop::X, 176),
+            (Prop::Y, -163),
+            (Prop::Width, 92),
+            (Prop::Height, 26),
+        ],
+    );
+    DBG_DRAFT_BTN.label("立即三选一");
+    DBG_DRAFT_BTN.button(false, false);
+
+    DBG_CLOSE_BTN.create(
+        NodeKind::Button,
+        root,
+        &[
+            (Prop::Hold, MIDDLE),
+            (Prop::X, 251),
+            (Prop::Y, -163),
+            (Prop::Width, 46),
+            (Prop::Height, 26),
+        ],
+    );
+    DBG_CLOSE_BTN.label("关闭");
+    DBG_CLOSE_BTN.button(false, false);
+
+    for (idx, btn) in DBG_GRID.iter().enumerate() {
+        let col = (idx % 2) as i64;
+        let row = (idx / 2) as i64;
+        let gx = if col == 0 { -140 } else { 140 };
+        let gy = -125 + row * 32;
+        let node = btn.create(
+            NodeKind::Button,
+            root,
+            &[
+                (Prop::Hold, MIDDLE),
+                (Prop::X, gx),
+                (Prop::Y, gy),
+                (Prop::Width, 268),
+                (Prop::Height, 26),
+            ],
+        );
+        let _ = node.set_hoverable(true);
+        btn.button(false, false);
+    }
+
+    DBG_DESC1.create(
+        NodeKind::Text,
+        root,
+        &[
+            (Prop::Hold, MIDDLE),
+            (Prop::X, 0),
+            (Prop::Y, 156),
+            (Prop::Backdrop, 0),
+        ],
+    );
+    DBG_DESC1.show(false);
+
+    DBG_DESC2.create(
+        NodeKind::Text,
+        root,
+        &[
+            (Prop::Hold, MIDDLE),
+            (Prop::X, 0),
+            (Prop::Y, 184),
+            (Prop::Backdrop, 0),
+        ],
+    );
+    DBG_DESC2.show(false);
+
     // 6. Register non-conflicting hotkeys
-    // (`Alt+1/2/3` pick cards, `Shift+1/2/3` per-card dice reroll, `F6` hide/show)
+    // (`Alt+1/2/3` pick cards, `Shift+1/2/3` per-card dice reroll, `F6` hide/show,
+    // `Shift+F8` single-player test picker)
     register_hotkey("HexToggle", "F6", &HK_TOGGLE);
     register_hotkey("HexPick1", "Alt+1", &HK_PICK1);
     register_hotkey("HexPick2", "Alt+2", &HK_PICK2);
@@ -833,6 +1023,7 @@ fn start() {
     register_hotkey("HexReroll1", "Shift+1", &HK_REROLL1);
     register_hotkey("HexReroll2", "Shift+2", &HK_REROLL2);
     register_hotkey("HexReroll3", "Shift+3", &HK_REROLL3);
+    register_hotkey("HexDebug", "Shift+F8", &HK_DEBUG);
 
     // 7. Restore expanded draft immediately if loading a save mid-draft.
     let me = Client::viewer();
@@ -860,6 +1051,7 @@ fn render(_dt: f32, _alpha: f32) {
     let is_spec = Client::is_spectator() || me.is_none();
 
     render_hud(now, me, is_spec);
+    render_debug_picker(me, is_spec);
 
     if is_spec {
         hide_draft_ui();
@@ -1085,7 +1277,7 @@ fn render_hud(now: i32, me: House, is_spec: bool) {
         "查看全员海克斯"
     });
     if intel_open {
-        refresh_intel_rows(me);
+        refresh_intel_rows(me, is_spec);
     } else {
         hide_intel_rows();
     }
@@ -1317,18 +1509,19 @@ fn render_tooltip(now: i32, me: House, is_spec: bool, plan: i64, my_picked: [u8;
         let row = &INTEL_ROWS[r];
         let picked = unpack_picked(i64::from(row.picked_packed.load(Relaxed)));
         let aug_id = picked[s];
-        let h_idx = i64::from(row.house_idx.load(Relaxed));
-        let owner_prefix = if row.is_human.load(Relaxed) { "P" } else { "AI" };
+        let disp_num = i64::from(row.display_num.load(Relaxed));
+        let is_human = row.is_human.load(Relaxed);
+        let ccode = row.country_code.load(Relaxed);
+        let rel_flags = row.rel_flags.load(Relaxed);
 
         if let Some(def) = by_id(aug_id) {
             TOOLTIP_BG.art(tooltip_bg_art(Some(def.tier)));
             TOOLTIP_TITLE.label(def.name);
 
-            let mut tag = Line::<64>::new();
-            tag.text("◆ ")
-                .text(owner_prefix)
-                .num(h_idx)
-                .text(" · ")
+            let mut tag = Line::<80>::new();
+            tag.text("◆ ");
+            append_intel_owner(&mut tag, disp_num, is_human, ccode, rel_flags);
+            tag.text(" · ")
                 .text(tier_name(def.tier))
                 .text(" · ")
                 .text(def.tag)
@@ -1341,7 +1534,7 @@ fn render_tooltip(now: i32, me: House, is_spec: bool, plan: i64, my_picked: [u8;
             TOOLTIP_BG.art(tooltip_bg_art(planned_tier));
 
             let mut title = Line::<64>::new();
-            title.text(owner_prefix).num(h_idx);
+            append_intel_owner(&mut title, disp_num, is_human, ccode, rel_flags);
             if s >= BASE_ROUNDS {
                 title.text(" · 额外槽位");
                 TOOLTIP_TITLE.label(title.as_str());
@@ -1368,12 +1561,160 @@ fn render_tooltip(now: i32, me: House, is_spec: bool, plan: i64, my_picked: [u8;
     TOOLTIP_DESC2.show(true);
 }
 
-fn refresh_intel_rows(me: House) {
+fn ini_truthy(val: &str) -> bool {
+    matches!(
+        val.trim_ascii().as_bytes().first(),
+        Some(b'y' | b'Y' | b't' | b'T' | b'1')
+    )
+}
+
+fn country_label(code: u32) -> &'static str {
+    match code {
+        1 => "美国",
+        2 => "韩国",
+        3 => "法国",
+        4 => "德国",
+        5 => "英国",
+        6 => "苏联",
+        7 => "古巴",
+        8 => "利比亚",
+        9 => "伊拉克",
+        10 => "尤里",
+        11 => "盟军",
+        12 => "苏军",
+        _ => "",
+    }
+}
+
+fn country_code_from_name(name: &str) -> u32 {
+    if name.eq_ignore_ascii_case("Americans") || name.eq_ignore_ascii_case("America") {
+        1
+    } else if name.eq_ignore_ascii_case("Alliance") || name.eq_ignore_ascii_case("Korea") {
+        2
+    } else if name.eq_ignore_ascii_case("French") || name.eq_ignore_ascii_case("France") {
+        3
+    } else if name.eq_ignore_ascii_case("Germans") || name.eq_ignore_ascii_case("Germany") {
+        4
+    } else if name.eq_ignore_ascii_case("British") || name.eq_ignore_ascii_case("GreatBritain") {
+        5
+    } else if name.eq_ignore_ascii_case("Russians")
+        || name.eq_ignore_ascii_case("Russia")
+        || name.eq_ignore_ascii_case("USSR")
+    {
+        6
+    } else if name.eq_ignore_ascii_case("Confederation") || name.eq_ignore_ascii_case("Cuba") {
+        7
+    } else if name.eq_ignore_ascii_case("Africans") || name.eq_ignore_ascii_case("Libya") {
+        8
+    } else if name.eq_ignore_ascii_case("Arabs") || name.eq_ignore_ascii_case("Iraq") {
+        9
+    } else if name.eq_ignore_ascii_case("YuriCountry") || name.eq_ignore_ascii_case("Yuri") {
+        10
+    } else {
+        0
+    }
+}
+
+fn inspect_house_country(h: House) -> (u32, bool, bool) {
+    let Ok(raw) = client::get(h, Prop::Country) else {
+        return (0, false, false);
+    };
+    let mut name_buf = [0u8; 48];
+    let Ok(cname) = client::name_of(NameKind::Country, TypeRef(raw).id(), &mut name_buf) else {
+        return (0, false, false);
+    };
+    let cname = cname.trim_ascii();
+    if cname.eq_ignore_ascii_case("Neutral")
+        || cname.eq_ignore_ascii_case("Special")
+        || cname.eq_ignore_ascii_case("Civilian")
+    {
+        return (0, false, true);
+    }
+
+    let mut val_buf = [0u8; 32];
+    let is_passive = client::rules_get(cname, "MultiplayPassive", &mut val_buf)
+        .map(ini_truthy)
+        .unwrap_or(false);
+    let is_multiplay = client::rules_get(cname, "Multiplay", &mut val_buf)
+        .map(ini_truthy)
+        .unwrap_or(false);
+
+    let mut code = country_code_from_name(cname);
+    if code == 0 {
+        if let Ok(side) = client::rules_get(cname, "Side", &mut val_buf) {
+            let side = side.trim_ascii();
+            if side.eq_ignore_ascii_case("GDI") {
+                code = 11;
+            } else if side.eq_ignore_ascii_case("Nod") {
+                code = 12;
+            } else if side.eq_ignore_ascii_case("ThirdSide") {
+                code = 10;
+            }
+        }
+    }
+    (code, is_multiplay, is_passive)
+}
+
+fn append_intel_owner<const N: usize>(
+    out: &mut Line<N>,
+    disp_num: i64,
+    is_human: bool,
+    country_code: u32,
+    rel_flags: u32,
+) {
+    let rel = rel_flags & 0x0F;
+    let defeated = (rel_flags & ROW_FLAG_DEFEATED) != 0;
+    let cname = country_label(country_code);
+
+    if rel == ROW_REL_SELF {
+        if !cname.is_empty() {
+            out.text("我·").text(cname);
+        } else {
+            out.text("P").num(disp_num).text("(我)");
+        }
+    } else {
+        out.text(if is_human { "P" } else { "AI" }).num(disp_num);
+        if !cname.is_empty() {
+            out.text("·").text(cname);
+        }
+    }
+
+    if defeated {
+        out.text("[亡]");
+    } else if rel == ROW_REL_ALLY {
+        out.text("[友]");
+    }
+}
+
+fn intel_row_bg_art(rel_flags: u32) -> &'static str {
+    if (rel_flags & ROW_FLAG_DEFEATED) != 0 {
+        "hex_intel_row_defeated.png"
+    } else {
+        match rel_flags & 0x0F {
+            ROW_REL_SELF => "hex_intel_row_self.png",
+            ROW_REL_ALLY => "hex_intel_row_ally.png",
+            _ => "hex_intel_row.png",
+        }
+    }
+}
+
+fn refresh_intel_rows(me: House, is_spec: bool) {
     let mut houses = [0i64; MAX_HOUSES];
     let mut q = Find::houses();
     let Ok((count, _)) = client::find_page(&mut q, &mut houses, 0) else {
         return;
     };
+
+    // Match the exact row ordering of the in-game Diplomacy / Kills dialog
+    // (`diplomacy.rs::house_for_row`): row 0 is always the local player,
+    // swapped with house index 0; all other houses remain in `houses.order()`.
+    if !is_spec && !me.is_none() {
+        if let Some(pos) = houses[..count].iter().position(|&raw| House(raw) == me) {
+            if pos > 0 {
+                houses.swap(0, pos);
+            }
+        }
+    }
 
     let mut row_idx = 0usize;
     for &raw in &houses[..count] {
@@ -1384,24 +1725,41 @@ fn refresh_intel_rows(me: House) {
         let packed = VAR_PICKED.get_house(h).unwrap_or(0);
         let offer_r = VAR_OFFER_ROUND.get_house(h).unwrap_or(0);
         let is_human = client::get(h, Prop::IsHuman) == Ok(1);
-        if packed == 0 && offer_r == 0 && !is_human {
+        let is_self = !is_spec && h == me;
+        let (country_code, is_multiplay, is_passive) = inspect_house_country(h);
+        let relation = client::get(h, Prop::Relation).ok();
+
+        if !is_self && (is_passive || relation == Some(Relation::Neutral as i64)) && packed == 0 && offer_r == 0 {
+            continue;
+        }
+        if !is_multiplay && packed == 0 && offer_r == 0 && !is_human {
             continue;
         }
 
-        let idx = (client::get(h, Prop::Index).unwrap_or(0) + 1).max(1) as u32;
+        let is_defeated = client::get(h, Prop::IsDefeated) == Ok(1);
+        let rel_kind = if is_self {
+            ROW_REL_SELF
+        } else if relation == Some(Relation::Ally as i64) {
+            ROW_REL_ALLY
+        } else {
+            ROW_REL_ENEMY
+        };
+        let rel_flags = rel_kind | if is_defeated { ROW_FLAG_DEFEATED } else { 0 };
+        let disp_num = (row_idx + 1) as u32;
+
         let picked = unpack_picked(packed);
         let row = &INTEL_ROWS[row_idx];
-        row.house_idx.store(idx, Relaxed);
+        row.display_num.store(disp_num, Relaxed);
         row.is_human.store(is_human, Relaxed);
+        row.country_code.store(country_code, Relaxed);
+        row.rel_flags.store(rel_flags, Relaxed);
         row.picked_packed.store(packed as u32, Relaxed);
         row.visible.store(true, Relaxed);
 
-        let mut lbl = Line::<32>::new();
-        lbl.text(if is_human { "P" } else { "AI" }).num(i64::from(idx));
-        if h == me {
-            lbl.text(" (我)");
-        }
+        let mut lbl = Line::<40>::new();
+        append_intel_owner(&mut lbl, i64::from(disp_num), is_human, country_code, rel_flags);
         row.label.label(lbl.as_str());
+        row.bg.art(intel_row_bg_art(rel_flags));
         row.bg.show(true);
         row.label.show(true);
 
@@ -1428,11 +1786,210 @@ fn refresh_intel_rows(me: House) {
     INTEL_EMPTY_TXT.show(empty);
 }
 
+fn hide_debug_picker() {
+    DBG_BG.show(false);
+    DBG_TITLE.show(false);
+    DBG_TAB_SILVER.button(false, false);
+    DBG_TAB_GOLD.button(false, false);
+    DBG_TAB_PRISM.button(false, false);
+    DBG_TARGET_BTN.button(false, false);
+    DBG_DRAFT_BTN.button(false, false);
+    DBG_CLOSE_BTN.button(false, false);
+    for btn in &DBG_GRID {
+        btn.button(false, false);
+    }
+    DBG_DESC1.show(false);
+    DBG_DESC2.show(false);
+    DEBUG_HOVERED.store(-1, Relaxed);
+}
+
+fn is_single_player_client(me: House, is_spec: bool) -> bool {
+    if is_spec || me.is_none() {
+        return false;
+    }
+    let mut houses = [0i64; MAX_HOUSES];
+    let mut q = Find::houses();
+    let Ok((count, _)) = client::find_page(&mut q, &mut houses, 0) else {
+        return false;
+    };
+    let mut humans = 0usize;
+    for &raw in &houses[..count] {
+        if client::get(House(raw), Prop::IsHuman) == Ok(1) {
+            humans += 1;
+        }
+    }
+    humans == 1
+}
+
+fn collect_debug_targets(me: House, out: &mut [House; MAX_INTEL_ROWS]) -> usize {
+    let mut houses = [0i64; MAX_HOUSES];
+    let mut q = Find::houses();
+    let Ok((count, _)) = client::find_page(&mut q, &mut houses, 0) else {
+        return 0;
+    };
+    if let Some(pos) = houses[..count].iter().position(|&raw| House(raw) == me) {
+        if pos > 0 {
+            houses.swap(0, pos);
+        }
+    }
+    let mut n = 0usize;
+    for &raw in &houses[..count] {
+        if n >= out.len() {
+            break;
+        }
+        let h = House(raw);
+        let is_self = h == me;
+        let is_human = client::get(h, Prop::IsHuman) == Ok(1);
+        let ( _, is_multiplay, is_passive) = inspect_house_country(h);
+        let relation = client::get(h, Prop::Relation).ok();
+        if !is_self && (is_passive || relation == Some(Relation::Neutral as i64)) {
+            continue;
+        }
+        if !is_multiplay && !is_human {
+            continue;
+        }
+        if client::get(h, Prop::IsDefeated) == Ok(1) {
+            continue;
+        }
+        out[n] = h;
+        n += 1;
+    }
+    n
+}
+
+fn render_debug_picker(me: House, is_spec: bool) {
+    if !DEBUG_OPEN.load(Relaxed) {
+        hide_debug_picker();
+        return;
+    }
+    if !is_single_player_client(me, is_spec) {
+        DEBUG_OPEN.store(false, Relaxed);
+        hide_debug_picker();
+        return;
+    }
+
+    let mut targets = [House(NO_HANDLE); MAX_INTEL_ROWS];
+    let tcount = collect_debug_targets(me, &mut targets);
+    if tcount == 0 {
+        hide_debug_picker();
+        return;
+    }
+    let ord = (DEBUG_TARGET_ORD.load(Relaxed) as usize) % tcount;
+    DEBUG_TARGET_ORD.store(ord as u32, Relaxed);
+    let target_house = targets[ord];
+    let target_idx = client::get(target_house, Prop::Index).unwrap_or(0).max(0) as u32;
+    DEBUG_TARGET_HOUSE_IDX.store(target_idx, Relaxed);
+
+    let target_is_self = target_house == me;
+    let target_is_human = client::get(target_house, Prop::IsHuman) == Ok(1);
+    let (target_ccode, _, _) = inspect_house_country(target_house);
+    let target_rel = if target_is_self {
+        ROW_REL_SELF
+    } else if client::get(target_house, Prop::Relation) == Ok(Relation::Ally as i64) {
+        ROW_REL_ALLY
+    } else {
+        ROW_REL_ENEMY
+    };
+    let mut tgt_lbl = Line::<40>::new();
+    tgt_lbl.text("目标:");
+    append_intel_owner(
+        &mut tgt_lbl,
+        (ord + 1) as i64,
+        target_is_human,
+        target_ccode,
+        target_rel,
+    );
+
+    let sel_tier_u8 = DEBUG_TIER.load(Relaxed) as u8;
+    let sel_tier = Tier::from_u8(sel_tier_u8).unwrap_or(Tier::Prismatic);
+
+    DBG_BG.show(true);
+    DBG_TITLE.show(true);
+    DBG_TAB_SILVER.label(if sel_tier == Tier::Silver { "▶白银(11)" } else { "白银 (11)" });
+    DBG_TAB_SILVER.button(true, true);
+    DBG_TAB_GOLD.label(if sel_tier == Tier::Gold { "▶黄金(12)" } else { "黄金 (12)" });
+    DBG_TAB_GOLD.button(true, true);
+    DBG_TAB_PRISM.label(if sel_tier == Tier::Prismatic { "▶棱彩(15)" } else { "棱彩 (15)" });
+    DBG_TAB_PRISM.button(true, true);
+    DBG_TARGET_BTN.label(tgt_lbl.as_str());
+    DBG_TARGET_BTN.button(true, tcount > 1);
+    DBG_DRAFT_BTN.button(true, true);
+    DBG_CLOSE_BTN.button(true, true);
+
+    let owned_mask = mask_from_picked(VAR_PICKED.get_house(target_house).unwrap_or(0));
+    let mut slot = 0usize;
+    for def in &AUGMENTS {
+        if def.tier != sel_tier || slot >= DBG_GRID_SLOTS {
+            continue;
+        }
+        DEBUG_SLOT_IDS[slot].store(u32::from(def.id), Relaxed);
+        let already = (owned_mask & augment_bit(def.id)) != 0;
+        let mut lbl = Line::<48>::new();
+        lbl.text(def.name);
+        match def.faction {
+            Faction::Allied => {
+                lbl.text("(盟)");
+            }
+            Faction::Soviet => {
+                lbl.text("(苏)");
+            }
+            Faction::Yuri => {
+                lbl.text("(尤)");
+            }
+            Faction::Any => {}
+        }
+        if already {
+            lbl.text(" [已有]");
+        } else {
+            lbl.text(" · ").text(def.tag);
+        }
+        DBG_GRID[slot].label(lbl.as_str());
+        DBG_GRID[slot].button(true, !already);
+        slot += 1;
+    }
+    for s in slot..DBG_GRID_SLOTS {
+        DEBUG_SLOT_IDS[s].store(0, Relaxed);
+        DBG_GRID[s].button(false, false);
+    }
+
+    let hov = DEBUG_HOVERED.load(Relaxed);
+    let hovered_def = if hov >= 0 && (hov as usize) < DBG_GRID_SLOTS {
+        by_id(DEBUG_SLOT_IDS[hov as usize].load(Relaxed) as u8)
+    } else {
+        None
+    };
+    if let Some(def) = hovered_def {
+        let mut d1 = Line::<128>::new();
+        d1.text("【")
+            .text(def.name)
+            .text("】 ")
+            .text(def.desc_line1);
+        DBG_DESC1.label(d1.as_str());
+        DBG_DESC2.label(def.desc_line2);
+    } else {
+        DBG_DESC1.label("点击任意海克斯立即生效 · 点「立即三选一」按当前品质直接弹出三选一");
+        DBG_DESC2.label("点击「目标」可切换为电脑 AI 注入海克斯 · 多人联机自动禁用");
+    }
+    DBG_DESC1.show(true);
+    DBG_DESC2.show(true);
+}
+
 // ------------------------------------------------------------------ Events
 
 fn on_hover(e: &ClientEventRecord) {
     let node = e.node();
     let entered = e.value != 0;
+    for (idx, btn) in DBG_GRID.iter().enumerate() {
+        if btn.is(node) {
+            let code = idx as i32;
+            if entered {
+                DEBUG_HOVERED.store(code, Relaxed);
+            } else if DEBUG_HOVERED.load(Relaxed) == code {
+                DEBUG_HOVERED.store(-1, Relaxed);
+            }
+            return;
+        }
+    }
     for (idx, frame) in HUD_SLOT_FRAMES.iter().enumerate() {
         if frame.is(node) {
             let code = idx as i32;
@@ -1461,9 +2018,52 @@ fn on_hover(e: &ClientEventRecord) {
 
 fn on_click(e: &ClientEventRecord) {
     let node = e.node();
+    if DBG_CLOSE_BTN.is(node) {
+        DEBUG_OPEN.store(false, Relaxed);
+        return;
+    }
+    if DBG_TAB_SILVER.is(node) {
+        DEBUG_TIER.store(Tier::Silver as u32, Relaxed);
+        DEBUG_HOVERED.store(-1, Relaxed);
+        return;
+    }
+    if DBG_TAB_GOLD.is(node) {
+        DEBUG_TIER.store(Tier::Gold as u32, Relaxed);
+        DEBUG_HOVERED.store(-1, Relaxed);
+        return;
+    }
+    if DBG_TAB_PRISM.is(node) {
+        DEBUG_TIER.store(Tier::Prismatic as u32, Relaxed);
+        DEBUG_HOVERED.store(-1, Relaxed);
+        return;
+    }
+    if DBG_TARGET_BTN.is(node) {
+        let cur = DEBUG_TARGET_ORD.load(Relaxed);
+        DEBUG_TARGET_ORD.store(cur.wrapping_add(1), Relaxed);
+        return;
+    }
+    if DBG_DRAFT_BTN.is(node) {
+        let tier = DEBUG_TIER.load(Relaxed) as u8;
+        let _ = Client::send_message(&[msg::OP_DEBUG_TRIGGER_ROUND, tier, 0]);
+        DEBUG_OPEN.store(false, Relaxed);
+        return;
+    }
+    for (idx, btn) in DBG_GRID.iter().enumerate() {
+        if btn.is(node) {
+            let aug_id = DEBUG_SLOT_IDS[idx].load(Relaxed) as u8;
+            if aug_id != 0 {
+                let target_idx = DEBUG_TARGET_HOUSE_IDX.load(Relaxed) as u8;
+                let _ = Client::send_message(&[msg::OP_DEBUG_GRANT, target_idx, aug_id]);
+            }
+            return;
+        }
+    }
     if BADGE_BTN.is(node) || MINIMIZE_BTN.is(node) {
         let cur = EXPANDED.load(Relaxed);
         EXPANDED.store(!cur, Relaxed);
+        if !cur {
+            DEBUG_OPEN.store(false, Relaxed);
+        }
         return;
     }
     if INTEL_BTN.is(node) {
@@ -1485,11 +2085,26 @@ fn on_click(e: &ClientEventRecord) {
 
 fn on_hotkey(e: &ClientEventRecord) {
     let id = e.id;
+    if id == HK_DEBUG.load(Relaxed) {
+        let me = Client::viewer();
+        let is_spec = Client::is_spectator() || me.is_none();
+        if is_single_player_client(me, is_spec) {
+            let next = !DEBUG_OPEN.load(Relaxed);
+            DEBUG_OPEN.store(next, Relaxed);
+            if next {
+                EXPANDED.store(false, Relaxed);
+            }
+        }
+        return;
+    }
     if id == HK_TOGGLE.load(Relaxed) {
         let me = Client::viewer();
         if !me.is_none() && VAR_OFFER_ROUND.get_house(me).unwrap_or(0) > 0 {
             let cur = EXPANDED.load(Relaxed);
             EXPANDED.store(!cur, Relaxed);
+            if !cur {
+                DEBUG_OPEN.store(false, Relaxed);
+            }
         }
         return;
     }
@@ -1517,6 +2132,7 @@ fn on_notify(e: &ClientEventRecord) {
         let round_num = data[0];
         LAST_SEEN_ROUND.store(i32::from(round_num), Relaxed);
         PENDING_LOCK_ROUND.store(0, Relaxed);
+        DEBUG_OPEN.store(false, Relaxed);
         EXPANDED.store(true, Relaxed);
         let _ = Local::play_speech("EVA_NewConstructionOptions");
         let tier = Tier::from_u8(data[1]).unwrap_or(Tier::Silver);
@@ -1536,14 +2152,27 @@ fn on_notify(e: &ClientEventRecord) {
         }
         let _ = Local::show_message(msg_line.as_str(), 0);
     } else if NOTIFY_PICKED.is(e) && data.len() >= 3 {
-        EXPANDED.store(false, Relaxed);
-        PENDING_LOCK_ROUND.store(0, Relaxed);
+        let mode = data[2];
+        if mode < 2 {
+            EXPANDED.store(false, Relaxed);
+            PENDING_LOCK_ROUND.store(0, Relaxed);
+        }
         let _ = Local::play_speech("EVA_UnitReady");
         if let Some(def) = by_id(data[1]) {
             let mut msg_line = Line::<128>::new();
-            msg_line.text("已激活海克斯【").text(def.name).text("】");
-            if data[2] != 0 {
-                msg_line.text("（超时自动选择）");
+            match mode {
+                2 => {
+                    msg_line.text("【测试】已立即激活海克斯【").text(def.name).text("】");
+                }
+                3 => {
+                    msg_line.text("【测试】已为电脑 AI 注入海克斯【").text(def.name).text("】");
+                }
+                _ => {
+                    msg_line.text("已激活海克斯【").text(def.name).text("】");
+                    if mode != 0 {
+                        msg_line.text("（超时自动选择）");
+                    }
+                }
             }
             let _ = Local::show_message(msg_line.as_str(), 0);
         }

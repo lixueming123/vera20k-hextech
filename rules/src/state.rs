@@ -280,6 +280,27 @@ pub fn active_slots() -> &'static [HouseSlot] {
     &HOUSES[..n]
 }
 
+/// Returns `true` only in single-player skirmish matches (strictly 1 human house).
+pub fn is_single_player() -> bool {
+    let mut humans = 0usize;
+    for slot in active_slots() {
+        if slot.is_active() && slot.is_human() {
+            humans += 1;
+        }
+    }
+    humans == 1
+}
+
+pub fn slot_by_house_index(house_index: u8) -> Option<&'static HouseSlot> {
+    let want = u32::from(house_index);
+    for slot in active_slots() {
+        if slot.is_active() && slot.house_index.load(Relaxed) == want {
+            return Some(slot);
+        }
+    }
+    None
+}
+
 pub fn enable_lazy_trigger_for(aug_id: u8) {
     let handle = match aug_id {
         id::P02_DOUBLE_SALVO | id::P10_IRON_TIDE | id::P11_PRISM_MATRIX => {

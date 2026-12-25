@@ -1199,7 +1199,7 @@ pub fn flush_same_frame() {
             0,
             GRP_P03_TINT,
         );
-        if let Some(anim) = first_anim(&["IRONFX", "CHRONOAR", "TWLT036"]) {
+        if let Some(anim) = first_anim(&["IRONFX", "WARPAWAY", "TWLT036"]) {
             let _ = Action::spawn_anim(unit, anim);
         }
     });
@@ -1207,7 +1207,8 @@ pub fn flush_same_frame() {
     state::drain_collector_exec(|house, cell| {
         let _ = Action::add_money(house, 150);
         if !cell.is_none() {
-            if let Some(anim) = first_anim(&["CHRONOAR", "TWLT070", "S_BANG48"]) {
+            // Use one-shot `WARPAWAY` (LoopCount=1); NEVER use `CHRONOAR` (LoopCount=-1 loops forever!).
+            if let Some(anim) = first_anim(&["WARPAWAY", "TWLT070", "S_BANG48"]) {
                 let _ = Action::spawn_anim(cell, anim);
             }
         }
@@ -1937,7 +1938,7 @@ fn spawn_secret_protocol(slot: &HouseSlot) {
             first_techno(&["SREF", "MTNK"]),
         ],
     };
-    let anim = first_anim(&["WARPOUT", "CHRONOAR", "TWLT070"]);
+    let anim = first_anim(&["CHRONOTG", "WARPAWAY", "TWLT070"]);
     let mut spawned = 0u8;
     let mut last_cell = Cell(NO_HANDLE);
     for ty_opt in roster {
@@ -2002,7 +2003,6 @@ fn spawn_elite_paradrop(slot: &HouseSlot) {
         return;
     };
     let mask = slot.mask();
-    let anim = first_anim(&["PARACH", "WARPOUT", "CHRONOAR", "TWLT036"]);
     let mut spawned = 0u8;
     let mut last_cell = Cell(NO_HANDLE);
     for _ in 0..5 {
@@ -2010,9 +2010,15 @@ fn spawn_elite_paradrop(slot: &HouseSlot) {
             mark_free_unit(unit);
             let _ = set(unit, Prop::Rank, 2);
             apply_passive_modifiers(unit, Category::Infantry, mask);
-            if let Some(a) = anim {
-                let _ = Action::spawn_anim(unit, a);
-            }
+            let _ = Modifier::new(
+                unit,
+                Prop::TintColor,
+                ModifierOp::Override,
+                0xFFD860,
+                45,
+                0,
+                GRP_PICK_FLASH,
+            );
             spawned += 1;
             last_cell = cell;
         }
@@ -2026,7 +2032,7 @@ fn spawn_chrono_vanguard(slot: &HouseSlot) {
     let house = slot.house();
     let roster = faction_chrono_vanguard(slot.side());
     let mask = slot.mask();
-    let anim = first_anim(&["WARPOUT", "CHRONOAR", "TWLT070"]);
+    let anim = first_anim(&["CHRONOTG", "WARPAWAY", "TWLT070"]);
     let mut spawned = 0u8;
     let mut last_cell = Cell(NO_HANDLE);
     for tank_opt in roster {
@@ -2097,7 +2103,7 @@ fn run_orbital_strike(house: House) -> bool {
     let Some(wh) = first_warhead(&[HEX_ORBITAL_WH, "AP", "SA"]) else {
         return false;
     };
-    let anim = first_anim(&["TWLT036", "S_BANG48", "FIRE01"]);
+    let anim = first_anim(&["TWLT036", "S_BANG48", "TWLT070"]);
 
     // Collect distinct, well-separated enemy mobile unit cells in vision.
     let mut targets = [Cell(NO_HANDLE); 24];
@@ -2222,6 +2228,7 @@ fn collect_spawn_anchors(house: House, prefer_frontline: bool, out: &mut [Cell; 
         if let Ok((n, _)) = Find::objects()
             .owned_by(house)
             .where_prop(Prop::Category, Op::Eq, Category::Vehicle as i64)
+            .where_prop(Prop::OnMap, Op::Eq, 1)
             .page(&mut buf, 0)
         {
             for &raw in buf[..n].iter().rev() {
@@ -2249,7 +2256,11 @@ fn collect_spawn_anchors(house: House, prefer_frontline: bool, out: &mut [Cell; 
             break;
         }
         if let Ok(ty) = TypeRef::techno_type(bname) {
-            let obj = Find::objects().owned_by(house).of_type(ty).first();
+            let obj = Find::objects()
+                .owned_by(house)
+                .of_type(ty)
+                .where_prop(Prop::OnMap, Op::Eq, 1)
+                .first();
             if obj != NO_HANDLE {
                 if let Ok(c) = get(Techno(obj), Prop::Cell) {
                     push_unique_anchor(out, &mut count, Cell(c));
@@ -2264,6 +2275,7 @@ fn collect_spawn_anchors(house: House, prefer_frontline: bool, out: &mut [Cell; 
         if let Ok((n, _)) = Find::objects()
             .owned_by(house)
             .where_prop(Prop::Category, Op::Eq, Category::Building as i64)
+            .where_prop(Prop::OnMap, Op::Eq, 1)
             .page(&mut buf, 0)
         {
             for &raw in &buf[..n] {
@@ -2279,7 +2291,11 @@ fn collect_spawn_anchors(house: House, prefer_frontline: bool, out: &mut [Cell; 
 
     // 4. Fallback: any owned object at all (e.g., undeployed MCV or infantry).
     if count < out.len() {
-        if let Ok((n, _)) = Find::objects().owned_by(house).page(&mut buf, 0) {
+        if let Ok((n, _)) = Find::objects()
+            .owned_by(house)
+            .where_prop(Prop::OnMap, Op::Eq, 1)
+            .page(&mut buf, 0)
+        {
             for &raw in &buf[..n] {
                 if count >= out.len() {
                     break;

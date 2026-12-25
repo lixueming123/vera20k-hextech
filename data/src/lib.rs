@@ -40,6 +40,10 @@ pub mod msg {
     pub const OP_PICK: u8 = 1;
     /// `[OP_REROLL, round (1..=4), slot (0..=2)]` — rerolls a single card slot (LoL style).
     pub const OP_REROLL: u8 = 2;
+    /// `[OP_DEBUG_GRANT, target_house_index, aug_id]` — single-player test grant (ignored in MP).
+    pub const OP_DEBUG_GRANT: u8 = 10;
+    /// `[OP_DEBUG_TRIGGER_ROUND, tier_override (0=plan, 1..=3), 0]` — single-player instant draft.
+    pub const OP_DEBUG_TRIGGER_ROUND: u8 = 11;
 }
 
 /// Notification names declared by `rules.wasm` and matched by `ui.wasm`.

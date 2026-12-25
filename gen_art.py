@@ -841,7 +841,15 @@ def build_tooltip_panel(
     return save_downsampled(canvas, name)
 
 
-def build_intel_row_bg() -> Image.Image:
+def build_intel_row_bg(
+    name: str,
+    top_rgb: tuple[int, int, int],
+    bot_rgb: tuple[int, int, int],
+    border_rgb: tuple[int, int, int],
+    accent_rgb: tuple[int, int, int],
+    alpha_top: int = 222,
+    alpha_bot: int = 234,
+) -> Image.Image:
     W, H = 246, 36
     w, h = W * SS, H * SS
     pad = int(s(2))
@@ -851,15 +859,41 @@ def build_intel_row_bg() -> Image.Image:
     mask = Image.new("L", (w, h), 0)
     ImageDraw.Draw(mask).polygon(pts, fill=255)
 
-    grad = make_vertical_gradient(w, h, [(0.0, (13, 21, 36, 220)), (1.0, (8, 13, 24, 232))])
+    grad = make_vertical_gradient(w, h, [(0.0, (*top_rgb, alpha_top)), (1.0, (*bot_rgb, alpha_bot))])
     body = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     body.paste(grad, (0, 0), mask)
     canvas.alpha_composite(body)
 
     draw = ImageDraw.Draw(canvas)
-    draw.polygon(pts, outline=(186, 152, 86, 182), width=int(s(1.4)))
-    draw.rectangle([pad + s(2), pad + cut, pad + s(4.5), h - pad - cut], fill=(228, 188, 102, 218))
-    return save_downsampled(canvas, "hex_intel_row.png")
+    draw.polygon(pts, outline=(*border_rgb, 196), width=int(s(1.5)))
+    draw.rectangle([pad + s(2), pad + cut, pad + s(5.0), h - pad - cut], fill=(*accent_rgb, 236))
+    return save_downsampled(canvas, name)
+
+
+def build_debug_panel() -> Image.Image:
+    W, H = 580, 438
+    w, h = W * SS, H * SS
+    pad = int(s(4))
+    cut = s(14)
+    canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    pts = octagon_points(pad, pad, w - pad, h - pad, cut)
+    mask = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(mask).polygon(pts, fill=255)
+
+    grad = make_vertical_gradient(w, h, [(0.0, (14, 24, 42, 244)), (1.0, (7, 12, 24, 250))])
+    body = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    body.paste(grad, (0, 0), mask)
+    canvas.alpha_composite(body)
+
+    add_radial_glow(canvas, w * 0.5, h * 0.08, w * 0.45, h * 0.25, (108, 224, 244), 48)
+
+    draw = ImageDraw.Draw(canvas)
+    draw.polygon(pts, outline=(196, 166, 98, 232), width=int(s(2.0)))
+    draw.rectangle([pad + cut, pad, w - pad - cut, pad + s(3.2)], fill=(120, 236, 252, 245))
+    # Header divider & footer divider
+    draw.line([(pad + s(14), s(38)), (w - pad - s(14), s(38))], fill=(186, 152, 86, 118), width=int(s(1.1)))
+    draw.line([(pad + s(14), s(354)), (w - pad - s(14), s(354))], fill=(186, 152, 86, 118), width=int(s(1.1)))
+    return save_downsampled(canvas, "hex_debug_panel.png")
 
 
 def build_preview(
@@ -1011,7 +1045,41 @@ def main() -> None:
         ("prism", slot_prism),
     ]:
         save_png(src_slot.resize((28, 28), Image.Resampling.LANCZOS), f"hex_intel_slot_{stem}.png")
-    build_intel_row_bg()
+    build_intel_row_bg(
+        "hex_intel_row.png",
+        top_rgb=(13, 21, 36),
+        bot_rgb=(8, 13, 24),
+        border_rgb=(186, 152, 86),
+        accent_rgb=(218, 178, 96),
+    )
+    build_intel_row_bg(
+        "hex_intel_row_self.png",
+        top_rgb=(18, 38, 56),
+        bot_rgb=(10, 22, 36),
+        border_rgb=(112, 228, 242),
+        accent_rgb=(128, 244, 255),
+        alpha_top=232,
+        alpha_bot=242,
+    )
+    build_intel_row_bg(
+        "hex_intel_row_ally.png",
+        top_rgb=(14, 38, 34),
+        bot_rgb=(9, 24, 22),
+        border_rgb=(88, 212, 162),
+        accent_rgb=(104, 238, 180),
+        alpha_top=228,
+        alpha_bot=238,
+    )
+    build_intel_row_bg(
+        "hex_intel_row_defeated.png",
+        top_rgb=(20, 22, 28),
+        bot_rgb=(12, 14, 18),
+        border_rgb=(96, 102, 114),
+        accent_rgb=(112, 118, 132),
+        alpha_top=188,
+        alpha_bot=202,
+    )
+    build_debug_panel()
 
     # 304x114 tier-colored LoL hover tooltip panels
     build_tooltip_panel("hex_tooltip_empty.png", (184, 152, 88), (222, 184, 100), (14, 22, 36), (8, 12, 22))
