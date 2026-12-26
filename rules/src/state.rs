@@ -139,7 +139,7 @@ static PLAN: AtomicI64 = AtomicI64::new(0);
 pub static STARTED_ROUND: AtomicU32 = AtomicU32::new(0);
 
 /// Lazy-enabled heavy trigger handles (kept disabled until someone picks their augment).
-pub static TRIG_FIRE_DECIDE: AtomicI64 = AtomicI64::new(NO_HANDLE);
+pub static TRIG_SALVO_FIRE: AtomicI64 = AtomicI64::new(NO_HANDLE);
 pub static TRIG_DAMAGE_DECIDE: AtomicI64 = AtomicI64::new(NO_HANDLE);
 pub static TRIG_BERSERK: AtomicI64 = AtomicI64::new(NO_HANDLE);
 pub static TRIG_REFLECT: AtomicI64 = AtomicI64::new(NO_HANDLE);
@@ -327,7 +327,7 @@ pub fn slot_by_house_index(house_index: u8) -> Option<&'static HouseSlot> {
 pub fn enable_lazy_trigger_for(aug_id: u8) {
     let handle = match aug_id {
         id::P02_DOUBLE_SALVO | id::P10_IRON_TIDE | id::P11_PRISM_MATRIX => {
-            TRIG_FIRE_DECIDE.load(Relaxed)
+            TRIG_SALVO_FIRE.load(Relaxed)
         }
         id::P03_SECOND_WIND
         | id::S09_JEWELED_ROUNDS

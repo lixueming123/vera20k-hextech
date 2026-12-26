@@ -21,7 +21,7 @@ use crate::rules_patch::{
 use crate::state::{self, HouseSlot, Side};
 use crate::{
     BIRTH_DONE, FREE_UNIT, FRENZY_STACKS, HEX_SPAWN, IRON_NEXT, ORBITAL_NEXT, PARADROP_NEXT,
-    SECOND_WIND_USED, SECRET_UNTIL,
+    SALVO_STATE, SECOND_WIND_USED, SECRET_UNTIL,
 };
 
 // Distinct modifier groups so no two augments ever overwrite each other.
@@ -63,6 +63,8 @@ const GRP_P12_ROF: i32 = 317;
 const GRP_P12_SPEED: i32 = 318;
 const GRP_P12_TINT: i32 = 319;
 const GRP_P03_UNKILLABLE: i32 = 320;
+const GRP_SALVO_FAST: i32 = 321;
+const GRP_SALVO_RELOAD: i32 = 322;
 const GRP_PICK_FLASH: i32 = 400;
 
 /// Bitmask for `ImmunityFlags` (appendix 7.2):
@@ -73,6 +75,17 @@ const SOVIET_HEAVY: &[&str] = &["HTNK", "APOC", "TTNK", "ZEP"];
 const SOVIET_SALVO: &[&str] = &["APOC", "ZEP"];
 const ALLIED_PRISM_CORE: &[&str] = &["SREF", "ATESLA", "MGTK", "CLEG"];
 const ALLIED_PRISM_DOUBLE: &[&str] = &["SREF", "ATESLA"];
+/// Units excluded from `P02_DOUBLE_SALVO` (mind controllers, aerial discs/blimps, spawners).
+const P02_EXCLUDED: &[&str] = &["MIND", MIND2_TYPE, "DISK", "ZEP", "V3", "CARRIER", "DRED"];
+
+// Rapid double/triple-tap salvo timing for P02 / P10 / P11:
+// Fires real full consecutive shots ~0.15-0.25s apart at 60 TPS (each with its own real
+// laser beam, lightning bolt, muzzle flash, sound, shell and explosion) while keeping the
+// exact 1.00x reload cycle (`0.16 + 0.84 = 1.00` for 2x, `0.16 + 0.16 + 0.68 = 1.00` for 3x).
+const SALVO_FAST_ROF: f64 = 0.16;
+const SALVO_RELOAD_2X: f64 = 5.25; // 0.16 * 5.25 = 0.84
+const SALVO_RELOAD_3X: f64 = 4.25; // 0.16 * 4.25 = 0.68
+const SALVO_WINDOW_FRAMES: i32 = 48;
 /// Suicide/self-detonating units excluded from P03 Second Wind invulnerability.
 const SECOND_WIND_EXCLUDED: &[&str] = &["DTRUCK", "TERROR"];
 /// The 6 retail superweapon buildings whose superweapon has `DisableableFromShell=yes`.
@@ -548,6 +561,19 @@ pub fn apply_passive_modifiers(obj: Techno, cat: Category, mask: u64) {
             -1,
             0,
             GRP_P11_FIRE,
+        );
+    }
+
+    // P02 / P10 / P11 rapid double/triple-tap salvo base fast-rearm modifier.
+    if salvo_extra_shots(obj, cat, mask) > 0 {
+        let _ = Modifier::new(
+            obj,
+            Prop::ROFMultiplier,
+            ModifierOp::Multiply,
+            fixed(SALVO_FAST_ROF),
+            -1,
+            0,
+            GRP_SALVO_FAST,
         );
     }
 
@@ -1145,16 +1171,32 @@ pub fn decide_take_damage(mut d: TakeDamageDecision) {
     }
 }
 
-/// P02 (Double Salvo), P10 (Iron Tide: APOC/ZEP), and P11 (Prism Matrix: SREF/ATESLA)
-/// duplicate primary projectiles cleanly; stacking two grants a 3-shot burst.
-pub fn decide_fire(mut d: FireDecision) {
-    // Allow primary slot 0 as well as Gattling ground stages (even indices 0, 2, 4),
-    // while keeping odd secondary / AA weapon slots (1, 3, 5) excluded.
-    let slot = d.slot();
-    if slot < 0 || (slot & 1) != 0 {
-        return;
+fn salvo_extra_shots(obj: Techno, cat: Category, mask: u64) -> u8 {
+    let mut extra = 0u8;
+    if has(mask, id::P02_DOUBLE_SALVO)
+        && cat == Category::Vehicle
+        && !matches_any_type(obj, P02_EXCLUDED)
+    {
+        extra += 1;
     }
-    let shooter = d.shooter();
+    if has(mask, id::P10_IRON_TIDE) && matches_any_type(obj, SOVIET_SALVO) {
+        extra += 1;
+    }
+    if has(mask, id::P11_PRISM_MATRIX) && matches_any_type(obj, ALLIED_PRISM_DOUBLE) {
+        extra += 1;
+    }
+    extra
+}
+
+/// Real staggered double/triple-tap salvo driver for `P02_DOUBLE_SALVO`,
+/// `P10_IRON_TIDE` (`APOC`/`ZEP`), and `P11_PRISM_MATRIX` (`SREF`/`ATESLA`).
+///
+/// Every salvo shot executes through native `FireAt` so beam/bolt/cannon/bomb
+/// visuals, muzzle flashes, sounds, and Prism scatter all fire visibly twice
+/// (or three times when stacked) ~0.15-0.25s apart at 60 TPS, then enter the
+/// complementary reload (`0.16 + 0.84 = 1.00`, or `0.16 + 0.16 + 0.68 = 1.00`).
+pub fn on_fire_salvo(event: FireEvent) {
+    let shooter = event.shooter();
     let Ok(house) = shooter.owner() else {
         return;
     };
@@ -1162,35 +1204,56 @@ pub fn decide_fire(mut d: FireDecision) {
     if mask == 0 {
         return;
     }
-    let mut extra = 0u8;
-    if has(mask, id::P02_DOUBLE_SALVO)
-        && object_category(shooter) == Some(Category::Vehicle)
-        && !matches_any_type(shooter, &["MIND", MIND2_TYPE])
-    {
-        extra += 1;
-    }
-    if has(mask, id::P10_IRON_TIDE) && matches_any_type(shooter, SOVIET_SALVO) {
-        extra += 1;
-    }
-    if has(mask, id::P11_PRISM_MATRIX) && matches_any_type(shooter, ALLIED_PRISM_DOUBLE) {
-        extra += 1;
-    }
+    let Some(cat) = object_category(shooter) else {
+        return;
+    };
+    let extra = salvo_extra_shots(shooter, cat, mask);
     if extra == 0 {
         return;
     }
-    let Some(first) = d.previous_entry(0) else {
-        return;
-    };
-    let mut second = first;
-    second.origin[0] = second.origin[0].saturating_add(48);
-    second.origin[2] = second.origin[2].saturating_add(24);
-    if extra >= 2 {
-        let mut third = first;
-        third.origin[0] = third.origin[0].saturating_sub(48);
-        third.origin[2] = third.origin[2].saturating_add(24);
-        let _ = d.set_plan(&[first, second, third]);
+    let burst = if event.weapon() >= 0 {
+        let w = TypeRef::new(NameKind::Weapon, event.weapon());
+        (get(w, Prop::Burst).unwrap_or(1) as i32).clamp(1, 8)
     } else {
-        let _ = d.set_plan(&[first, second]);
+        1
+    };
+    let total_shots = burst * (1 + i32::from(extra));
+
+    let now = frame();
+    let raw = SALVO_STATE.get(shooter).unwrap_or(0);
+    let prev_step = (raw >> 32) as i32;
+    let prev_exp = (raw & 0xFFFF_FFFF) as i32;
+    let cur_step = if prev_step > 0 && now <= prev_exp {
+        prev_step
+    } else {
+        0
+    };
+    let next_step = cur_step + 1;
+
+    if next_step >= total_shots {
+        // Final shot of the salvo just fired with the full complementary reload;
+        // disarm the reload multiplier so the next cycle opens with rapid double-tap.
+        let _ = SALVO_STATE.set(shooter, 0);
+        let _ = Action::remove_modifiers(shooter, GRP_SALVO_RELOAD, None);
+    } else {
+        let exp = now + SALVO_WINDOW_FRAMES;
+        let _ = SALVO_STATE.set(shooter, ((next_step as i64) << 32) | ((exp as u32) as i64));
+        if next_step >= total_shots - burst {
+            let mult = if extra >= 2 {
+                SALVO_RELOAD_3X
+            } else {
+                SALVO_RELOAD_2X
+            };
+            let _ = Modifier::new(
+                shooter,
+                Prop::ROFMultiplier,
+                ModifierOp::Multiply,
+                fixed(mult),
+                SALVO_WINDOW_FRAMES,
+                0,
+                GRP_SALVO_RELOAD,
+            );
+        }
     }
 }
 

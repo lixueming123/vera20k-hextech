@@ -33,6 +33,7 @@ vera20k_sdk::vars! {
     pub static FREE_UNIT: ObjectVar = ("HexFreeUnit", Private, 0);
     pub static BIRTH_DONE: ObjectVar = ("HexBirthDone", Private, 0);
     pub static FRENZY_STACKS: ObjectVar = ("HexFrenzy", Private, 0);
+    pub static SALVO_STATE: ObjectVar = ("HexSalvo", Private, 0);
 }
 
 vera20k_sdk::notify_names! {
@@ -50,9 +51,9 @@ const EV_BERSERK: i32 = 4;
 const EV_STOCK_MIND_FIRE: i32 = 5;
 const EV_REFLECT: i32 = 6;
 const EV_PROMOTED: i32 = 7;
+const EV_SALVO_FIRE: i32 = 8;
 
 const DEC_TAKE_DAMAGE: i32 = 10;
-const DEC_FIRE: i32 = 11;
 
 // ------------------------------------------------------------- Lifecycle
 
@@ -108,12 +109,13 @@ fn setup_triggers() {
         state::TRIG_DAMAGE_DECIDE.store(t.0, Relaxed);
     }
 
-    let dec_fire = Trigger::on(Event::FIRE)
+    let salvo_fire = Trigger::on(Event::FIRE)
         .disabled()
-        .decide_sync(DEC_FIRE)
+        .enqueue(EV_SALVO_FIRE)
+        .done()
         .ok();
-    if let Some(t) = dec_fire {
-        state::TRIG_FIRE_DECIDE.store(t.0, Relaxed);
+    if let Some(t) = salvo_fire {
+        state::TRIG_SALVO_FIRE.store(t.0, Relaxed);
     }
 
     // Bind every TechnoType once during scenario start (generous 5M one-time budget).
@@ -146,7 +148,7 @@ fn setup_triggers() {
                     if let Some(t) = kill_veh {
                         let _ = t.bind(ty);
                     }
-                    if let Some(t) = dec_fire {
+                    if let Some(t) = salvo_fire {
                         let _ = t.bind(ty);
                     }
                     if let Some(t) = berserk {
@@ -189,9 +191,9 @@ fn setup_triggers() {
         after = next;
     }
 
-    // Also bind fire decisions to Kirov (`ZEP`, Aircraft) and Prism Tower (`ATESLA`, Building)
+    // Also bind salvo fire events to Kirov (`ZEP`) and Prism Tower (`ATESLA`)
     // for faction-exclusive Prismatic augments (`P10_IRON_TIDE`, `P11_PRISM_MATRIX`).
-    if let Some(t) = dec_fire {
+    if let Some(t) = salvo_fire {
         for special in ["ZEP", "ATESLA"] {
             if let Ok(ty) = TypeRef::techno_type(special) {
                 let _ = t.bind(ty);
@@ -312,10 +314,10 @@ vera20k_sdk::on_events!(
     EV_STOCK_MIND_FIRE => effects::on_stock_mind_fire,
     EV_REFLECT => effects::on_take_damage_reflect,
     EV_PROMOTED => effects::on_promoted,
+    EV_SALVO_FIRE => effects::on_fire_salvo,
 );
 vera20k_sdk::on_decide!(
     shared_delivery:
     DEC_TAKE_DAMAGE => effects::decide_take_damage,
-    DEC_FIRE => effects::decide_fire,
 );
 vera20k_sdk::on_message!(shared_delivery: handle_message);
