@@ -1,4 +1,4 @@
-//! Complete 38-card Hextech Augment catalog (11 Silver, 12 Gold, 15 Prismatic).
+//! Complete 61-card Hextech Augment catalog (17 Silver, 22 Gold, 22 Prismatic).
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -27,9 +27,31 @@ pub const fn tier_name(tier: Tier) -> &'static str {
     }
 }
 
-/// Stable numeric IDs for all 38 augments (`1..=38`).
+/// Pairwise mutual-exclusion bits (`excl_mask: u16`).
+/// Each independent incompatible pair gets its own bit so cards that both
+/// conflict with `P22` (e.g. `G06` and `P08`) never accidentally exclude
+/// each other.
+pub mod excl {
+    pub const NONE: u16 = 0;
+    /// `G07 Overclock Loader` <-> `P01 Glass Cannon`
+    pub const OVERCLOCK_GLASS: u16 = 1 << 0;
+    /// `P17 Colossus Frame` <-> `P18 Micro Dodge`
+    pub const COLOSSUS_DODGE: u16 = 1 << 1;
+    /// `P22 Back to Basics` <-> `G06 Iron Support`
+    pub const BASICS_IRON: u16 = 1 << 2;
+    /// `P22 Back to Basics` <-> `G09 Air Supremacy`
+    pub const BASICS_AIR: u16 = 1 << 3;
+    /// `P22 Back to Basics` <-> `P08 Arms Race`
+    pub const BASICS_ARMS: u16 = 1 << 4;
+    /// `P22 Back to Basics` <-> `P14 Secret Protocol`
+    pub const BASICS_SECRET: u16 = 1 << 5;
+    pub const BACK_TO_BASICS_ALL: u16 = BASICS_IRON | BASICS_AIR | BASICS_ARMS | BASICS_SECRET;
+}
+
+/// Stable numeric IDs for all 61 augments (`1..=61`).
+/// IDs `1..=38` are preserved verbatim for backward compatibility with v0.1 saves.
 pub mod id {
-    // Silver (1..=8, 28..=30)
+    // Batch 1 Silver (1..=8, 28..=30)
     pub const S01_WAR_BONDS: u8 = 1;
     pub const S02_RAPID_ENGINEERING: u8 = 2;
     pub const S03_ELITE_DRAFT: u8 = 3;
@@ -39,7 +61,7 @@ pub mod id {
     pub const S07_LONG_BARRELS: u8 = 7;
     pub const S08_FIELD_SALVAGE: u8 = 8;
 
-    // Gold (9..=16, 31..=34)
+    // Batch 1 Gold (9..=16, 31..=34)
     pub const G01_BLOOD_BOUNTY: u8 = 9;
     pub const G02_RAD_MARTYRDOM: u8 = 10;
     pub const G03_GHOST_ARMOR: u8 = 11;
@@ -49,7 +71,7 @@ pub mod id {
     pub const G07_OVERCLOCK_LOADER: u8 = 15;
     pub const G08_ELITE_PARADROP: u8 = 16;
 
-    // Prismatic (17..=27, 35..=38)
+    // Batch 1 Prismatic (17..=27, 35..=38)
     pub const P01_GLASS_CANNON: u8 = 17;
     pub const P02_DOUBLE_SALVO: u8 = 18;
     pub const P03_SECOND_WIND: u8 = 19;
@@ -63,22 +85,53 @@ pub mod id {
     pub const P10_IRON_TIDE: u8 = 26;
     pub const P11_PRISM_MATRIX: u8 = 27;
 
-    // New Silver (28..=30)
+    // Batch 1.5 Silver (28..=30)
     pub const S09_JEWELED_ROUNDS: u8 = 28;
     pub const S10_DICE_MANIAC: u8 = 29;
     pub const S11_FIELD_REPAIR: u8 = 30;
 
-    // New Gold (31..=34)
+    // Batch 1.5 Gold (31..=34)
     pub const G09_AIR_SUPREMACY: u8 = 31;
     pub const G10_GIANT_SLAYER: u8 = 32;
     pub const G11_VETERAN_CRADLE: u8 = 33;
     pub const G12_ARMOR_PIERCER: u8 = 34;
 
-    // New Prismatic (35..=38)
+    // Batch 1.5 Prismatic (35..=38)
     pub const P12_KILL_FRENZY: u8 = 35;
     pub const P13_THE_COLLECTOR: u8 = 36;
     pub const P14_SECRET_PROTOCOL: u8 = 37;
     pub const P15_ENCORE_DRAFT: u8 = 38;
+
+    // Batch 2 Silver (39..=44)
+    pub const S12_VEIN_RESONANCE: u8 = 39;
+    pub const S13_OVERLOAD_GRID: u8 = 40;
+    pub const S14_WAR_INSURANCE: u8 = 41;
+    pub const S15_FORTIFY_POSITION: u8 = 42;
+    pub const S16_BULK_ORDER: u8 = 43;
+    pub const S17_QUEST_TYCOON: u8 = 44;
+
+    // Batch 2 Gold (45..=51)
+    pub const G13_WOLF_PACK: u8 = 45;
+    pub const G14_COUNTER_PROTOCOL: u8 = 46;
+    pub const G15_IRON_CHARGE: u8 = 47;
+    pub const G16_LAST_STAND: u8 = 48;
+    pub const G17_ALCHEMY_TRANSMUTE: u8 = 49;
+    pub const G18_QUEST_SLAYER: u8 = 50;
+    pub const G19_NAVAL_SUPREMACY: u8 = 51;
+
+    // Batch 2 Faction-exclusive Gold (52..=54)
+    pub const G20_TESLA_PARALYSIS: u8 = 52;
+    pub const G21_IFV_ARMOR: u8 = 53;
+    pub const G22_BONE_FORGE: u8 = 54;
+
+    // Batch 2 Prismatic (55..=61)
+    pub const P16_QUANTUM_CLONE: u8 = 55;
+    pub const P17_COLOSSUS_FRAME: u8 = 56;
+    pub const P18_MICRO_DODGE: u8 = 57;
+    pub const P19_CHAIN_LIGHTNING: u8 = 58;
+    pub const P20_IRON_HIVE: u8 = 59;
+    pub const P21_STASIS_FIELD: u8 = 60;
+    pub const P22_BACK_TO_BASICS: u8 = 61;
 }
 
 /// Faction restriction for an augment (`Any` = all factions).
@@ -104,14 +157,14 @@ pub struct AugmentDef {
     pub tag: &'static str,
     /// Draft weight for human players.
     pub weight: u16,
-    /// Draft weight when an AI house auto-picks (0 = never pick for AI).
+    /// Base draft weight when an AI house auto-picks (dynamic overrides apply for G14/G16).
     pub ai_weight: u16,
-    /// Non-zero exclusivity group: two augments sharing a group cannot both be picked.
-    pub excl_group: u8,
+    /// Pairwise exclusion bitmask: two augments sharing any bit cannot both be picked.
+    pub excl_mask: u16,
 }
 
-pub const AUGMENTS: [AugmentDef; 38] = [
-    // ======================== SILVER (8) ========================
+pub const AUGMENTS: [AugmentDef; 61] = [
+    // ======================== SILVER (1..=8) ========================
     AugmentDef {
         id: id::S01_WAR_BONDS,
         tier: Tier::Silver,
@@ -122,7 +175,7 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "经济",
         weight: 100,
         ai_weight: 120,
-        excl_group: 0,
+        excl_mask: excl::NONE,
     },
     AugmentDef {
         id: id::S02_RAPID_ENGINEERING,
@@ -134,7 +187,7 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "运营",
         weight: 100,
         ai_weight: 110,
-        excl_group: 0,
+        excl_mask: excl::NONE,
     },
     AugmentDef {
         id: id::S03_ELITE_DRAFT,
@@ -146,7 +199,7 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "步兵",
         weight: 100,
         ai_weight: 100,
-        excl_group: 0,
+        excl_mask: excl::NONE,
     },
     AugmentDef {
         id: id::S04_IRON_BASTION,
@@ -158,7 +211,7 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "防御",
         weight: 100,
         ai_weight: 100,
-        excl_group: 0,
+        excl_mask: excl::NONE,
     },
     AugmentDef {
         id: id::S05_RECON_COMMAND,
@@ -170,7 +223,7 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "侦察",
         weight: 90,
         ai_weight: 70,
-        excl_group: 0,
+        excl_mask: excl::NONE,
     },
     AugmentDef {
         id: id::S06_BLITZ_MARCH,
@@ -182,7 +235,7 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "机动",
         weight: 100,
         ai_weight: 100,
-        excl_group: 0,
+        excl_mask: excl::NONE,
     },
     AugmentDef {
         id: id::S07_LONG_BARRELS,
@@ -194,7 +247,7 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "射程",
         weight: 100,
         ai_weight: 110,
-        excl_group: 0,
+        excl_mask: excl::NONE,
     },
     AugmentDef {
         id: id::S08_FIELD_SALVAGE,
@@ -206,9 +259,9 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "经济",
         weight: 100,
         ai_weight: 100,
-        excl_group: 0,
+        excl_mask: excl::NONE,
     },
-    // ======================== GOLD (8) ========================
+    // ======================== GOLD (9..=16) ========================
     AugmentDef {
         id: id::G01_BLOOD_BOUNTY,
         tier: Tier::Gold,
@@ -219,7 +272,7 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "续航",
         weight: 100,
         ai_weight: 120,
-        excl_group: 0,
+        excl_mask: excl::NONE,
     },
     AugmentDef {
         id: id::G02_RAD_MARTYRDOM,
@@ -231,7 +284,7 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "亡语",
         weight: 100,
         ai_weight: 100,
-        excl_group: 0,
+        excl_mask: excl::NONE,
     },
     AugmentDef {
         id: id::G03_GHOST_ARMOR,
@@ -243,7 +296,7 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "突袭",
         weight: 95,
         ai_weight: 85,
-        excl_group: 0,
+        excl_mask: excl::NONE,
     },
     AugmentDef {
         id: id::G04_REACTIVE_ARMOR,
@@ -255,7 +308,7 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "反伤",
         weight: 100,
         ai_weight: 105,
-        excl_group: 0,
+        excl_mask: excl::NONE,
     },
     AugmentDef {
         id: id::G05_SWARM_DOCTRINE,
@@ -267,7 +320,7 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "暴兵",
         weight: 100,
         ai_weight: 110,
-        excl_group: 0,
+        excl_mask: excl::NONE,
     },
     AugmentDef {
         id: id::G06_IRON_SUPPORT,
@@ -279,7 +332,7 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "超武",
         weight: 95,
         ai_weight: 60,
-        excl_group: 0,
+        excl_mask: excl::BASICS_IRON,
     },
     AugmentDef {
         id: id::G07_OVERCLOCK_LOADER,
@@ -291,7 +344,7 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "火力",
         weight: 100,
         ai_weight: 105,
-        excl_group: 1,
+        excl_mask: excl::OVERCLOCK_GLASS,
     },
     AugmentDef {
         id: id::G08_ELITE_PARADROP,
@@ -303,9 +356,9 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "召唤",
         weight: 100,
         ai_weight: 110,
-        excl_group: 0,
+        excl_mask: excl::NONE,
     },
-    // ======================== PRISMATIC (8) ========================
+    // ======================== PRISMATIC (17..=24) ========================
     AugmentDef {
         id: id::P01_GLASS_CANNON,
         tier: Tier::Prismatic,
@@ -316,7 +369,7 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "极限输出",
         weight: 100,
         ai_weight: 95,
-        excl_group: 1,
+        excl_mask: excl::OVERCLOCK_GLASS,
     },
     AugmentDef {
         id: id::P02_DOUBLE_SALVO,
@@ -328,7 +381,7 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "规则改写",
         weight: 100,
         ai_weight: 115,
-        excl_group: 0,
+        excl_mask: excl::NONE,
     },
     AugmentDef {
         id: id::P03_SECOND_WIND,
@@ -340,7 +393,7 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "规则改写",
         weight: 100,
         ai_weight: 115,
-        excl_group: 0,
+        excl_mask: excl::NONE,
     },
     AugmentDef {
         id: id::P04_ORBITAL_STRIKE,
@@ -352,7 +405,7 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "支援打击",
         weight: 100,
         ai_weight: 100,
-        excl_group: 0,
+        excl_mask: excl::NONE,
     },
     AugmentDef {
         id: id::P05_CHRONO_VANGUARD,
@@ -364,7 +417,7 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "奇袭",
         weight: 100,
         ai_weight: 110,
-        excl_group: 0,
+        excl_mask: excl::NONE,
     },
     AugmentDef {
         id: id::P06_DRONE_INFECTION,
@@ -376,7 +429,7 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "机制联动",
         weight: 100,
         ai_weight: 105,
-        excl_group: 0,
+        excl_mask: excl::NONE,
     },
     AugmentDef {
         id: id::P07_BERSERKER_BLOOD,
@@ -388,7 +441,7 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "狂暴",
         weight: 100,
         ai_weight: 115,
-        excl_group: 0,
+        excl_mask: excl::NONE,
     },
     AugmentDef {
         id: id::P08_ARMS_RACE,
@@ -400,9 +453,9 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "终局运营",
         weight: 95,
         ai_weight: 90,
-        excl_group: 0,
+        excl_mask: excl::BASICS_ARMS,
     },
-    // ======================== FACTION PRISMATIC (3) ========================
+    // ======================== FACTION PRISMATIC (25..=27) ========================
     AugmentDef {
         id: id::P09_PSYCHIC_OVERCLOCK,
         tier: Tier::Prismatic,
@@ -413,7 +466,7 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "尤里专属",
         weight: 160,
         ai_weight: 140,
-        excl_group: 0,
+        excl_mask: excl::NONE,
     },
     AugmentDef {
         id: id::P10_IRON_TIDE,
@@ -425,7 +478,7 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "苏军专属",
         weight: 160,
         ai_weight: 140,
-        excl_group: 0,
+        excl_mask: excl::NONE,
     },
     AugmentDef {
         id: id::P11_PRISM_MATRIX,
@@ -437,9 +490,9 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "盟军专属",
         weight: 160,
         ai_weight: 140,
-        excl_group: 0,
+        excl_mask: excl::NONE,
     },
-    // ======================== NEW SILVER (3) ========================
+    // ======================== BATCH 1.5 SILVER (28..=30) ========================
     AugmentDef {
         id: id::S09_JEWELED_ROUNDS,
         tier: Tier::Silver,
@@ -450,7 +503,7 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "暴击",
         weight: 100,
         ai_weight: 110,
-        excl_group: 0,
+        excl_mask: excl::NONE,
     },
     AugmentDef {
         id: id::S10_DICE_MANIAC,
@@ -462,7 +515,7 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "刷新",
         weight: 95,
         ai_weight: 40,
-        excl_group: 0,
+        excl_mask: excl::NONE,
     },
     AugmentDef {
         id: id::S11_FIELD_REPAIR,
@@ -474,9 +527,9 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "续航",
         weight: 100,
         ai_weight: 110,
-        excl_group: 0,
+        excl_mask: excl::NONE,
     },
-    // ======================== NEW GOLD (4) ========================
+    // ======================== BATCH 1.5 GOLD (31..=34) ========================
     AugmentDef {
         id: id::G09_AIR_SUPREMACY,
         tier: Tier::Gold,
@@ -487,7 +540,7 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "空军",
         weight: 95,
         ai_weight: 90,
-        excl_group: 0,
+        excl_mask: excl::BASICS_AIR,
     },
     AugmentDef {
         id: id::G10_GIANT_SLAYER,
@@ -499,7 +552,7 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "反重甲",
         weight: 100,
         ai_weight: 105,
-        excl_group: 0,
+        excl_mask: excl::NONE,
     },
     AugmentDef {
         id: id::G11_VETERAN_CRADLE,
@@ -511,7 +564,7 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "晋升",
         weight: 100,
         ai_weight: 110,
-        excl_group: 0,
+        excl_mask: excl::NONE,
     },
     AugmentDef {
         id: id::G12_ARMOR_PIERCER,
@@ -523,9 +576,9 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "穿甲",
         weight: 100,
         ai_weight: 115,
-        excl_group: 0,
+        excl_mask: excl::NONE,
     },
-    // ======================== NEW PRISMATIC (4) ========================
+    // ======================== BATCH 1.5 PRISMATIC (35..=38) ========================
     AugmentDef {
         id: id::P12_KILL_FRENZY,
         tier: Tier::Prismatic,
@@ -536,7 +589,7 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "连杀",
         weight: 100,
         ai_weight: 115,
-        excl_group: 0,
+        excl_mask: excl::NONE,
     },
     AugmentDef {
         id: id::P13_THE_COLLECTOR,
@@ -548,7 +601,7 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "处决",
         weight: 100,
         ai_weight: 115,
-        excl_group: 0,
+        excl_mask: excl::NONE,
     },
     AugmentDef {
         id: id::P14_SECRET_PROTOCOL,
@@ -560,7 +613,7 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "黑科技",
         weight: 95,
         ai_weight: 105,
-        excl_group: 0,
+        excl_mask: excl::BASICS_SECRET,
     },
     AugmentDef {
         id: id::P15_ENCORE_DRAFT,
@@ -572,7 +625,287 @@ pub const AUGMENTS: [AugmentDef; 38] = [
         tag: "额外强化",
         weight: 90,
         ai_weight: 100,
-        excl_group: 0,
+        excl_mask: excl::NONE,
+    },
+    // ======================== BATCH 2 SILVER (39..=44) ========================
+    AugmentDef {
+        id: id::S12_VEIN_RESONANCE,
+        tier: Tier::Silver,
+        faction: Faction::Any,
+        name: "矿脉共鸣",
+        desc_line1: "矿车与奴隶每次卸矿额外 +$7/捆",
+        desc_line2: "矿车与奴隶矿场护甲 +30%",
+        tag: "经济",
+        weight: 100,
+        ai_weight: 105,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::S13_OVERLOAD_GRID,
+        tier: Tier::Silver,
+        faction: Faction::Any,
+        name: "超载电网",
+        desc_line1: "电厂发电量 +50%",
+        desc_line2: "电力每盈余 100，全军射速+3%(上限15%)",
+        tag: "电力",
+        weight: 100,
+        ai_weight: 105,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::S14_WAR_INSURANCE,
+        tier: Tier::Silver,
+        faction: Faction::Any,
+        name: "战争保险",
+        desc_line1: "建筑被敌摧毁返还 30% 造价",
+        desc_line2: "首次失去全部建造场时空投 1 辆基地车",
+        tag: "保险",
+        weight: 100,
+        ai_weight: 95,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::S15_FORTIFY_POSITION,
+        tier: Tier::Silver,
+        faction: Faction::Any,
+        name: "固守阵地",
+        desc_line1: "部署单位火力与护甲 +30%",
+        desc_line2: "驻军建筑护甲 +50%，防御塔护甲 +20%",
+        tag: "阵地",
+        weight: 100,
+        ai_weight: 95,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::S16_BULK_ORDER,
+        tier: Tier::Silver,
+        faction: Faction::Any,
+        name: "批量订单",
+        desc_line1: "每生产 6 个常规战斗单位",
+        desc_line2: "返还这批单位总造价的 20%",
+        tag: "生产",
+        weight: 100,
+        ai_weight: 105,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::S17_QUEST_TYCOON,
+        tier: Tier::Silver,
+        faction: Faction::Any,
+        name: "任务：资本家",
+        desc_line1: "任务：累计卸载 320 捆矿石",
+        desc_line2: "奖励：建造速度+25%、每60秒+$450",
+        tag: "任务",
+        weight: 100,
+        ai_weight: 100,
+        excl_mask: excl::NONE,
+    },
+    // ======================== BATCH 2 GOLD (45..=51) ========================
+    AugmentDef {
+        id: id::G13_WOLF_PACK,
+        tier: Tier::Gold,
+        faction: Faction::Any,
+        name: "群狼战术",
+        desc_line1: "3 格内每有 1 个同型友军",
+        desc_line2: "火力 +4%(上限 +24%)",
+        tag: "协同",
+        weight: 100,
+        ai_weight: 105,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::G14_COUNTER_PROTOCOL,
+        tier: Tier::Gold,
+        faction: Faction::Any,
+        name: "反制协议",
+        desc_line1: "免辐射毒气，重型免心控/轻中5秒挣脱",
+        desc_line2: "受到超级武器伤害 -50%",
+        tag: "反制",
+        weight: 95,
+        ai_weight: 85,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::G15_IRON_CHARGE,
+        tier: Tier::Gold,
+        faction: Faction::Any,
+        name: "钢铁冲锋",
+        desc_line1: "碾压敌军回 20% 血并获 4 秒加速护甲",
+        desc_line2: "原生可碾压地面载具移速 +15%",
+        tag: "碾压",
+        weight: 100,
+        ai_weight: 100,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::G16_LAST_STAND,
+        tier: Tier::Gold,
+        faction: Faction::Any,
+        name: "绝境反击",
+        desc_line1: "总资产低于敌方均值 60% 时",
+        desc_line2: "火力+35%、造速+35%、每30秒+$400",
+        tag: "翻盘",
+        weight: 90,
+        ai_weight: 80,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::G17_ALCHEMY_TRANSMUTE,
+        tier: Tier::Gold,
+        faction: Faction::Any,
+        name: "炼金转化",
+        desc_line1: "放弃本卡，随机获 1 张可用棱彩",
+        desc_line2: "每局仅可转化一次(含代价卡)",
+        tag: "赌博",
+        weight: 85,
+        ai_weight: 40,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::G18_QUEST_SLAYER,
+        tier: Tier::Gold,
+        faction: Faction::Any,
+        name: "任务：百人斩",
+        desc_line1: "任务：全军累计击杀 40 个敌军",
+        desc_line2: "奖励：火力+25%/射速+15%，全军升1级",
+        tag: "任务",
+        weight: 100,
+        ai_weight: 105,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::G19_NAVAL_SUPREMACY,
+        tier: Tier::Gold,
+        faction: Faction::Any,
+        name: "海上霸主",
+        desc_line1: "海军移速+25%、护甲+30%、射程+1格",
+        desc_line2: "立即在船坞旁赠送老兵主力舰队",
+        tag: "海军",
+        weight: 110,
+        ai_weight: 120,
+        excl_mask: excl::NONE,
+    },
+    // ======================== BATCH 2 FACTION GOLD (52..=54) ========================
+    AugmentDef {
+        id: id::G20_TESLA_PARALYSIS,
+        tier: Tier::Gold,
+        faction: Faction::Soviet,
+        name: "电磁麻痹",
+        desc_line1: "磁暴线圈/步兵/磁能坦克火力 +30%",
+        desc_line2: "命中敌方地面载具使其瘫痪 3 秒",
+        tag: "苏军专属",
+        weight: 130,
+        ai_weight: 120,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::G21_IFV_ARMOR,
+        tier: Tier::Gold,
+        faction: Faction::Allied,
+        name: "多功能装甲",
+        desc_line1: "多功能车有乘员时火力+40%/护甲+30%",
+        desc_line2: "立即赠送 2 辆老兵多功能步兵车",
+        tag: "盟军专属",
+        weight: 130,
+        ai_weight: 120,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::G22_BONE_FORGE,
+        tier: Tier::Gold,
+        faction: Faction::Yuri,
+        name: "碎骨熔炉",
+        desc_line1: "己方步兵阵亡 25% 概率复生狂兽人",
+        desc_line2: "全军狂兽人移速 +25%、护甲 +25%",
+        tag: "尤里专属",
+        weight: 130,
+        ai_weight: 120,
+        excl_mask: excl::NONE,
+    },
+    // ======================== BATCH 2 PRISMATIC (55..=61) ========================
+    AugmentDef {
+        id: id::P16_QUANTUM_CLONE,
+        tier: Tier::Prismatic,
+        faction: Faction::Any,
+        name: "量子复制",
+        desc_line1: "生产常规战斗单位时 25% 概率",
+        desc_line2: "额外生成 1 个免费复制体",
+        tag: "复制",
+        weight: 90,
+        ai_weight: 110,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::P17_COLOSSUS_FRAME,
+        tier: Tier::Prismatic,
+        faction: Faction::Any,
+        name: "巨像体质",
+        desc_line1: "全军耐久 +45%、火力 +15%",
+        desc_line2: "代价：移速 -15%",
+        tag: "体型",
+        weight: 100,
+        ai_weight: 105,
+        excl_mask: excl::COLOSSUS_DODGE,
+    },
+    AugmentDef {
+        id: id::P18_MICRO_DODGE,
+        tier: Tier::Prismatic,
+        faction: Faction::Any,
+        name: "微型闪避",
+        desc_line1: "全军 25% 概率闪避攻击、移速 +30%",
+        desc_line2: "代价：火力 -10%",
+        tag: "体型",
+        weight: 100,
+        ai_weight: 100,
+        excl_mask: excl::COLOSSUS_DODGE,
+    },
+    AugmentDef {
+        id: id::P19_CHAIN_LIGHTNING,
+        tier: Tier::Prismatic,
+        faction: Faction::Any,
+        name: "连锁闪电",
+        desc_line1: "攻击命中 25% 概率连锁弹射",
+        desc_line2: "对3格内至多2敌造成50%/25%伤害",
+        tag: "弹射",
+        weight: 100,
+        ai_weight: 110,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::P20_IRON_HIVE,
+        tier: Tier::Prismatic,
+        faction: Faction::Any,
+        name: "钢铁母巢",
+        desc_line1: "每90秒至多2座重工各免费产1辆主战坦克",
+        desc_line2: "存活上限 8 辆(盟/尤出生即老兵)",
+        tag: "召唤",
+        weight: 100,
+        ai_weight: 110,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::P21_STASIS_FIELD,
+        tier: Tier::Prismatic,
+        faction: Faction::Any,
+        name: "时空凝滞力场",
+        desc_line1: "敌方地面单位进入己方建筑 6 格内",
+        desc_line2: "移速 -40%、射速 -25%",
+        tag: "领域",
+        weight: 100,
+        ai_weight: 100,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::P22_BACK_TO_BASICS,
+        tier: Tier::Prismatic,
+        faction: Faction::Any,
+        name: "返璞归真",
+        desc_line1: "永久禁用超武、英雄与全部空军",
+        desc_line2: "陆海全军攻防 +25%、造速 +20%",
+        tag: "取舍",
+        weight: 90,
+        ai_weight: 65,
+        excl_mask: excl::BACK_TO_BASICS_ALL,
     },
 ];
 

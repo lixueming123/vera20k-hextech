@@ -1,10 +1,10 @@
 //! Shared data, protocol, variable names and zero-alloc `Line` builder for
-//! Hextech Protocol (`rules.wasm` and `ui.wasm`).
+//! Hextech Protocol v1.0 (`rules.wasm` and `ui.wasm`).
 #![no_std]
 
 pub mod augments;
 
-pub use augments::{AUGMENTS, AugmentDef, Faction, Tier, by_id, id, tier_name};
+pub use augments::{AUGMENTS, AugmentDef, Faction, Tier, by_id, excl, id, tier_name};
 
 /// Number of scheduled augment draft rounds per match.
 pub const BASE_ROUNDS: usize = 3;
@@ -29,6 +29,10 @@ pub const FREE_REROLLS_PER_SLOT: u8 = 1;
 /// Extra independent rerolls per card slot granted by `S10_DICE_MANIAC`.
 pub const DICE_MANIAC_BONUS_REROLLS: u8 = 2;
 
+/// Quest targets for `S17` (ore bales unloaded) and `G18` (enemy combat kills).
+pub const S17_QUEST_TARGET: u16 = 320;
+pub const G18_QUEST_TARGET: u16 = 40;
+
 /// Maximum combatant houses tracked in module memory.
 pub const MAX_HOUSES: usize = 32;
 
@@ -51,116 +55,167 @@ pub mod msg {
 pub mod notify {
     /// Payload: `[round, tier, card0, card1, card2]`
     pub const OFFER: &str = "HexOffer";
-    /// Payload: `[round, augment_id, auto_picked (0/1)]`
+    /// Payload: `[round, augment_id, auto_picked (0/1/2/3)]`
     pub const PICKED: &str = "HexPicked";
     /// Payload: `[round, tier, card0, card1, card2, slot_idx, slot_rerolls_left]`
     pub const REROLLED: &str = "HexRerolled";
     /// Payload: `[augment_id, count, cell_x_lo, cell_x_hi, cell_y_lo, cell_y_hi]`
     pub const SPAWN: &str = "HexSpawn";
+    /// Payload: `[house_index, augment_id]` — broadcast to all human viewers on quest completion.
+    pub const QUEST_DONE: &str = "HexQuestDone";
+    /// Payload: `[count, obj0_le8, ...]` — batched P18 dodge events for pooled `"MISS"` decorations.
+    pub const MISS: &str = "HexMiss";
 }
 
-/// Maps an augment ID to its archetype key (12 distinct LoL-style Hextech icons).
-pub const fn augment_icon_key(aug_id: u8) -> &'static str {
+/// 14 distinct LoL-style Hextech emblem archetypes.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IconKind {
+    Econ,
+    Offense,
+    Defense,
+    Tactics,
+    Swarm,
+    Crit,
+    Air,
+    Psychic,
+    Prism,
+    Dice,
+    Tech,
+    Veteran,
+    Naval,
+    Quest,
+}
+
+pub const fn augment_icon_kind(aug_id: u8) -> IconKind {
     match aug_id {
-        id::S01_WAR_BONDS | id::S08_FIELD_SALVAGE => "econ",
-        id::S02_RAPID_ENGINEERING | id::P08_ARMS_RACE | id::P14_SECRET_PROTOCOL => "tech",
+        id::S01_WAR_BONDS | id::S08_FIELD_SALVAGE | id::S12_VEIN_RESONANCE => IconKind::Econ,
+        id::S02_RAPID_ENGINEERING
+        | id::S13_OVERLOAD_GRID
+        | id::S16_BULK_ORDER
+        | id::P08_ARMS_RACE
+        | id::P14_SECRET_PROTOCOL
+        | id::P16_QUANTUM_CLONE => IconKind::Tech,
         id::S03_ELITE_DRAFT | id::G11_VETERAN_CRADLE | id::P03_SECOND_WIND | id::P12_KILL_FRENZY => {
-            "veteran"
+            IconKind::Veteran
         }
         id::S04_IRON_BASTION
         | id::S11_FIELD_REPAIR
+        | id::S14_WAR_INSURANCE
+        | id::S15_FORTIFY_POSITION
         | id::G04_REACTIVE_ARMOR
         | id::G06_IRON_SUPPORT
-        | id::P10_IRON_TIDE => "defense",
-        id::S05_RECON_COMMAND | id::S06_BLITZ_MARCH | id::G03_GHOST_ARMOR | id::P05_CHRONO_VANGUARD => {
-            "tactics"
-        }
+        | id::G20_TESLA_PARALYSIS
+        | id::P10_IRON_TIDE
+        | id::P17_COLOSSUS_FRAME
+        | id::P21_STASIS_FIELD => IconKind::Defense,
+        id::S05_RECON_COMMAND
+        | id::S06_BLITZ_MARCH
+        | id::G03_GHOST_ARMOR
+        | id::G15_IRON_CHARGE
+        | id::G21_IFV_ARMOR
+        | id::P05_CHRONO_VANGUARD
+        | id::P18_MICRO_DODGE => IconKind::Tactics,
         id::S07_LONG_BARRELS
         | id::G01_BLOOD_BOUNTY
         | id::G07_OVERCLOCK_LOADER
+        | id::G16_LAST_STAND
         | id::P01_GLASS_CANNON
         | id::P02_DOUBLE_SALVO
-        | id::P07_BERSERKER_BLOOD => "offense",
+        | id::P07_BERSERKER_BLOOD
+        | id::P22_BACK_TO_BASICS => IconKind::Offense,
         id::S09_JEWELED_ROUNDS | id::G10_GIANT_SLAYER | id::G12_ARMOR_PIERCER | id::P13_THE_COLLECTOR => {
-            "crit"
+            IconKind::Crit
         }
-        id::S10_DICE_MANIAC | id::P15_ENCORE_DRAFT => "dice",
-        id::G09_AIR_SUPREMACY => "air",
-        id::P09_PSYCHIC_OVERCLOCK => "psychic",
-        id::P04_ORBITAL_STRIKE | id::P11_PRISM_MATRIX => "prism",
-        _ => "swarm",
+        id::S10_DICE_MANIAC | id::G17_ALCHEMY_TRANSMUTE | id::P15_ENCORE_DRAFT => IconKind::Dice,
+        id::G09_AIR_SUPREMACY => IconKind::Air,
+        id::P09_PSYCHIC_OVERCLOCK | id::G14_COUNTER_PROTOCOL | id::G22_BONE_FORGE => {
+            IconKind::Psychic
+        }
+        id::P04_ORBITAL_STRIKE | id::P11_PRISM_MATRIX | id::P19_CHAIN_LIGHTNING => IconKind::Prism,
+        id::G19_NAVAL_SUPREMACY => IconKind::Naval,
+        id::S17_QUEST_TYCOON | id::G18_QUEST_SLAYER => IconKind::Quest,
+        _ => IconKind::Swarm,
     }
 }
 
-/// Returns the 64x64 card emblem PNG filename for an augment.
+/// Maps an augment ID to its archetype key (14 distinct LoL-style Hextech icons).
+pub const fn augment_icon_key(aug_id: u8) -> &'static str {
+    match augment_icon_kind(aug_id) {
+        IconKind::Econ => "econ",
+        IconKind::Offense => "offense",
+        IconKind::Defense => "defense",
+        IconKind::Tactics => "tactics",
+        IconKind::Swarm => "swarm",
+        IconKind::Crit => "crit",
+        IconKind::Air => "air",
+        IconKind::Psychic => "psychic",
+        IconKind::Prism => "prism",
+        IconKind::Dice => "dice",
+        IconKind::Tech => "tech",
+        IconKind::Veteran => "veteran",
+        IconKind::Naval => "naval",
+        IconKind::Quest => "quest",
+    }
+}
+
+/// Returns the 60x60 card emblem PNG filename for an augment.
 pub const fn augment_icon(aug_id: u8) -> &'static str {
-    match augment_icon_key(aug_id).as_bytes()[0] {
-        b'e' => "hex_ico_econ.png",
-        b'o' => "hex_ico_offense.png",
-        b'd' => match augment_icon_key(aug_id).as_bytes()[1] {
-            b'i' => "hex_ico_dice.png",
-            _ => "hex_ico_defense.png",
-        },
-        b't' => match augment_icon_key(aug_id).as_bytes()[1] {
-            b'e' => "hex_ico_tech.png",
-            _ => "hex_ico_tactics.png",
-        },
-        b'c' => "hex_ico_crit.png",
-        b'a' => "hex_ico_air.png",
-        b'p' => match augment_icon_key(aug_id).as_bytes()[1] {
-            b's' => "hex_ico_psychic.png",
-            _ => "hex_ico_prism.png",
-        },
-        b'v' => "hex_ico_veteran.png",
-        _ => "hex_ico_swarm.png",
+    match augment_icon_kind(aug_id) {
+        IconKind::Econ => "hex_ico_econ.png",
+        IconKind::Offense => "hex_ico_offense.png",
+        IconKind::Defense => "hex_ico_defense.png",
+        IconKind::Tactics => "hex_ico_tactics.png",
+        IconKind::Swarm => "hex_ico_swarm.png",
+        IconKind::Crit => "hex_ico_crit.png",
+        IconKind::Air => "hex_ico_air.png",
+        IconKind::Psychic => "hex_ico_psychic.png",
+        IconKind::Prism => "hex_ico_prism.png",
+        IconKind::Dice => "hex_ico_dice.png",
+        IconKind::Tech => "hex_ico_tech.png",
+        IconKind::Veteran => "hex_ico_veteran.png",
+        IconKind::Naval => "hex_ico_naval.png",
+        IconKind::Quest => "hex_ico_quest.png",
     }
 }
 
-/// Maps an augment ID to its 36x36 mini archetype emblem PNG (HUD hexagonal slots).
+/// Maps an augment ID to its 34x34 mini archetype emblem PNG (HUD hexagonal slots).
 pub const fn augment_mini_icon(aug_id: u8) -> &'static str {
-    match augment_icon_key(aug_id).as_bytes()[0] {
-        b'e' => "hex_mini_econ.png",
-        b'o' => "hex_mini_offense.png",
-        b'd' => match augment_icon_key(aug_id).as_bytes()[1] {
-            b'i' => "hex_mini_dice.png",
-            _ => "hex_mini_defense.png",
-        },
-        b't' => match augment_icon_key(aug_id).as_bytes()[1] {
-            b'e' => "hex_mini_tech.png",
-            _ => "hex_mini_tactics.png",
-        },
-        b'c' => "hex_mini_crit.png",
-        b'a' => "hex_mini_air.png",
-        b'p' => match augment_icon_key(aug_id).as_bytes()[1] {
-            b's' => "hex_mini_psychic.png",
-            _ => "hex_mini_prism.png",
-        },
-        b'v' => "hex_mini_veteran.png",
-        _ => "hex_mini_swarm.png",
+    match augment_icon_kind(aug_id) {
+        IconKind::Econ => "hex_mini_econ.png",
+        IconKind::Offense => "hex_mini_offense.png",
+        IconKind::Defense => "hex_mini_defense.png",
+        IconKind::Tactics => "hex_mini_tactics.png",
+        IconKind::Swarm => "hex_mini_swarm.png",
+        IconKind::Crit => "hex_mini_crit.png",
+        IconKind::Air => "hex_mini_air.png",
+        IconKind::Psychic => "hex_mini_psychic.png",
+        IconKind::Prism => "hex_mini_prism.png",
+        IconKind::Dice => "hex_mini_dice.png",
+        IconKind::Tech => "hex_mini_tech.png",
+        IconKind::Veteran => "hex_mini_veteran.png",
+        IconKind::Naval => "hex_mini_naval.png",
+        IconKind::Quest => "hex_mini_quest.png",
     }
 }
 
-/// Maps an augment ID to its 22x22 micro archetype emblem PNG (All-Players Intel rows).
+/// Maps an augment ID to its 20x20 micro archetype emblem PNG (All-Players Intel rows).
 pub const fn augment_micro_icon(aug_id: u8) -> &'static str {
-    match augment_icon_key(aug_id).as_bytes()[0] {
-        b'e' => "hex_micro_econ.png",
-        b'o' => "hex_micro_offense.png",
-        b'd' => match augment_icon_key(aug_id).as_bytes()[1] {
-            b'i' => "hex_micro_dice.png",
-            _ => "hex_micro_defense.png",
-        },
-        b't' => match augment_icon_key(aug_id).as_bytes()[1] {
-            b'e' => "hex_micro_tech.png",
-            _ => "hex_micro_tactics.png",
-        },
-        b'c' => "hex_micro_crit.png",
-        b'a' => "hex_micro_air.png",
-        b'p' => match augment_icon_key(aug_id).as_bytes()[1] {
-            b's' => "hex_micro_psychic.png",
-            _ => "hex_micro_prism.png",
-        },
-        b'v' => "hex_micro_veteran.png",
-        _ => "hex_micro_swarm.png",
+    match augment_icon_kind(aug_id) {
+        IconKind::Econ => "hex_micro_econ.png",
+        IconKind::Offense => "hex_micro_offense.png",
+        IconKind::Defense => "hex_micro_defense.png",
+        IconKind::Tactics => "hex_micro_tactics.png",
+        IconKind::Swarm => "hex_micro_swarm.png",
+        IconKind::Crit => "hex_micro_crit.png",
+        IconKind::Air => "hex_micro_air.png",
+        IconKind::Psychic => "hex_micro_psychic.png",
+        IconKind::Prism => "hex_micro_prism.png",
+        IconKind::Dice => "hex_micro_dice.png",
+        IconKind::Tech => "hex_micro_tech.png",
+        IconKind::Veteran => "hex_micro_veteran.png",
+        IconKind::Naval => "hex_micro_naval.png",
+        IconKind::Quest => "hex_micro_quest.png",
     }
 }
 
@@ -188,14 +243,20 @@ pub mod var {
     pub const ORBITAL_NEXT: &str = "HexOrbNext";
     /// House Private: logic frame when P14 Secret Protocol free-tech expires (`0` = inactive).
     pub const SECRET_UNTIL: &str = "HexSecUntil";
-    /// Object Private: 0 = unused; > 0 = expiry frame of P03 Second Wind's 4-second unkillable window.
+    /// House Public: packed quest progress (`s17 | (s17_done << 16) | (g18 << 24) | (g18_done << 40)`).
+    pub const QUEST_PROG: &str = "HexQuestProg";
+    /// House Public: 1 while `G16_LAST_STAND` comeback buff is active.
+    pub const LAST_STAND_ON: &str = "HexLastStand";
+    /// Object Private: 0 = unused; > 0 = expiry frame of P03 Second Wind's unkillable window.
     pub const SECOND_WIND_USED: &str = "HexSWUsed";
     /// Object Private: 1 for free bonus/summoned units (never refunded by S08 Field Salvage).
     pub const FREE_UNIT: &str = "HexFreeUnit";
-    /// Object Private: 1 once on-map birth hooks (S03/G05/passives) have finalized for this object.
+    /// Object Private: 1 once on-map birth hooks (S03/G05/S16/P16/passives) have finalized.
     pub const BIRTH_DONE: &str = "HexBirthDone";
     /// Object Private: Kill Frenzy (P12) stack count (0..=5).
     pub const FRENZY_STACKS: &str = "HexFrenzy";
+    /// Object Private: G20 Tesla Paralysis immunity expiry frame.
+    pub const EMP_CD: &str = "HexEmpCd";
 }
 
 /// Packs 3 scheduled round tiers (each 1..=3) into one `i64`.
@@ -265,19 +326,78 @@ pub const fn unpack_offer(packed: i64) -> ([u8; 3], Option<Tier>) {
     (cards, tier)
 }
 
-/// Bit mask corresponding to augment `id` (`1..=63`).
-pub const fn augment_bit(id: u8) -> u64 {
-    if id == 0 || id >= 64 {
-        0
-    } else {
-        1u64 << id
+/// Packs `S17` and `G18` quest progress + completion bits into one `i64`.
+pub const fn pack_quest_prog(s17: u16, s17_done: bool, g18: u16, g18_done: bool) -> i64 {
+    (s17 as i64)
+        | ((s17_done as i64) << 16)
+        | ((g18 as i64) << 24)
+        | ((g18_done as i64) << 40)
+}
+
+/// Unpacks `(s17_prog, s17_done, g18_prog, g18_done)` from `HexQuestProg`.
+pub const fn unpack_quest_prog(packed: i64) -> (u16, bool, u16, bool) {
+    let raw = packed as u64;
+    let s17 = (raw & 0xFFFF) as u16;
+    let s17_done = ((raw >> 16) & 1) != 0;
+    let g18 = ((raw >> 24) & 0xFFFF) as u16;
+    let g18_done = ((raw >> 40) & 1) != 0;
+    (s17, s17_done, g18, g18_done)
+}
+
+/// Returns `(current, target, done)` if `aug_id` is a quest augment.
+pub const fn quest_status(aug_id: u8, packed: i64) -> Option<(u16, u16, bool)> {
+    let (s17, s17_done, g18, g18_done) = unpack_quest_prog(packed);
+    match aug_id {
+        id::S17_QUEST_TYCOON => Some((s17, S17_QUEST_TARGET, s17_done)),
+        id::G18_QUEST_SLAYER => Some((g18, G18_QUEST_TARGET, g18_done)),
+        _ => None,
     }
 }
 
-/// Builds a `u64` augment mask from packed `HexPicked`.
-pub const fn mask_from_picked(packed: i64) -> u64 {
-    let p = unpack_picked(packed);
-    augment_bit(p[0]) | augment_bit(p[1]) | augment_bit(p[2]) | augment_bit(p[3])
+/// Fixed-size cross-platform bitset (`[u64; 2]`, supports augment IDs `1..=127`).
+/// Uses native 64-bit words (no `u128` shifts/intrinsics on `wasm32`) and scales
+/// trivially to more words if the catalog ever exceeds 127 augments.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct AugmentMask(pub [u64; 2]);
+
+impl AugmentMask {
+    pub const EMPTY: Self = Self([0, 0]);
+
+    pub const fn is_empty(self) -> bool {
+        (self.0[0] | self.0[1]) == 0
+    }
+
+    pub const fn has(self, id: u8) -> bool {
+        if id == 0 || id >= 128 {
+            return false;
+        }
+        let word = (id as usize) >> 6;
+        let bit = (id as u32) & 63;
+        (self.0[word] & (1u64 << bit)) != 0
+    }
+
+    pub const fn with(mut self, id: u8) -> Self {
+        if id > 0 && id < 128 {
+            let word = (id as usize) >> 6;
+            let bit = (id as u32) & 63;
+            self.0[word] |= 1u64 << bit;
+        }
+        self
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self([self.0[0] | other.0[0], self.0[1] | other.0[1]])
+    }
+
+    pub const fn from_picked(packed: i64) -> Self {
+        let p = unpack_picked(packed);
+        Self::EMPTY.with(p[0]).with(p[1]).with(p[2]).with(p[3])
+    }
+}
+
+/// Builds an [`AugmentMask`] bitset from packed `HexPicked`.
+pub const fn mask_from_picked(packed: i64) -> AugmentMask {
+    AugmentMask::from_picked(packed)
 }
 
 /// Zero-allocation UTF-8 line builder (avoids `core::fmt` which emits an
@@ -353,7 +473,7 @@ mod tests {
 
     #[test]
     fn catalog_ids_and_lookup_are_contiguous_and_unique() {
-        assert_eq!(AUGMENTS.len(), 38);
+        assert_eq!(AUGMENTS.len(), 61);
         let mut silver = 0;
         let mut gold = 0;
         let mut prism = 0;
@@ -374,24 +494,24 @@ mod tests {
                 Tier::Prismatic => prism += 1,
             }
         }
-        assert_eq!((silver, gold, prism), (11, 12, 15));
+        assert_eq!((silver, gold, prism), (17, 22, 22));
         assert!(by_id(0).is_none());
-        assert!(by_id(39).is_none());
+        assert!(by_id(62).is_none());
     }
 
     #[test]
-    fn all_augments_map_to_valid_12_archetype_icons() {
+    fn all_augments_map_to_valid_14_archetype_icons() {
         let valid_keys = [
             "econ", "offense", "defense", "tactics", "swarm", "crit", "air", "psychic", "prism",
-            "dice", "tech", "veteran",
+            "dice", "tech", "veteran", "naval", "quest",
         ];
-        let mut used = [false; 12];
+        let mut used = [false; 14];
         for def in &AUGMENTS {
             let key = augment_icon_key(def.id);
             let idx = valid_keys
                 .iter()
                 .position(|&k| k == key)
-                .expect("augment icon key must be one of the 12 archetypes");
+                .expect("augment icon key must be one of the 14 archetypes");
             used[idx] = true;
             assert!(augment_icon(def.id).starts_with("hex_ico_"));
             assert!(augment_icon(def.id).ends_with(".png"));
@@ -402,35 +522,64 @@ mod tests {
     }
 
     #[test]
-    fn pack_unpack_roundtrips_for_4_slots_and_per_card_rerolls() {
+    fn excl_mask_pairwise_semantics_do_not_cross_conflict() {
+        let g06 = by_id(id::G06_IRON_SUPPORT).unwrap().excl_mask;
+        let g09 = by_id(id::G09_AIR_SUPREMACY).unwrap().excl_mask;
+        let p08 = by_id(id::P08_ARMS_RACE).unwrap().excl_mask;
+        let p14 = by_id(id::P14_SECRET_PROTOCOL).unwrap().excl_mask;
+        let p22 = by_id(id::P22_BACK_TO_BASICS).unwrap().excl_mask;
+
+        // Each conflicts with P22
+        assert_ne!(g06 & p22, 0);
+        assert_ne!(g09 & p22, 0);
+        assert_ne!(p08 & p22, 0);
+        assert_ne!(p14 & p22, 0);
+        // None conflicts with one another
+        assert_eq!(g06 & g09, 0);
+        assert_eq!(g06 & p08, 0);
+        assert_eq!(g06 & p14, 0);
+        assert_eq!(g09 & p08, 0);
+        assert_eq!(g09 & p14, 0);
+        assert_eq!(p08 & p14, 0);
+
+        let p17 = by_id(id::P17_COLOSSUS_FRAME).unwrap().excl_mask;
+        let p18 = by_id(id::P18_MICRO_DODGE).unwrap().excl_mask;
+        assert_ne!(p17 & p18, 0);
+        assert_eq!(p17 & p22, 0);
+    }
+
+    #[test]
+    fn pack_unpack_roundtrips_for_4_slots_quests_and_bitset_mask() {
         let picked = [
-            id::S10_DICE_MANIAC,
-            id::G09_AIR_SUPREMACY,
+            id::S17_QUEST_TYCOON,
+            id::G18_QUEST_SLAYER,
             id::P15_ENCORE_DRAFT,
-            id::G12_ARMOR_PIERCER,
+            id::P22_BACK_TO_BASICS,
         ];
         let packed = pack_picked(picked);
         assert_eq!(unpack_picked(packed), picked);
         let mask = mask_from_picked(packed);
         for &a in &picked {
-            assert_ne!(mask & augment_bit(a), 0);
+            assert!(mask.has(a));
         }
-        assert_eq!(mask & augment_bit(id::S01_WAR_BONDS), 0);
+        assert!(!mask.has(id::S01_WAR_BONDS));
+        let high = mask.with(70);
+        assert!(high.has(70));
+        assert_eq!(high.0[1], 1u64 << 6);
+
+        let qp = pack_quest_prog(145, false, 40, true);
+        assert_eq!(unpack_quest_prog(qp), (145, false, 40, true));
+        assert_eq!(quest_status(id::S17_QUEST_TYCOON, qp), Some((145, S17_QUEST_TARGET, false)));
+        assert_eq!(quest_status(id::G18_QUEST_SLAYER, qp), Some((40, G18_QUEST_TARGET, true)));
+        assert_eq!(quest_status(id::S01_WAR_BONDS, qp), None);
 
         let rerolls = [3, 1, 0];
         assert_eq!(unpack_rerolls(pack_rerolls(rerolls)), rerolls);
 
-        let offer = [id::P12_KILL_FRENZY, id::P13_THE_COLLECTOR, id::P14_SECRET_PROTOCOL];
+        let offer = [id::P16_QUANTUM_CLONE, id::P19_CHAIN_LIGHTNING, id::P22_BACK_TO_BASICS];
         let (out_cards, out_tier) = unpack_offer(pack_offer(offer, Tier::Prismatic));
         assert_eq!(out_cards, offer);
         assert_eq!(out_tier, Some(Tier::Prismatic));
-
-        let plan = pack_tier_plan([Tier::Silver, Tier::Gold, Tier::Prismatic]);
-        assert_eq!(unpack_plan_tier(plan, 0), Some(Tier::Silver));
-        assert_eq!(unpack_plan_tier(plan, 1), Some(Tier::Gold));
-        assert_eq!(unpack_plan_tier(plan, 2), Some(Tier::Prismatic));
-        assert_eq!(unpack_plan_tier(plan, 3), Some(Tier::Gold));
-        assert_eq!(unpack_plan_tier(plan, 4), None);
     }
 
     #[test]

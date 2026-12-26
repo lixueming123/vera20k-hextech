@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "hextech-sim-tests"
+version = "1.0.0"
+edition = "2024"
+publish = false
+description = "Full end-to-end VERA20k simulation test suite covering all 61 Hextech Protocol augments"
+
+[dependencies]
+hextech-data = { path = "../data" }
+vera20k-headless = { path = "../../../../src/headless_scenario", features = ["test-support"] }
+vera20k-sim = { path = "../../../../src/sim", features = ["test-support"] }
+vera20k-sim-ext = { path = "../../../../src/sim/ext_modules", features = ["test-support"] }
+vera20k-skirmish-launch = { path = "../../../../src/skirmish_launch", features = ["test-support"] }
+vera20k-map = { path = "../../../../src/map", features = ["test-support"] }
+vera20k-rules = { path = "../../../../src/rules", features = ["test-support"] }
+vera20k-util = { path = "../../../../src/util", features = ["test-support"] }
+vera20k-wasm-ext = { path = "../../../../crates/wasm-ext" }

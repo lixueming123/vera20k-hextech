@@ -1,4 +1,4 @@
-//! Hextech Protocol — `rules.wasm` (lockstep simulation module).
+//! Hextech Protocol v1.0 — `rules.wasm` (lockstep simulation module).
 //!
 //! Runs identically on every peer (desktop and browser), automatically
 //! serialized into saves and included in multiplayer frame checksums.
@@ -6,14 +6,15 @@
 
 mod draft;
 mod effects;
+mod effects_b2;
 mod rules_patch;
 mod state;
 
 use core::sync::atomic::Ordering::Relaxed;
 
 use hextech_data::msg;
-use vera20k_sdk::get;
 use vera20k_sdk::prelude::*;
+use vera20k_sdk::{get, lookup};
 
 // ------------------------------------------------ Declared variables & notify
 
@@ -29,11 +30,14 @@ vera20k_sdk::vars! {
     pub static PARADROP_NEXT: HouseVar = ("HexDropNext", Private, 0);
     pub static ORBITAL_NEXT: HouseVar = ("HexOrbNext", Private, 0);
     pub static SECRET_UNTIL: HouseVar = ("HexSecUntil", Private, 0);
+    pub static QUEST_PROG: HouseVar = ("HexQuestProg", Public, 0);
+    pub static LAST_STAND_ON: HouseVar = ("HexLastStand", Public, 0);
     pub static SECOND_WIND_USED: ObjectVar = ("HexSWUsed", Private, 0);
     pub static FREE_UNIT: ObjectVar = ("HexFreeUnit", Private, 0);
     pub static BIRTH_DONE: ObjectVar = ("HexBirthDone", Private, 0);
     pub static FRENZY_STACKS: ObjectVar = ("HexFrenzy", Private, 0);
     pub static SALVO_STATE: ObjectVar = ("HexSalvo", Private, 0);
+    pub static EMP_CD: ObjectVar = ("HexEmpCd", Private, 0);
 }
 
 vera20k_sdk::notify_names! {
@@ -41,37 +45,78 @@ vera20k_sdk::notify_names! {
     pub static HEX_PICKED: Notify = "HexPicked";
     pub static HEX_REROLLED: Notify = "HexRerolled";
     pub static HEX_SPAWN: Notify = "HexSpawn";
+    pub static HEX_QUEST_DONE: Notify = "HexQuestDone";
+    pub static HEX_MISS: Notify = "HexMiss";
 }
 
 // Dispatch keys for delivered events and synchronous decisions.
 const EV_BIRTH: i32 = 1;
-const EV_KILL_VEHICLE: i32 = 2;
-const EV_KILL_OTHER: i32 = 3;
+const EV_KILL_VEH_LAND: i32 = 2;
+const EV_KILL_VEH_NAVAL: i32 = 3;
 const EV_BERSERK: i32 = 4;
 const EV_STOCK_MIND_FIRE: i32 = 5;
 const EV_REFLECT: i32 = 6;
 const EV_PROMOTED: i32 = 7;
 const EV_SALVO_FIRE: i32 = 8;
+const EV_FATAL_CONYARD: i32 = 9;
+const EV_DEPLOYED: i32 = 11;
+const EV_GARRISON_ADD: i32 = 12;
+const EV_GARRISON_REM: i32 = 13;
+const EV_IFV_ADD: i32 = 14;
+const EV_IFV_REM: i32 = 15;
+const EV_CRUSHED: i32 = 16;
+const EV_MIND_TRANSFER: i32 = 17;
+const EV_ON_HIT_DMG: i32 = 18;
+const EV_KILL_INF_PAID: i32 = 19;
+const EV_KILL_INF_FREE: i32 = 21;
+const EV_KILL_AIR: i32 = 22;
 
 const DEC_TAKE_DAMAGE: i32 = 10;
+const DEC_DEFEAT: i32 = 20;
+const DEC_FATAL_BLDG: i32 = 23;
 
 // ------------------------------------------------------------- Lifecycle
 
 fn start() {
     state::init_houses();
+    init_superweapon_warheads();
     draft::roll_tier_plan();
     setup_triggers();
 }
 
+/// Resolves all superweapon warhead IDs dynamically from merged rules so `G14`
+/// (-50% SW damage) and `P18` (cannot dodge SW) stay accurate on retail and modded INI.
+fn init_superweapon_warheads() {
+    let mut buf = [0u8; 64];
+    for (sec, key) in [
+        ("General", "LightningWarhead"),
+        ("NukePayload", "Warhead"),
+        ("SpecialWeapons", "DominatorWarhead"),
+        ("SpecialWeapons", "MutateWarhead"),
+        ("SpecialWeapons", "MutateExplosionWarhead"),
+    ] {
+        if let Ok(val) = Rules::get(sec, key, &mut buf) {
+            let trimmed = state::trim_ascii(val);
+            if let Ok(wh_id) = lookup(NameKind::Warhead, trimmed) {
+                state::push_sw_warhead_id(wh_id);
+            }
+        }
+    }
+    for fallback in ["NUKE", "NukeMaker", "IonCannon", "Mutate", "MutateExplosion"] {
+        if let Ok(wh_id) = lookup(NameKind::Warhead, fallback) {
+            state::push_sw_warhead_id(wh_id);
+        }
+    }
+}
+
 fn setup_triggers() {
     let birth = Trigger::on(Event::BIRTH).enqueue(EV_BIRTH).done().ok();
-    let kill_veh = Trigger::on(Event::KILLED).enqueue(EV_KILL_VEHICLE).done().ok();
-    let kill_other = Trigger::on(Event::KILLED).enqueue(EV_KILL_OTHER).done().ok();
+    let kill_veh_land = Trigger::on(Event::KILLED).enqueue(EV_KILL_VEH_LAND).done().ok();
+    let kill_veh_naval = Trigger::on(Event::KILLED).enqueue(EV_KILL_VEH_NAVAL).done().ok();
+    let kill_inf_paid = Trigger::on(Event::KILLED).enqueue(EV_KILL_INF_PAID).done().ok();
+    let kill_inf_free = Trigger::on(Event::KILLED).enqueue(EV_KILL_INF_FREE).done().ok();
+    let kill_air = Trigger::on(Event::KILLED).enqueue(EV_KILL_AIR).done().ok();
 
-    // Heavy triggers start disabled until at least one house picks their augment.
-    // Note: Do not pre-filter HealthPercent < 50 on the trigger itself because
-    // a hit crossing from >=50% to <50% HP must activate Berserker Blood right away;
-    // `on_take_damage_berserk` checks post-damage HealthPercent < 50.
     let berserk = Trigger::on(Event::TAKE_DAMAGE)
         .disabled()
         .enqueue(EV_BERSERK)
@@ -81,8 +126,6 @@ fn setup_triggers() {
         state::TRIG_BERSERK.store(t.0, Relaxed);
     }
 
-    // Separate unfiltered TAKE_DAMAGE trigger for G04 Reactive Armor so it reflects
-    // at 1..100% HP (never gated on HealthPercent < 50).
     let reflect = Trigger::on(Event::TAKE_DAMAGE)
         .disabled()
         .enqueue(EV_REFLECT)
@@ -118,6 +161,106 @@ fn setup_triggers() {
         state::TRIG_SALVO_FIRE.store(t.0, Relaxed);
     }
 
+    // Batch 2 lazy-enabled triggers.
+    // S14 reads live building cost/type synchronously in `FatalDamageDecision` before
+    // `uninit` removes the building; `EV_FATAL_CONYARD` catches non-damage erases (Chrono).
+    let fatal_bldg = Trigger::on(Event::FATAL_DAMAGE)
+        .disabled()
+        .decide_sync(DEC_FATAL_BLDG)
+        .ok();
+    if let Some(t) = fatal_bldg {
+        state::TRIG_FATAL_BLDG.store(t.0, Relaxed);
+    }
+
+    let fatal_conyard = Trigger::on(Event::FATAL_DAMAGE)
+        .disabled()
+        .enqueue(EV_FATAL_CONYARD)
+        .done()
+        .ok();
+    if let Some(t) = fatal_conyard {
+        state::TRIG_FATAL_CONYARD.store(t.0, Relaxed);
+    }
+
+    let dec_defeat = Trigger::on(Event::DEFEAT)
+        .disabled()
+        .decide_sync(DEC_DEFEAT)
+        .ok();
+    if let Some(t) = dec_defeat {
+        state::TRIG_DEFEAT.store(t.0, Relaxed);
+    }
+
+    let deployed = Trigger::on(Event::DEPLOYED)
+        .disabled()
+        .enqueue(EV_DEPLOYED)
+        .done()
+        .ok();
+    if let Some(t) = deployed {
+        state::TRIG_DEPLOYED.store(t.0, Relaxed);
+    }
+
+    let garr_add = Trigger::on(Event::PASSENGER_ADDED)
+        .disabled()
+        .enqueue(EV_GARRISON_ADD)
+        .done()
+        .ok();
+    if let Some(t) = garr_add {
+        state::TRIG_GARRISON_ADD.store(t.0, Relaxed);
+    }
+
+    let garr_rem = Trigger::on(Event::PASSENGER_REMOVED)
+        .disabled()
+        .enqueue(EV_GARRISON_REM)
+        .done()
+        .ok();
+    if let Some(t) = garr_rem {
+        state::TRIG_GARRISON_REM.store(t.0, Relaxed);
+    }
+
+    let ifv_add = Trigger::on(Event::PASSENGER_ADDED)
+        .disabled()
+        .enqueue(EV_IFV_ADD)
+        .done()
+        .ok();
+    if let Some(t) = ifv_add {
+        state::TRIG_IFV_ADD.store(t.0, Relaxed);
+    }
+
+    let ifv_rem = Trigger::on(Event::PASSENGER_REMOVED)
+        .disabled()
+        .enqueue(EV_IFV_REM)
+        .done()
+        .ok();
+    if let Some(t) = ifv_rem {
+        state::TRIG_IFV_REM.store(t.0, Relaxed);
+    }
+
+    let crushed = Trigger::on(Event::CRUSHED)
+        .disabled()
+        .enqueue(EV_CRUSHED)
+        .done()
+        .ok();
+    if let Some(t) = crushed {
+        state::TRIG_CRUSHED.store(t.0, Relaxed);
+    }
+
+    let mind_xfer = Trigger::on(Event::HOUSE_TRANSFERRED)
+        .disabled()
+        .enqueue(EV_MIND_TRANSFER)
+        .done()
+        .ok();
+    if let Some(t) = mind_xfer {
+        state::TRIG_MIND_TRANSFER.store(t.0, Relaxed);
+    }
+
+    let on_hit_dmg = Trigger::on(Event::TAKE_DAMAGE)
+        .disabled()
+        .enqueue(EV_ON_HIT_DMG)
+        .done()
+        .ok();
+    if let Some(t) = on_hit_dmg {
+        state::TRIG_ON_HIT_DMG.store(t.0, Relaxed);
+    }
+
     // Bind every TechnoType once during scenario start (generous 5M one-time budget).
     let mut buf = [0i64; 64];
     let mut after = 0;
@@ -132,20 +275,28 @@ fn setup_triggers() {
                 state::push_non_playable_type(ty);
             }
             let cat = get(ty, Prop::Category).unwrap_or(-1);
+            if cat == 2 {
+                state::push_air_type(ty);
+            }
             if let Some(t) = birth {
                 let _ = t.bind(ty);
             }
-            // Bind synchronous damage decisions across all combat categories for
-            // crits (S09/G12/P13), Giant Slayer (G10), Armor Piercer (G12) and Second Wind (P03).
             if matches!(cat, 0..=3) {
                 if let Some(t) = dec_dmg {
+                    let _ = t.bind(ty);
+                }
+                if let Some(t) = on_hit_dmg {
                     let _ = t.bind(ty);
                 }
             }
             match cat {
                 // Vehicle
                 1 => {
-                    if let Some(t) = kill_veh {
+                    if type_rule_truthy(ty, "Naval") {
+                        if let Some(t) = kill_veh_naval {
+                            let _ = t.bind(ty);
+                        }
+                    } else if let Some(t) = kill_veh_land {
                         let _ = t.bind(ty);
                     }
                     if let Some(t) = salvo_fire {
@@ -160,10 +311,31 @@ fn setup_triggers() {
                     if let Some(t) = promoted {
                         let _ = t.bind(ty);
                     }
+                    if let Some(t) = deployed {
+                        let _ = t.bind(ty);
+                    }
+                    if let Some(t) = crushed {
+                        let _ = t.bind(ty);
+                    }
+                    if let Some(t) = mind_xfer {
+                        let _ = t.bind(ty);
+                    }
                 }
                 // Infantry or Aircraft
                 0 | 2 => {
-                    if let Some(t) = kill_other {
+                    if cat == 0 {
+                        let cost = get(ty, Prop::Cost).unwrap_or(0);
+                        let is_free_or_civ = cost <= 0
+                            || type_rule_truthy(ty, "Slaved")
+                            || type_rule_truthy(ty, "Civilian");
+                        if is_free_or_civ {
+                            if let Some(t) = kill_inf_free {
+                                let _ = t.bind(ty);
+                            }
+                        } else if let Some(t) = kill_inf_paid {
+                            let _ = t.bind(ty);
+                        }
+                    } else if let Some(t) = kill_air {
                         let _ = t.bind(ty);
                     }
                     if let Some(t) = berserk {
@@ -175,10 +347,30 @@ fn setup_triggers() {
                     if let Some(t) = promoted {
                         let _ = t.bind(ty);
                     }
+                    if cat == 0 {
+                        if let Some(t) = deployed {
+                            let _ = t.bind(ty);
+                        }
+                        if let Some(t) = crushed {
+                            let _ = t.bind(ty);
+                        }
+                    }
+                    if let Some(t) = mind_xfer {
+                        let _ = t.bind(ty);
+                    }
                 }
-                // Building (defense towers can promote and benefit from G11 Veteran Cradle)
+                // Building
                 3 => {
                     if let Some(t) = promoted {
+                        let _ = t.bind(ty);
+                    }
+                    if let Some(t) = fatal_bldg {
+                        let _ = t.bind(ty);
+                    }
+                    if let Some(t) = garr_add {
+                        let _ = t.bind(ty);
+                    }
+                    if let Some(t) = garr_rem {
                         let _ = t.bind(ty);
                     }
                 }
@@ -191,8 +383,33 @@ fn setup_triggers() {
         after = next;
     }
 
-    // Also bind salvo fire events to Kirov (`ZEP`) and Prism Tower (`ATESLA`)
-    // for faction-exclusive Prismatic augments (`P10_IRON_TIDE`, `P11_PRISM_MATRIX`).
+    // Cache non-Aircraft aerial types for P22 Back to Basics.
+    for air_name in ["JUMPJET", "SCHP", "DISK"] {
+        if let Ok(ty) = TypeRef::techno_type(air_name) {
+            state::push_air_type(ty);
+        }
+    }
+
+    // Bind S14 fallback queued FatalDamage directly to the 3 faction ConYards.
+    if let Some(t) = fatal_conyard {
+        for cy in ["GACNST", "NACNST", "YACNST"] {
+            if let Ok(ty) = TypeRef::techno_type(cy) {
+                let _ = t.bind(ty);
+            }
+        }
+    }
+
+    // Bind G21 IFV passenger triggers directly to `FV`.
+    if let Ok(fv_ty) = TypeRef::techno_type("FV") {
+        if let Some(t) = ifv_add {
+            let _ = t.bind(fv_ty);
+        }
+        if let Some(t) = ifv_rem {
+            let _ = t.bind(fv_ty);
+        }
+    }
+
+    // Bind salvo fire events to Kirov (`ZEP`) and Prism Tower (`ATESLA`).
     if let Some(t) = salvo_fire {
         for special in ["ZEP", "ATESLA"] {
             if let Ok(ty) = TypeRef::techno_type(special) {
@@ -201,8 +418,7 @@ fn setup_triggers() {
         }
     }
 
-    // Track captures by stock (non-P09) Masterminds so they still overload at 4..6 captives
-    // while `[CombatDamage] OverloadCount` starts at 6 for clean P09 `MIND2` behavior.
+    // Track captures by stock (non-P09) Masterminds.
     if let Ok(mind_ty) = TypeRef::techno_type("MIND") {
         let _ = Trigger::on(Event::FIRE)
             .bind(mind_ty)
@@ -211,13 +427,21 @@ fn setup_triggers() {
     }
 }
 
-/// Returns `true` only for normal multiplayer-buildable TechnoTypes:
-/// - `TechLevel` in `1..=10` (post-map-override, so civilians, animals, campaign/cut
-///   units, `MISSING CAMEO` placeholders, internal clones like `YURI2`, and dry-map
-///   shipyards are excluded automatically)
-/// - positive `Cost`
-/// - not `Slaved=yes`
-/// - `Owner=` lists at least one playable multiplayer country.
+fn type_rule_truthy(ty: TypeRef, key: &str) -> bool {
+    let mut name_buf = [0u8; 64];
+    let Ok(ty_name) = vera20k_sdk::name_of(NameKind::TechnoType, ty.id(), &mut name_buf) else {
+        return false;
+    };
+    let mut val_buf = [0u8; 32];
+    if let Ok(v) = Rules::get(ty_name, key, &mut val_buf) {
+        return matches!(
+            state::trim_ascii(v).as_bytes().first(),
+            Some(b'y' | b'Y' | b't' | b'T' | b'1')
+        );
+    }
+    false
+}
+
 fn is_normal_multiplayer_type(ty: TypeRef) -> bool {
     let tl = get(ty, Prop::TechLevel).unwrap_or(-1);
     if !(1..=10).contains(&tl) {
@@ -266,12 +490,9 @@ fn is_normal_multiplayer_type(ty: TypeRef) -> bool {
 }
 
 fn tick() {
-    // Immediate same-frame flush for Second Wind (P03) and Collector (P13) intercepts.
     effects::flush_same_frame();
 
     let now = frame();
-    // Poll recently queued factory units so G05/S03/passives fire as soon as they
-    // exit onto the map (`OnMap == 1`) without touching cancelled limbo orders.
     if now % 5 == 0 {
         effects::poll_limbo_births();
     }
@@ -308,16 +529,30 @@ vera20k_sdk::on_scenario_start!(start);
 vera20k_sdk::on_frame!(tick);
 vera20k_sdk::on_events!(
     EV_BIRTH => effects::on_birth,
-    EV_KILL_VEHICLE => effects::on_killed_vehicle,
-    EV_KILL_OTHER => effects::on_killed_other,
+    EV_KILL_VEH_LAND => effects::on_killed_land_vehicle,
+    EV_KILL_VEH_NAVAL => effects::on_killed_naval_vehicle,
+    EV_KILL_INF_PAID => effects::on_killed_paid_infantry,
+    EV_KILL_INF_FREE => effects::on_killed_free_infantry,
+    EV_KILL_AIR => effects::on_killed_aircraft,
     EV_BERSERK => effects::on_take_damage_berserk,
     EV_STOCK_MIND_FIRE => effects::on_stock_mind_fire,
     EV_REFLECT => effects::on_take_damage_reflect,
     EV_PROMOTED => effects::on_promoted,
     EV_SALVO_FIRE => effects::on_fire_salvo,
+    EV_FATAL_CONYARD => effects_b2::on_conyard_fatal_fallback,
+    EV_DEPLOYED => effects_b2::on_deployed,
+    EV_GARRISON_ADD => effects_b2::on_garrison_added,
+    EV_GARRISON_REM => effects_b2::on_garrison_removed,
+    EV_IFV_ADD => effects_b2::on_ifv_passenger_changed,
+    EV_IFV_REM => effects_b2::on_ifv_passenger_removed,
+    EV_CRUSHED => effects_b2::on_crushed,
+    EV_MIND_TRANSFER => effects_b2::on_mind_transfer,
+    EV_ON_HIT_DMG => effects_b2::on_hit_damage,
 );
 vera20k_sdk::on_decide!(
     shared_delivery:
     DEC_TAKE_DAMAGE => effects::decide_take_damage,
+    DEC_DEFEAT => effects_b2::decide_defeat,
+    DEC_FATAL_BLDG => effects_b2::decide_fatal_building,
 );
 vera20k_sdk::on_message!(shared_delivery: handle_message);

@@ -693,6 +693,35 @@ def build_emblem(name: str, primary: tuple[int, int, int], secondary: tuple[int,
         draw.polygon(star, fill=(*primary, 245), outline=(255, 252, 224, 255), width=int(s(1.6)))
         chev = [(cx - s(14), cy + s(10)), (cx, cy + s(19)), (cx + s(14), cy + s(10)), (cx, cy + s(14))]
         draw.polygon(chev, fill=(*secondary, 250))
+    elif kind == "naval":
+        # Naval anchor + twin ocean wave chevrons
+        ring_r = s(4.8)
+        draw.ellipse([cx - ring_r, cy - s(19), cx + ring_r, cy - s(19) + ring_r * 2], outline=(*secondary, 252), width=int(s(2.4)))
+        draw.line([(cx, cy - s(10)), (cx, cy + s(16))], fill=(*primary, 248), width=int(s(3.2)))
+        draw.line([(cx - s(11), cy - s(5)), (cx + s(11), cy - s(5))], fill=(*secondary, 248), width=int(s(2.6)))
+        fluke = [
+            (cx - s(16), cy + s(4)),
+            (cx - s(11), cy + s(14)),
+            (cx, cy + s(19)),
+            (cx + s(11), cy + s(14)),
+            (cx + s(16), cy + s(4)),
+            (cx + s(10), cy + s(10)),
+            (cx, cy + s(13.5)),
+            (cx - s(10), cy + s(10)),
+        ]
+        draw.polygon(fluke, fill=(*primary, 242), outline=(228, 250, 255, 252), width=int(s(1.4)))
+    elif kind == "quest":
+        # Golden Hextech quest compass / scroll diamond with cyan core seal
+        outer = [
+            (cx, cy - s(20)), (cx + s(15), cy - s(6)), (cx + s(15), cy + s(9)),
+            (cx, cy + s(20)), (cx - s(15), cy + s(9)), (cx - s(15), cy - s(6)),
+        ]
+        draw.polygon(outer, fill=(*primary, 232), outline=(255, 250, 224, 252), width=int(s(2.0)))
+        # Inner scroll lines + glowing cyan Hextech seal
+        draw.line([(cx - s(8), cy - s(8)), (cx + s(8), cy - s(8))], fill=(62, 40, 12, 210), width=int(s(2.2)))
+        draw.line([(cx - s(8), cy - s(2)), (cx + s(8), cy - s(2))], fill=(62, 40, 12, 210), width=int(s(2.2)))
+        seal = [(cx, cy + s(2)), (cx + s(7.5), cy + s(8.5)), (cx, cy + s(15)), (cx - s(7.5), cy + s(8.5))]
+        draw.polygon(seal, fill=(*secondary, 252), outline=(240, 255, 255, 255), width=int(s(1.4)))
     else:
         # Swarm: tri-node hive
         r = s(18)
@@ -871,7 +900,7 @@ def build_intel_row_bg(
 
 
 def build_debug_panel() -> Image.Image:
-    W, H = 580, 438
+    W, H = 780, 438
     w, h = W * SS, H * SS
     pad = int(s(4))
     cut = s(14)
@@ -1010,7 +1039,7 @@ def main() -> None:
         prismatic=True,
     )
 
-    # 12 distinct vector-painted Hextech emblems
+    # 14 distinct vector-painted Hextech emblems
     emblem_specs = [
         ("econ", (246, 196, 72), (255, 234, 144)),
         ("offense", (255, 106, 70), (255, 206, 88)),
@@ -1024,6 +1053,8 @@ def main() -> None:
         ("dice", (62, 216, 238), (255, 232, 138)),
         ("tech", (82, 232, 182), (186, 255, 224)),
         ("veteran", (255, 208, 76), (255, 244, 186)),
+        ("naval", (64, 198, 255), (186, 246, 255)),
+        ("quest", (255, 212, 82), (142, 248, 255)),
     ]
     emblems: dict[str, Image.Image] = {}
     for stem, c1, c2 in emblem_specs:
@@ -1107,7 +1138,7 @@ def main() -> None:
         btn_ghost[""],
         hud,
     )
-    print("Generated LoL ARAM Mayhem-style Hextech UI assets (whole-card buttons, dice rerolls, 12 emblems, hex slots)!")
+    print("Generated LoL ARAM Mayhem-style Hextech UI assets (whole-card buttons, dice rerolls, 14 emblems, hex slots)!")
 
 
 if __name__ == "__main__":

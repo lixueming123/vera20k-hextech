@@ -10,13 +10,15 @@
 
 use core::sync::atomic::Ordering::Relaxed;
 
-use hextech_data::{Line, Tier, augment_bit, by_id, id};
+use hextech_data::{AugmentMask, Line, Tier, by_id, id};
 use vera20k_sdk::prelude::*;
 use vera20k_sdk::{NO_HANDLE, PromotedEvent, get, lookup, set};
 
+use crate::effects_b2;
+pub use crate::effects_b2::{house_owns_shipyard, is_house_behind_assets};
 use crate::rules_patch::{
-    HEX_ORBITAL_WH, HEX_RAD_DEATH_WH, HEX_REFLECT_WH, MIND2_TYPE, YAPSYT2_TYPE, YURI2_TYPE,
-    YURIPR2_TYPE,
+    HEX_CHAIN_WH, HEX_ORBITAL_WH, HEX_RAD_DEATH_WH, HEX_REFLECT_WH, MIND2_TYPE, YAPSYT2_TYPE,
+    YURI2_TYPE, YURIPR2_TYPE,
 };
 use crate::state::{self, HouseSlot, Side};
 use crate::{
@@ -65,11 +67,13 @@ const GRP_P12_TINT: i32 = 319;
 const GRP_P03_UNKILLABLE: i32 = 320;
 const GRP_SALVO_FAST: i32 = 321;
 const GRP_SALVO_RELOAD: i32 = 322;
-const GRP_PICK_FLASH: i32 = 400;
+pub(crate) const GRP_PICK_FLASH: i32 = 400;
 
 /// Bitmask for `ImmunityFlags` (appendix 7.2):
-/// 4 chrono, 5 EMP.
+/// 0 mind control, 1 radiation, 2 poison, 4 chrono, 5 EMP, 6 berserk.
 const IMMUNE_P05: i64 = (1 << 4) | (1 << 5);
+const IMMUNE_G14_BASE: i64 = (1 << 1) | (1 << 2) | (1 << 6);
+const IMMUNE_G14_HEAVY: i64 = 1 << 0;
 
 const SOVIET_HEAVY: &[&str] = &["HTNK", "APOC", "TTNK", "ZEP"];
 const SOVIET_SALVO: &[&str] = &["APOC", "ZEP"];
@@ -285,7 +289,9 @@ pub fn on_augment_picked(slot: &HouseSlot, aug_id: u8) {
             let _ = Action::add_money(house, 1200);
             slot.encore_pending.store(1, Relaxed);
         }
-        _ => {}
+        _ => {
+            effects_b2::on_augment_picked_b2(slot, aug_id, now);
+        }
     }
 
     // 2. Retro-apply passive modifiers + brief visual flash to all existing house objects.
@@ -323,8 +329,8 @@ pub fn on_augment_picked(slot: &HouseSlot, aug_id: u8) {
 
 /// Applies all passive modifiers implied by `mask` to `obj` of `cat`.
 /// Idempotent because every modifier uses its own exclusion group.
-pub fn apply_passive_modifiers(obj: Techno, cat: Category, mask: u64) {
-    if mask == 0 {
+pub fn apply_passive_modifiers(obj: Techno, cat: Category, mask: AugmentMask) {
+    if mask.is_empty() {
         return;
     }
     let is_building = cat == Category::Building;
@@ -400,15 +406,25 @@ pub fn apply_passive_modifiers(obj: Techno, cat: Category, mask: u64) {
                 GRP_G04_ARMOR,
             );
         }
+        // Unified immunity bitmask merge (`P05` Chrono/EMP + `G14` Radiation/Poison/Berserk + Heavy MindControl)
+        // so both augments compose cleanly in a single `GRP_IMMUNITY` override.
+        let mut extra_immune = 0i64;
         if has(mask, id::P05_CHRONO_VANGUARD) {
-            // Preserve existing native immunities (e.g. ImmuneToPsionics, ImmuneToRadiation)
-            // when adding Chrono & EMP immunity bits.
+            extra_immune |= IMMUNE_P05;
+        }
+        if has(mask, id::G14_COUNTER_PROTOCOL) {
+            extra_immune |= IMMUNE_G14_BASE;
+            if get(obj, Prop::Strength).unwrap_or(0) >= 450 {
+                extra_immune |= IMMUNE_G14_HEAVY;
+            }
+        }
+        if extra_immune != 0 {
             let base = get(obj, Prop::ImmunityFlags).unwrap_or(0);
             let _ = Modifier::new(
                 obj,
                 Prop::ImmunityFlags,
                 ModifierOp::Override,
-                (base | IMMUNE_P05) & 0x7F,
+                (base | extra_immune) & 0x7F,
                 -1,
                 0,
                 GRP_IMMUNITY,
@@ -585,6 +601,13 @@ pub fn apply_passive_modifiers(obj: Techno, cat: Category, mask: u64) {
             }
         }
     }
+
+    // Batch 2 passive modifiers.
+    if let Ok(owner) = obj.owner() {
+        if let Some(slot) = state::slot_of(owner) {
+            effects_b2::apply_passive_modifiers_b2(obj, cat, slot, mask);
+        }
+    }
 }
 
 // ------------------------------------------------------------ Event hooks
@@ -605,7 +628,7 @@ pub fn on_birth(event: BirthEvent) {
         if let Ok(house) = obj.owner() {
             if let Some(slot) = state::slot_of(house) {
                 let mask = slot.mask();
-                if mask != 0 {
+                if !mask.is_empty() {
                     if let Some(cat) = object_category(obj) {
                         apply_passive_modifiers(obj, cat, mask);
                     }
@@ -615,7 +638,7 @@ pub fn on_birth(event: BirthEvent) {
         return;
     }
 
-    on_object_entered_map(obj, event.producer());
+    on_object_entered_map(obj, event.producer(), false);
 }
 
 /// Polls recently queued in-limbo factory objects and finalizes them as soon as
@@ -623,7 +646,7 @@ pub fn on_birth(event: BirthEvent) {
 pub fn poll_limbo_births() {
     state::retain_limbo(|obj| match get(obj, Prop::OnMap) {
         Ok(1) => {
-            on_object_entered_map(obj, Techno(NO_HANDLE));
+            on_object_entered_map(obj, Techno(NO_HANDLE), true);
             false
         }
         Ok(_) => true,
@@ -631,7 +654,7 @@ pub fn poll_limbo_births() {
     });
 }
 
-fn on_object_entered_map(obj: Techno, producer: Techno) {
+fn on_object_entered_map(obj: Techno, producer: Techno, from_limbo: bool) {
     if BIRTH_DONE.get(obj) == Ok(1) {
         return;
     }
@@ -644,7 +667,7 @@ fn on_object_entered_map(obj: Techno, producer: Techno) {
         return;
     };
     let mask = slot.mask();
-    if mask == 0 {
+    if mask.is_empty() {
         return;
     }
     let Some(cat) = object_category(obj) else {
@@ -678,6 +701,9 @@ fn on_object_entered_map(obj: Techno, producer: Techno) {
     {
         spawn_g05_bonus_infantry(obj, producer, house, slot.side(), mask);
     }
+
+    // Batch 2 birth hooks: S13 power plant upgrade, S16 Bulk Order, P16 Quantum Clone.
+    effects_b2::on_object_entered_map_b2(obj, cat, slot, mask, producer, from_limbo);
 
     // P09: Upgrade newly trained/built Yuri mind-control units & towers into
     // overclocked variants (`YURI2`, `YURIPR2`, `MIND2`, `YAPSYT2`).
@@ -716,7 +742,7 @@ fn spawn_g05_bonus_infantry(
     producer: Techno,
     house: House,
     side: Side,
-    mask: u64,
+    mask: AugmentMask,
 ) {
     let Some(inf_ty) = faction_basic_infantry(side) else {
         return;
@@ -760,15 +786,36 @@ pub fn on_stock_mind_fire(event: FireEvent) {
     }
 }
 
-pub fn on_killed_vehicle(event: KilledEvent) {
-    handle_killed(event, true);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KillKind {
+    LandVehicle,
+    NavalVehicle,
+    PaidInfantry,
+    FreeOrSlaveInfantry,
+    Aircraft,
 }
 
-pub fn on_killed_other(event: KilledEvent) {
-    handle_killed(event, false);
+pub fn on_killed_land_vehicle(event: KilledEvent) {
+    handle_killed(event, KillKind::LandVehicle);
 }
 
-fn handle_killed(event: KilledEvent, victim_is_vehicle: bool) {
+pub fn on_killed_naval_vehicle(event: KilledEvent) {
+    handle_killed(event, KillKind::NavalVehicle);
+}
+
+pub fn on_killed_paid_infantry(event: KilledEvent) {
+    handle_killed(event, KillKind::PaidInfantry);
+}
+
+pub fn on_killed_free_infantry(event: KilledEvent) {
+    handle_killed(event, KillKind::FreeOrSlaveInfantry);
+}
+
+pub fn on_killed_aircraft(event: KilledEvent) {
+    handle_killed(event, KillKind::Aircraft);
+}
+
+fn handle_killed(event: KilledEvent, kind: KillKind) {
     let rec = event.0;
     let victim = event.victim();
     let victim_house = rec.house();
@@ -779,17 +826,31 @@ fn handle_killed(event: KilledEvent, victim_is_vehicle: bool) {
         (pos[1] / 256).clamp(1, 511) as u16,
     );
 
-    // Estimate victim cost: distinguish explicit 0-cost units (e.g. Slaves) from
-    // `Err(Gone)` lookups so free slaves never yield S08/G01/G11 rewards.
-    let victim_cost = match victim.type_ref().and_then(|ty| get(ty, Prop::Cost)) {
-        Ok(c) => c.max(0) as i32,
-        Err(_) => if victim_is_vehicle { 800 } else { 250 },
+    // Dead victims are usually already `Status::Gone` by the time `Event::KILLED`
+    // is delivered to `on_events`, so classify category / naval / slave from the
+    // bound dispatch key instead of calling `victim.type_ref()` on a gone handle.
+    let victim_is_vehicle = matches!(kind, KillKind::LandVehicle | KillKind::NavalVehicle);
+    let victim_is_naval = kind == KillKind::NavalVehicle;
+    let victim_is_paid_infantry = kind == KillKind::PaidInfantry;
+    let victim_is_slave =
+        kind == KillKind::FreeOrSlaveInfantry || is_free_slave_unit(victim);
+
+    let victim_cost = if victim_is_slave {
+        0
+    } else {
+        match victim.type_ref().and_then(|ty| get(ty, Prop::Cost)) {
+            Ok(c) => c.max(0) as i32,
+            Err(_) => match kind {
+                KillKind::LandVehicle | KillKind::NavalVehicle => 800,
+                KillKind::Aircraft => 1200,
+                KillKind::PaidInfantry => 250,
+                KillKind::FreeOrSlaveInfantry => 0,
+            },
+        }
     };
 
-    let victim_is_slave = is_free_slave_unit(victim);
     let victim_is_free = is_free_unit(victim) || victim_is_slave;
     state::clear_free_unit(victim);
-    let victim_is_naval = victim_is_vehicle && is_naval_vehicle(victim);
 
     // Victim-side augments: S08 (Salvage) and G02 (Rad Martyrdom).
     let victim_mask = state::house_mask(victim_house);
@@ -819,16 +880,28 @@ fn handle_killed(event: KilledEvent, victim_is_vehicle: bool) {
         }
     }
 
+    // Resolve killer house (if any) before Batch 2 kill hooks so G22 runs even on
+    // sourceless kills (radiation/superweapons) while G18 tracks killer-side progress.
+    let killer_house_opt = if killer.is_none() {
+        None
+    } else {
+        killer.owner().ok().filter(|&kh| kh != victim_house)
+    };
+    effects_b2::on_killed_b2(
+        victim_is_paid_infantry,
+        victim_house,
+        victim_mask,
+        victim_is_free,
+        victim_is_slave,
+        victim_cost,
+        cell,
+        killer_house_opt,
+    );
+
     // Killer-side augments: G01 (Blood Bounty), G11 (Veteran Cradle), P06 (Terror Drone), P12 (Kill Frenzy).
-    if killer.is_none() {
-        return;
-    }
-    let Ok(killer_house) = killer.owner() else {
+    let Some(killer_house) = killer_house_opt else {
         return;
     };
-    if killer_house == victim_house {
-        return;
-    }
     let killer_mask = state::house_mask(killer_house);
     if has(killer_mask, id::G01_BLOOD_BOUNTY) {
         if victim_cost > 0 && !victim_is_slave {
@@ -933,7 +1006,8 @@ pub fn on_take_damage_reflect(event: TakeDamageEvent) {
         return;
     }
     let reflect_id = lookup(NameKind::Warhead, HEX_REFLECT_WH).unwrap_or(-2);
-    if event.warhead() == reflect_id {
+    let chain_id = lookup(NameKind::Warhead, HEX_CHAIN_WH).unwrap_or(-3);
+    if event.warhead() == reflect_id || event.warhead() == chain_id {
         return;
     }
     if let Ok(wh) = TypeRef::warhead(HEX_REFLECT_WH) {
@@ -1058,20 +1132,48 @@ pub fn decide_take_damage(mut d: TakeDamageDecision) {
         return;
     };
     let victim_cat = object_category(victim);
+    let victim_mask = state::house_mask(victim_house);
+    let wh = d.warhead();
+    let is_sw = state::is_sw_warhead_id(wh);
+    let attacker = d.attacker();
+
+    // 0. Victim-side P18 (Micro Dodge): 25% dodge against non-superweapon attacks on non-buildings.
+    // Returning 0 short-circuits `object_health::commit` (Unaffected), skipping damage, execute,
+    // reflect, paralysis and chain lightning.
+    if victim_cat != Some(Category::Building)
+        && has(victim_mask, id::P18_MICRO_DODGE)
+        && !is_sw
+        && random(0, 99) < 25
+    {
+        let att_house = if !attacker.is_none() {
+            attacker.owner().unwrap_or(House(NO_HANDLE))
+        } else {
+            House(NO_HANDLE)
+        };
+        state::queue_miss_dodge(victim, victim_house, att_house);
+        d.set_result(0);
+        return;
+    }
+
+    // 0.5. Victim-side G14 (Counter Protocol): -50% damage from superweapon warheads.
+    if is_sw && has(victim_mask, id::G14_COUNTER_PROTOCOL) {
+        dmg = (dmg / 2).max(1);
+    }
+
     let victim_strength = get(victim, Prop::Strength).unwrap_or(0);
     let victim_hp = get(victim, Prop::Health).unwrap_or(0);
     let now = frame();
     let sw_until = SECOND_WIND_USED.get(victim).unwrap_or(0) as i32;
     let sw_active = state::second_wind_contains(victim) || (sw_until > 0 && now < sw_until);
 
-    // 1. Attacker-side damage augments (ignore self-damage and friendly fire).
+    // 1. Attacker-side damage augments (ignore self-damage, friendly fire, and P19 chain hits).
+    let chain_wh_id = lookup(NameKind::Warhead, HEX_CHAIN_WH).unwrap_or(-3);
     let mut collector_exec: Option<(House, Cell)> = None;
-    let attacker = d.attacker();
-    if !attacker.is_none() {
+    if !attacker.is_none() && wh != chain_wh_id {
         if let Ok(att_house) = attacker.owner() {
             if att_house != victim_house {
                 let att_mask = state::house_mask(att_house);
-                if att_mask != 0 {
+                if !att_mask.is_empty() {
                     // G10: Giant Slayer — infantry & light vehicles (<450 HP) deal +35% vs heavy units (>=450 HP).
                     if has(att_mask, id::G10_GIANT_SLAYER)
                         && victim_cat != Some(Category::Building)
@@ -1139,7 +1241,6 @@ pub fn decide_take_damage(mut d: TakeDamageDecision) {
     // 2. Victim-side P03 (Second Wind) for all mobile combat units (Infantry, Vehicle, Aircraft,
     // excluding suicide units) — 300-frame (5s @ 60 TPS / 20 game sec) unkillable fury with
     // 3600-frame (240 game sec / 60s @ 60 TPS) per-unit cooldown.
-    let victim_mask = state::house_mask(victim_house);
     let sw_eligible = matches!(
         victim_cat,
         Some(Category::Infantry | Category::Vehicle | Category::Aircraft)
@@ -1171,7 +1272,7 @@ pub fn decide_take_damage(mut d: TakeDamageDecision) {
     }
 }
 
-fn salvo_extra_shots(obj: Techno, cat: Category, mask: u64) -> u8 {
+fn salvo_extra_shots(obj: Techno, cat: Category, mask: AugmentMask) -> u8 {
     let mut extra = 0u8;
     if has(mask, id::P02_DOUBLE_SALVO)
         && cat == Category::Vehicle
@@ -1201,7 +1302,7 @@ pub fn on_fire_salvo(event: FireEvent) {
         return;
     };
     let mask = state::house_mask(house);
-    if mask == 0 {
+    if mask.is_empty() {
         return;
     }
     let Some(cat) = object_category(shooter) else {
@@ -1333,6 +1434,8 @@ pub fn flush_same_frame() {
             }
         }
     });
+
+    effects_b2::flush_same_frame_b2(now);
 }
 
 // ------------------------------------------------------------ Periodic ticks
@@ -1358,7 +1461,7 @@ pub fn tick_periodic(now: i32) {
     for slot in state::active_slots() {
         let house = slot.house();
         let mask = slot.mask();
-        if mask == 0 || get(house, Prop::IsDefeated) == Ok(1) {
+        if mask.is_empty() || get(house, Prop::IsDefeated) == Ok(1) {
             continue;
         }
 
@@ -1450,15 +1553,17 @@ pub fn tick_periodic(now: i32) {
             heal_soviet_heavy(house);
         }
     }
+
+    effects_b2::tick_periodic_b2(now);
 }
 
 // ------------------------------------------------------------ Helpers
 
-fn has(mask: u64, aug_id: u8) -> bool {
-    (mask & augment_bit(aug_id)) != 0
+fn has(mask: AugmentMask, aug_id: u8) -> bool {
+    mask.has(aug_id)
 }
 
-fn matches_any_type(obj: Techno, names: &[&str]) -> bool {
+pub(crate) fn matches_any_type(obj: Techno, names: &[&str]) -> bool {
     let Ok(obj_ty) = obj.type_ref() else {
         return false;
     };
@@ -1514,7 +1619,7 @@ fn sync_yuripr_build_limit(house: House) {
     let _ = Action::allow_type(house, yuripr_ty, !owns_prime);
 }
 
-fn preserve_unit_state(new_unit: Techno, rank: i64, hp: Option<i64>, facing: Option<i64>) {
+pub(crate) fn preserve_unit_state(new_unit: Techno, rank: i64, hp: Option<i64>, facing: Option<i64>) {
     if rank > 0 {
         let _ = set(new_unit, Prop::Rank, rank);
     }
@@ -1540,7 +1645,7 @@ fn house_owns_type(house: House, target_ty: TypeRef) -> bool {
 
 /// Replaces `YURI` -> `YURI2` or `YURIPR` -> `YURIPR2` in-place.
 /// Returns `true` if `obj` was consumed (replaced or refunded duplicate `YURIPR`).
-fn try_upgrade_yuri_unit(obj: Techno, house: House, mask: u64) -> bool {
+fn try_upgrade_yuri_unit(obj: Techno, house: House, mask: AugmentMask) -> bool {
     // Never touch in-limbo objects (e.g. currently under production in a factory).
     if get(obj, Prop::OnMap) != Ok(1) {
         return false;
@@ -1609,7 +1714,7 @@ fn try_upgrade_yuri_unit(obj: Techno, house: House, mask: u64) -> bool {
 
 /// Replaces stock `MIND` -> `MIND2` (6 safe pips, zero overload VFX at 1..6
 /// captives, native overload at 7+).
-fn try_upgrade_mastermind(obj: Techno, house: House, mask: u64) -> bool {
+fn try_upgrade_mastermind(obj: Techno, house: House, mask: AugmentMask) -> bool {
     // Never touch in-limbo factory products (removing them freezes sidebar production!).
     if get(obj, Prop::OnMap) != Ok(1) {
         return false;
@@ -1670,7 +1775,7 @@ fn try_upgrade_mastermind(obj: Techno, house: House, mask: u64) -> bool {
 }
 
 /// Replaces stock Psychic Tower `YAPSYT` -> `YAPSYT2` (doubled 6-target control).
-fn try_upgrade_psychic_tower(obj: Techno, house: House, mask: u64) -> bool {
+fn try_upgrade_psychic_tower(obj: Techno, house: House, mask: AugmentMask) -> bool {
     // Never touch in-limbo factory products or buildings still playing buildup.
     if get(obj, Prop::OnMap) != Ok(1) || get(obj, Prop::UnderConstruction).unwrap_or(0) != 0 {
         return false;
@@ -1725,7 +1830,7 @@ fn try_upgrade_psychic_tower(obj: Techno, house: House, mask: u64) -> bool {
     false
 }
 
-fn collect_owned_of_type(house: House, ty: TypeRef, out: &mut [i64; 32]) -> usize {
+pub(crate) fn collect_owned_of_type(house: House, ty: TypeRef, out: &mut [i64; 32]) -> usize {
     let mut count = 0usize;
     let mut after = 0;
     for _ in 0..4 {
@@ -1746,7 +1851,7 @@ fn collect_owned_of_type(house: House, ty: TypeRef, out: &mut [i64; 32]) -> usiz
     count
 }
 
-fn upgrade_existing_psychic_assets(house: House, mask: u64) {
+fn upgrade_existing_psychic_assets(house: House, mask: AugmentMask) {
     let mut buf = [NO_HANDLE; 32];
     for name in ["YURI", "YURIPR"] {
         if let Ok(ty) = TypeRef::techno_type(name) {
@@ -1799,7 +1904,7 @@ fn heal_soviet_heavy(house: House) {
     }
 }
 
-fn object_category(obj: Techno) -> Option<Category> {
+pub(crate) fn object_category(obj: Techno) -> Option<Category> {
     match get(obj, Prop::Category).ok()? {
         0 => Some(Category::Infantry),
         1 => Some(Category::Vehicle),
@@ -1809,16 +1914,16 @@ fn object_category(obj: Techno) -> Option<Category> {
     }
 }
 
-fn mark_free_unit(unit: Techno) {
+pub(crate) fn mark_free_unit(unit: Techno) {
     let _ = FREE_UNIT.set(unit, 1);
     state::record_free_unit(unit);
 }
 
-fn is_free_unit(unit: Techno) -> bool {
+pub(crate) fn is_free_unit(unit: Techno) -> bool {
     FREE_UNIT.get(unit) == Ok(1) || state::is_free_unit_cached(unit)
 }
 
-fn is_naval_vehicle(obj: Techno) -> bool {
+pub(crate) fn is_naval_vehicle(obj: Techno) -> bool {
     let Ok(ty_raw) = get(obj, Prop::Type) else {
         return false;
     };
@@ -1836,7 +1941,7 @@ fn is_naval_vehicle(obj: Techno) -> bool {
     false
 }
 
-fn is_trainable(obj: Techno) -> bool {
+pub(crate) fn is_trainable(obj: Techno) -> bool {
     // Mind-control Yuri infantry (`YURI`/`YURIPR` and overclocked clones) should not
     // receive promotion stars from S03 or bonus spawns.
     if matches_any_type(obj, &["YURI", YURI2_TYPE, "YURIPR", YURIPR2_TYPE]) {
@@ -1859,7 +1964,7 @@ fn is_trainable(obj: Techno) -> bool {
     true
 }
 
-fn is_free_slave_unit(obj: Techno) -> bool {
+pub(crate) fn is_free_slave_unit(obj: Techno) -> bool {
     if matches_any_type(obj, &["SLAV"]) {
         return true;
     }
@@ -1880,7 +1985,7 @@ fn is_free_slave_unit(obj: Techno) -> bool {
     false
 }
 
-fn has_deploys_into(obj: Techno) -> bool {
+pub(crate) fn has_deploys_into(obj: Techno) -> bool {
     let Ok(ty_raw) = get(obj, Prop::Type) else {
         return false;
     };
@@ -1898,7 +2003,7 @@ fn has_deploys_into(obj: Techno) -> bool {
     false
 }
 
-fn is_non_combat_utility_vehicle(obj: Techno) -> bool {
+pub(crate) fn is_non_combat_utility_vehicle(obj: Techno) -> bool {
     let Ok(ty_raw) = get(obj, Prop::Type) else {
         return false;
     };
@@ -2328,7 +2433,7 @@ fn spawn_chrono_vanguard(slot: &HouseSlot) {
     }
 }
 
-fn notify_spawn(slot: &HouseSlot, aug_id: u8, count: u8, cell: Cell) {
+pub(crate) fn notify_spawn(slot: &HouseSlot, aug_id: u8, count: u8, cell: Cell) {
     if !slot.is_human() || cell.is_none() {
         return;
     }
@@ -2573,7 +2678,7 @@ fn collect_spawn_anchors(house: House, prefer_frontline: bool, out: &mut [Cell; 
     count
 }
 
-fn spawn_unit_for_house(
+pub(crate) fn spawn_unit_for_house(
     house: House,
     kind: TypeRef,
     prefer_frontline: bool,
@@ -2631,7 +2736,7 @@ fn spawn_near_wide(center: Cell, kind: TypeRef, house: House) -> Option<(Techno,
 
 /// Compact local spawn around `center` (tries `r = 0..=max_r`, starting on the
 /// exact cell first — ideal for Drone Infection on wreckage and G05 beside factories).
-fn spawn_near_compact(center: Cell, kind: TypeRef, house: House, max_r: i32) -> Option<Techno> {
+pub(crate) fn spawn_near_compact(center: Cell, kind: TypeRef, house: House, max_r: i32) -> Option<Techno> {
     let cx = i32::from(center.x());
     let cy = i32::from(center.y());
     if cx >= 2 && cy >= 2 && cx <= 509 && cy <= 509 {
@@ -2699,7 +2804,7 @@ fn grant_super_weapon_any(house: House, names: &[&str]) {
     }
 }
 
-fn first_warhead(names: &[&str]) -> Option<TypeRef> {
+pub(crate) fn first_warhead(names: &[&str]) -> Option<TypeRef> {
     for &name in names {
         if let Ok(wh) = TypeRef::warhead(name) {
             return Some(wh);
@@ -2708,7 +2813,7 @@ fn first_warhead(names: &[&str]) -> Option<TypeRef> {
     None
 }
 
-fn first_anim(names: &[&str]) -> Option<i32> {
+pub(crate) fn first_anim(names: &[&str]) -> Option<i32> {
     for &name in names {
         if let Ok(id) = anim_id(name) {
             return Some(id);
@@ -2761,7 +2866,7 @@ fn faction_chrono_vanguard(side: Side) -> [Option<TypeRef>; 2] {
     }
 }
 
-fn first_techno(names: &[&str]) -> Option<TypeRef> {
+pub(crate) fn first_techno(names: &[&str]) -> Option<TypeRef> {
     for &name in names {
         if let Ok(ty) = TypeRef::techno_type(name) {
             return Some(ty);

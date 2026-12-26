@@ -1,4 +1,5 @@
 /target/
+/sim-tests/target/
 .DS_Store
 __pycache__/
 *.pyc

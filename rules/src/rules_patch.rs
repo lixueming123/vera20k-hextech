@@ -1,18 +1,14 @@
-//! Rules-stage INI setup (`on_rules`) for faction-exclusive mechanics:
-//! - Clones `YURI` -> `YURI2` and `YURIPR` -> `YURIPR2` with `Damage=2` mind
-//!   control weapons (and responsive ROF so the 2nd target can be captured
-//!   immediately without waiting through the retail 100-200 frame single-target
-//!   rearm delay), preserving all deploy/art keys (`Deployer`, `UndeployDelay`,
-//!   `Image=YURIX`, etc.) and adding `PipScale=MindControl`.
-//! - Clones `YAPSYT` -> `YAPSYT2` (Psychic Tower) with doubled mind-control
-//!   capacity (`Damage=6`) and responsive ROF.
-//! - Clones `MIND` -> `MIND2` (Mastermind) with `Damage=6`, `InfiniteMindControl=yes`
-//!   (6 safe pips, overload pip at 7+), and raises `[CombatDamage] OverloadCount`
-//!   to `6,9,13,50` / `OverloadDamage=0,50,100,500` so P09 Masterminds produce
-//!   zero overload damage, sparks, sound, or rocking at 1..6 captives and overload
-//!   natively at 7+ captives (while non-P09 stock `MIND` overloads at 4..6 via
-//!   lightweight runtime tracking in `effects.rs`).
+//! Rules-stage INI setup (`on_rules`) for Hextech Protocol v1.0:
+//! - `P09_PSYCHIC_OVERCLOCK`: clones `YURI` -> `YURI2`, `YURIPR` -> `YURIPR2`,
+//!   `YAPSYT` -> `YAPSYT2`, `MIND` -> `MIND2` with doubled mind-control capacity
+//!   and raises `[CombatDamage] OverloadCount` for clean 6-safe-captive `MIND2`.
+//! - `S13_OVERLOAD_GRID`: clones `GAPOWR` -> `GAPOWR2`, `NAPOWR` -> `NAPOWR2`,
+//!   `NANRCT` -> `NANRCT2`, `YAPOWR` -> `YAPOWR2` with 1.5x `Power` (and 1.5x
+//!   `ExtraPower` for Bio-Reactor) and appends all 4 to `[General] PrerequisitePower`.
+//! - Custom warheads: `HexReflectWH` (`G04`), `HexOrbitalWH` (`P04`),
+//!   `HexRadDeathWH` (`G02`), `HexChainWH` (`P19`).
 
+use hextech_data::Line;
 use vera20k_sdk::ini;
 use vera20k_sdk::prelude::*;
 
@@ -20,18 +16,23 @@ pub const YURI2_TYPE: &str = "YURI2";
 pub const YURIPR2_TYPE: &str = "YURIPR2";
 pub const MIND2_TYPE: &str = "MIND2";
 pub const YAPSYT2_TYPE: &str = "YAPSYT2";
-/// Dedicated reflection warhead for `G04_REACTIVE_ARMOR` so two reflective units
-/// never trigger an infinite damage-reflection loop.
-pub const HEX_REFLECT_WH: &str = "HexReflectWH";
-/// Dedicated precision anti-army orbital strike warhead for `P04_ORBITAL_STRIKE`
-/// (tight spread, minimal 15% building damage so it can never one-shot a base).
-pub const HEX_ORBITAL_WH: &str = "HexOrbitalWH";
-/// Dedicated enemy-only radiation martyrdom warhead for `G02_RAD_MARTYRDOM`
-/// (solid anti-infantry & anti-vehicle verses, never harms allies).
-pub const HEX_RAD_DEATH_WH: &str = "HexRadDeathWH";
 
-/// Fast ROF cap for doubled multi-target mind-control weapons so units can
-/// capture consecutive targets smoothly without sitting idle for 7-13 seconds.
+/// 1.5x Power Output clones for `S13_OVERLOAD_GRID`.
+pub const GAPOWR2_TYPE: &str = "GAPOWR2";
+pub const NAPOWR2_TYPE: &str = "NAPOWR2";
+pub const NANRCT2_TYPE: &str = "NANRCT2";
+pub const YAPOWR2_TYPE: &str = "YAPOWR2";
+
+/// Dedicated reflection warhead for `G04_REACTIVE_ARMOR`.
+pub const HEX_REFLECT_WH: &str = "HexReflectWH";
+/// Dedicated precision anti-army orbital strike warhead for `P04_ORBITAL_STRIKE`.
+pub const HEX_ORBITAL_WH: &str = "HexOrbitalWH";
+/// Dedicated enemy-only radiation martyrdom warhead for `G02_RAD_MARTYRDOM`.
+pub const HEX_RAD_DEATH_WH: &str = "HexRadDeathWH";
+/// Dedicated chain-lightning warhead for `P19_CHAIN_LIGHTNING` (skips crits/reflect/re-chain).
+pub const HEX_CHAIN_WH: &str = "HexChainWH";
+
+/// Fast ROF cap for doubled multi-target mind-control weapons.
 const FAST_MC_ROF_CAP: i64 = 15;
 
 const INFANTRY_KEYS: &[&str] = &[
@@ -219,6 +220,8 @@ const BUILDING_KEYS: &[&str] = &[
     "Category",
     "BuildCat",
     "Prerequisite",
+    "Primary",
+    "ElitePrimary",
     "Secondary",
     "EliteSecondary",
     "Strength",
@@ -229,9 +232,15 @@ const BUILDING_KEYS: &[&str] = &[
     "Soylent",
     "Points",
     "Power",
+    "ExtraPower",
     "Powered",
     "PoweredSpecial",
     "TogglePower",
+    "InfantryAbsorb",
+    "UnitAbsorb",
+    "Passengers",
+    "SizeLimit",
+    "OccupyPip",
     "BaseNormal",
     "Adjacent",
     "IsBaseDefense",
@@ -256,6 +265,8 @@ const BUILDING_KEYS: &[&str] = &[
     "CanC4",
     "LeaveRubble",
     "Explodes",
+    "DeathWeapon",
+    "DeathWeaponDamageModifier",
     "Trainable",
     "SelfHealing",
     "VeteranAbilities",
@@ -387,14 +398,100 @@ pub fn apply_rules_patches() {
         Some(FAST_MC_ROF_CAP),
     );
     patch_mastermind_overload_table();
+
+    // S13 Overload Grid: 1.5x Power clones + [General] PrerequisitePower registration.
+    let mut added_power = [false; 4];
+    let power_specs = [
+        ("GAPOWR", GAPOWR2_TYPE, "902"),
+        ("NAPOWR", NAPOWR2_TYPE, "903"),
+        ("NANRCT", NANRCT2_TYPE, "904"),
+        ("YAPOWR", YAPOWR2_TYPE, "905"),
+    ];
+    for (idx, &(src, dst, slot)) in power_specs.iter().enumerate() {
+        added_power[idx] = clone_power_plant(src, dst, slot);
+    }
+    append_prerequisite_power(&power_specs, &added_power);
+
     register_reflect_warhead();
     register_orbital_warhead();
     register_rad_death_warhead();
+    register_chain_warhead();
+}
+
+fn clone_power_plant(src: &str, dst: &str, list_slot: &str) -> bool {
+    let mut p_buf = [0u8; 32];
+    let Ok(power_str) = Rules::get(src, "Power", &mut p_buf) else {
+        return false;
+    };
+    let Some(base_power) = ini::int(power_str) else {
+        return false;
+    };
+    if base_power <= 0 {
+        return false;
+    }
+
+    let _ = Rules::set("BuildingTypes", list_slot, dst);
+
+    let mut val_buf = [0u8; 160];
+    for &key in BUILDING_KEYS {
+        if let Ok(val) = Rules::get(src, key, &mut val_buf) {
+            let trimmed = val.trim_ascii();
+            if !trimmed.is_empty() {
+                let _ = Rules::set(dst, key, trimmed);
+            }
+        }
+    }
+
+    let mut img_buf = [0u8; 64];
+    let image = Rules::get(src, "Image", &mut img_buf)
+        .ok()
+        .map(str::trim_ascii)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(src);
+    let _ = Rules::set(dst, "Image", image);
+    let _ = Rules::set(dst, "TechLevel", "-1");
+
+    // 1.5x base power output.
+    let boosted = ((base_power * 3 + 1) / 2).max(1) as u32;
+    let mut num_buf = [0u8; 16];
+    let _ = Rules::set(dst, "Power", format_u32(boosted, &mut num_buf));
+
+    // Also scale Bio-Reactor's `ExtraPower=` per absorbed infantry by 1.5x (100 -> 150).
+    let mut ep_buf = [0u8; 32];
+    if let Ok(ep_str) = Rules::get(src, "ExtraPower", &mut ep_buf) {
+        if let Some(ep) = ini::int(ep_str) {
+            if ep > 0 {
+                let boosted_ep = ((ep * 3 + 1) / 2).max(1) as u32;
+                let mut ep_out = [0u8; 16];
+                let _ = Rules::set(dst, "ExtraPower", format_u32(boosted_ep, &mut ep_out));
+            }
+        }
+    }
+    true
+}
+
+fn append_prerequisite_power(specs: &[(&str, &str, &str); 4], added: &[bool; 4]) {
+    let mut existing_buf = [0u8; 256];
+    let existing = Rules::get("General", "PrerequisitePower", &mut existing_buf)
+        .ok()
+        .map(str::trim_ascii)
+        .unwrap_or("GAPOWR,NAPOWR,YAPOWR");
+    let mut line = Line::<384>::new();
+    line.text(existing);
+    for (idx, &(_, dst, _)) in specs.iter().enumerate() {
+        if !added[idx] {
+            continue;
+        }
+        if !line.as_str().is_empty() {
+            line.text(",");
+        }
+        line.text(dst);
+    }
+    let _ = Rules::set("General", "PrerequisitePower", line.as_str());
 }
 
 fn register_rad_death_warhead() {
     let _ = Rules::set("Warheads", "903", HEX_RAD_DEATH_WH);
-    // Strong vs infantry and vehicles, modest vs buildings; applied only to enemies in code.
     let _ = Rules::set(
         HEX_RAD_DEATH_WH,
         "Verses",
@@ -417,8 +514,6 @@ fn register_reflect_warhead() {
 
 fn register_orbital_warhead() {
     let _ = Rules::set("Warheads", "902", HEX_ORBITAL_WH);
-    // none, flak, plate, light, medium, heavy, wood, steel, concrete, special_1, special_2
-    // Full anti-army power, only 15% against buildings (never snipes ConYards).
     let _ = Rules::set(
         HEX_ORBITAL_WH,
         "Verses",
@@ -432,6 +527,20 @@ fn register_orbital_warhead() {
     let _ = Rules::set(HEX_ORBITAL_WH, "Bright", "yes");
     let _ = Rules::set(HEX_ORBITAL_WH, "Sparky", "yes");
     let _ = Rules::set(HEX_ORBITAL_WH, "AnimList", "EXPLOLB,TWLT070,S_BANG48");
+}
+
+fn register_chain_warhead() {
+    let _ = Rules::set("Warheads", "904", HEX_CHAIN_WH);
+    // 100% vs mobile units (damage already pre-scaled to 50%/25%), 50% vs buildings.
+    let _ = Rules::set(
+        HEX_CHAIN_WH,
+        "Verses",
+        "100%,100%,100%,100%,100%,100%,50%,50%,50%,100%,100%",
+    );
+    let _ = Rules::set(HEX_CHAIN_WH, "CellSpread", "0");
+    let _ = Rules::set(HEX_CHAIN_WH, "AffectsAllies", "no");
+    let _ = Rules::set(HEX_CHAIN_WH, "Sparky", "yes");
+    let _ = Rules::set(HEX_CHAIN_WH, "Bright", "yes");
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -455,10 +564,8 @@ fn clone_mind_control_techno(
         return;
     }
 
-    // Register cloned type in its type registry ([InfantryTypes] / [VehicleTypes] / [BuildingTypes]).
     let _ = Rules::set(registry_section, list_slot, dst);
 
-    // Copy base keys from src -> dst.
     let mut val_buf = [0u8; 160];
     for &key in keys {
         if let Ok(val) = Rules::get(src, key, &mut val_buf) {
@@ -469,8 +576,6 @@ fn clone_mind_control_techno(
         }
     }
 
-    // Preserve the original unit's explicit `Image=` (e.g. `[YURIPR] Image=YURIX`)
-    // and only fall back to `src` when `src` omits `Image=`.
     let mut img_buf = [0u8; 64];
     let image = Rules::get(src, "Image", &mut img_buf)
         .ok()
@@ -479,14 +584,11 @@ fn clone_mind_control_techno(
         .unwrap_or(src);
     let _ = Rules::set(dst, "Image", image);
     let _ = Rules::set(dst, "TechLevel", "-1");
-    // Show live mind-control pips on every overclocked controller.
     let _ = Rules::set(dst, "PipScale", "MindControl");
 
-    // Clone Primary mind-control weapon with upgraded capacity (`Damage=`).
     clone_weapon_mc(src_primary, dst_primary, target_damage, rof_cap);
     let _ = Rules::set(dst, "Primary", dst_primary);
 
-    // Clone ElitePrimary if the unit defines one.
     let mut elite_buf = [0u8; 64];
     if let Ok(src_elite) = Rules::get(src, "ElitePrimary", &mut elite_buf) {
         let src_elite = src_elite.trim_ascii();
@@ -507,13 +609,10 @@ fn clone_weapon_mc(src_weapon: &str, dst_weapon: &str, target_damage: i64, rof_c
             }
         }
     }
-    // In Yuri's Revenge, MindControl weapon `Damage=` is the CaptureManager link cap.
     let mut dmg_buf = [0u8; 16];
     let dmg_str = format_u32(target_damage.max(1) as u32, &mut dmg_buf);
     let _ = Rules::set(dst_weapon, "Damage", dmg_str);
 
-    // Cap ROF if requested so multi-target controllers (Yuri, Yuri Prime, Psychic Tower)
-    // don't stall for 7-13s between consecutive captures.
     if let Some(cap) = rof_cap {
         let mut rof_buf = [0u8; 32];
         let should_cap = Rules::get(src_weapon, "ROF", &mut rof_buf)
@@ -550,10 +649,6 @@ fn patch_mastermind_overload_table() {
         .map(|v| v.trim_ascii().starts_with("3,6"))
         .unwrap_or(false);
     if is_stock {
-        // 0..6 captives -> 0 damage (and zero sparks/sound/rocking/pip for P09 MIND2).
-        // 7..9 captives -> 50 damage every 60 frames (native overload starts at 7th!).
-        // 10..13        -> 100 damage; 14+ -> 500 damage.
-        // Non-P09 stock `MIND` overloads at 4..6 captives via runtime tracking in `effects.rs`.
         let _ = Rules::set("CombatDamage", "OverloadCount", "6,9,13,50");
         let _ = Rules::set("CombatDamage", "OverloadDamage", "0,50,100,500");
         let _ = Rules::set("CombatDamage", "OverloadFrames", "30,60,60,60");

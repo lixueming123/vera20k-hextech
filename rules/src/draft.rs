@@ -1,20 +1,22 @@
-//! Augment draft scheduler: tier plan roll, weighted 3-card offers, LoL-style
-//! per-card independent rerolls, bonus 4th-round encore, human pick validation,
-//! timeout fallback and AI auto-picking.
+//! Augment draft scheduler v1.0: tier plan roll, weighted 3-card offers,
+//! conditional eligibility (`G19`), bitwise pairwise mutual exclusion (`excl_mask`),
+//! `G17` Alchemy Transmute dual-bit rolling, dynamic AI weights (`G14`/`G16`),
+//! per-card independent rerolls, bonus 4th-round encore, and timeout fallback.
 
 use core::sync::atomic::Ordering::Relaxed;
 
 use hextech_data::{
-    AUGMENTS, BASE_ROUNDS, DICE_MANIAC_BONUS_REROLLS, FREE_REROLLS_PER_SLOT, Faction, Line,
-    MAX_ROUNDS, PICK_WINDOW_FRAMES, ROUND_FRAMES, Tier, augment_bit, by_id, id, pack_offer,
-    pack_rerolls, pack_tier_plan, tier_name, unpack_offer, unpack_rerolls,
+    AUGMENTS, AugmentDef, AugmentMask, BASE_ROUNDS, DICE_MANIAC_BONUS_REROLLS,
+    FREE_REROLLS_PER_SLOT, Faction, Line, MAX_ROUNDS, PICK_WINDOW_FRAMES, ROUND_FRAMES, Tier,
+    by_id, id, pack_offer, pack_rerolls, pack_tier_plan, tier_name, unpack_offer, unpack_rerolls,
 };
 use vera20k_sdk::get;
 use vera20k_sdk::prelude::*;
 
+use crate::state::{self, HouseSlot, Side};
 use crate::{
     HEX_OFFER, HEX_PICKED, HEX_REROLLED, OFFER_CARDS, OFFER_DEADLINE, OFFER_ROUND, PICKED, REROLLS,
-    ROUND, TIER_PLAN, effects, state,
+    ROUND, TIER_PLAN, effects,
 };
 
 /// Rolls the 3-round tier plan once at scenario start:
@@ -41,7 +43,7 @@ pub fn roll_tier_plan() {
     let _ = TIER_PLAN.set(packed);
 
     let mut line = Line::<160>::new();
-    line.text("【海克斯协议】本局三轮品质：")
+    line.text("【海克斯协议 v1.0】本局三轮品质：")
         .text(tier_name(plan[0]))
         .text(" → ")
         .text(tier_name(plan[1]))
@@ -90,7 +92,7 @@ pub fn tick_draft(now: i32) {
             if due > 0 && now >= due {
                 slot.ai_pick_frame.store(0, Relaxed);
                 let (cards, _) = unpack_offer(OFFER_CARDS.get(house).unwrap_or(0));
-                let best_slot = pick_best_for_ai(cards);
+                let best_slot = pick_best_for_ai(cards, slot);
                 commit_pick(house, pending_round as u8, best_slot, true);
             }
         } else {
@@ -102,8 +104,8 @@ pub fn tick_draft(now: i32) {
     }
 }
 
-fn per_slot_rerolls_for(mask: u64) -> [u8; 3] {
-    let base = if (mask & augment_bit(id::S10_DICE_MANIAC)) != 0 {
+fn per_slot_rerolls_for(mask: AugmentMask) -> [u8; 3] {
+    let base = if mask.has(id::S10_DICE_MANIAC) {
         FREE_REROLLS_PER_SLOT + DICE_MANIAC_BONUS_REROLLS
     } else {
         FREE_REROLLS_PER_SLOT
@@ -111,21 +113,14 @@ fn per_slot_rerolls_for(mask: u64) -> [u8; 3] {
     [base, base, base]
 }
 
-fn open_offer_for_slot(slot: &state::HouseSlot, round_num: u8, tier: Tier, now: i32) {
+fn open_offer_for_slot(slot: &HouseSlot, round_num: u8, tier: Tier, now: i32) {
     let house = slot.house();
     let deadline = now + PICK_WINDOW_FRAMES;
-    // If a previous round somehow remained open, force-pick slot 0 first.
     let prev = OFFER_ROUND.get(house).unwrap_or(0);
     if prev > 0 {
         commit_pick(house, prev as u8, 0, true);
     }
-    let cards = roll_three_cards(
-        tier,
-        slot.side().to_faction(),
-        slot.mask(),
-        !slot.is_human(),
-        [0, 0, 0],
-    );
+    let cards = roll_three_cards(tier, slot, !slot.is_human(), [0, 0, 0]);
     let packed = pack_offer(cards, tier);
     let _ = OFFER_CARDS.set(house, packed);
     let _ = OFFER_DEADLINE.set(house, i64::from(deadline));
@@ -136,7 +131,6 @@ fn open_offer_for_slot(slot: &state::HouseSlot, round_num: u8, tier: Tier, now: 
         let payload = [round_num, tier as u8, cards[0], cards[1], cards[2]];
         let _ = HEX_OFFER.send(house, &payload);
     } else {
-        // Deterministic 1..2 second delay so AI choices look natural.
         slot.ai_pick_frame.store(now + random(15, 35), Relaxed);
     }
 }
@@ -175,8 +169,7 @@ pub fn handle_pick_msg(sender: House, round_num: u8, slot_idx: u8) {
     commit_pick(sender, round_num, slot_idx as usize, false);
 }
 
-/// Validates and applies a player's `OP_REROLL` message for a single card slot
-/// (`slot_idx` in `0..3`, LoL ARAM Mayhem style).
+/// Validates and applies a player's `OP_REROLL` message for a single card slot.
 pub fn handle_reroll_msg(sender: House, round_num: u8, slot_idx: u8) {
     if slot_idx >= 3 || round_num == 0 || (round_num as usize) > MAX_ROUNDS {
         return;
@@ -198,33 +191,23 @@ pub fn handle_reroll_msg(sender: House, round_num: u8, slot_idx: u8) {
     let (mut cards, tier_opt) = unpack_offer(OFFER_CARDS.get(sender).unwrap_or(0));
     let tier = tier_opt.unwrap_or_else(|| state::round_tier(round_num));
 
-    let excluded_groups = excluded_groups_of(slot.mask());
-    // Never duplicate the other two currently shown cards, and prefer not rolling the same card.
+    let excluded_bits = excluded_bits_of(slot.mask());
     let mut taken_mask = slot.mask();
     for (i, &cid) in cards.iter().enumerate() {
         if i != s && cid != 0 {
-            taken_mask |= augment_bit(cid);
+            taken_mask = taken_mask.with(cid);
         }
     }
     let old_card = cards[s];
     let replacement = weighted_pick(
         tier,
-        slot.side().to_faction(),
+        slot,
         taken_mask,
-        excluded_groups,
+        excluded_bits,
         false,
         [old_card, 0, 0],
     )
-    .or_else(|| {
-        weighted_pick(
-            tier,
-            slot.side().to_faction(),
-            taken_mask,
-            excluded_groups,
-            false,
-            [0, 0, 0],
-        )
-    });
+    .or_else(|| weighted_pick(tier, slot, taken_mask, excluded_bits, false, [0, 0, 0]));
 
     if let Some(new_id) = replacement {
         cards[s] = new_id;
@@ -245,20 +228,49 @@ pub fn handle_reroll_msg(sender: House, round_num: u8, slot_idx: u8) {
     let _ = HEX_REROLLED.send(sender, &payload);
 }
 
+/// Resolves `G17_ALCHEMY_TRANSMUTE` into a random available Prismatic augment.
+/// Sets BOTH `G17` and the rolled Prismatic in `owned_mask` so `G17` can never
+/// appear again in subsequent Gold rounds or Round 4.
+fn resolve_alchemy_transmute(slot: &HouseSlot) -> (u8, bool) {
+    slot.add_mask_bit(id::G17_ALCHEMY_TRANSMUTE);
+    let owned = slot.mask();
+    let excluded = excluded_bits_of(owned);
+    if let Some(rolled) = weighted_pick(
+        Tier::Prismatic,
+        slot,
+        owned,
+        excluded,
+        !slot.is_human(),
+        [0, 0, 0],
+    ) {
+        (rolled, true)
+    } else {
+        // Pool exhausted fallback: $2500 compensation.
+        let _ = Action::add_money(slot.house(), 2500);
+        (id::G17_ALCHEMY_TRANSMUTE, false)
+    }
+}
+
 fn commit_pick(house: House, round_num: u8, slot_idx: usize, auto_picked: bool) {
     let Some(slot) = state::slot_of(house) else {
         return;
     };
     let (cards, _) = unpack_offer(OFFER_CARDS.get(house).unwrap_or(0));
-    let aug_id = cards.get(slot_idx).copied().unwrap_or(0);
-    // Clear the pending offer immediately to prevent any duplicate pick.
+    let picked_id = cards.get(slot_idx).copied().unwrap_or(0);
     let _ = OFFER_ROUND.set(house, 0);
     let _ = OFFER_CARDS.set(house, 0);
     let _ = OFFER_DEADLINE.set(house, 0);
     let _ = REROLLS.set(house, 0);
-    if aug_id == 0 {
+    if picked_id == 0 {
         return;
     }
+
+    let (aug_id, transmuted) = if picked_id == id::G17_ALCHEMY_TRANSMUTE {
+        resolve_alchemy_transmute(slot)
+    } else {
+        (picked_id, false)
+    };
+
     let preferred = (round_num.saturating_sub(1) as usize).min(MAX_ROUNDS - 1);
     let existing = slot.picked();
     let round_idx = if existing[preferred] == 0 {
@@ -285,10 +297,12 @@ fn commit_pick(house: House, round_num: u8, slot_idx: usize, auto_picked: bool) 
             line.text("电脑");
         }
         line.text("#")
-            .num(i64::from(slot.house_index.load(Relaxed) + 1))
-            .text(" 选择了【")
-            .text(def.name)
-            .text("】");
+            .num(i64::from(slot.house_index.load(Relaxed) + 1));
+        if transmuted {
+            line.text(" 炼金转化获得了【").text(def.name).text("】");
+        } else {
+            line.text(" 选择了【").text(def.name).text("】");
+        }
         if auto_picked && slot.is_human() {
             line.text("（超时自动选择）");
         }
@@ -296,18 +310,18 @@ fn commit_pick(house: House, round_num: u8, slot_idx: usize, auto_picked: bool) 
     }
 }
 
-/// Single-player debug/sandbox helper: grants `aug_id` immediately to the house
-/// at `target_house_idx`. Refused in any multiplayer match (`human_count != 1`).
-pub fn handle_debug_grant(sender: House, target_house_idx: u8, aug_id: u8) {
+/// Single-player debug/sandbox helper: grants `aug_id` immediately to `target_house_idx`.
+/// Refused in multiplayer (`human_count != 1`).
+pub fn handle_debug_grant(sender: House, target_house_idx: u8, requested_id: u8) {
     if !state::is_single_player() {
         return;
     }
     if !state::slot_of(sender).is_some_and(|s| s.is_human()) {
         return;
     }
-    let Some(def) = by_id(aug_id) else {
+    if by_id(requested_id).is_none() {
         return;
-    };
+    }
     let Some(target) = state::slot_by_house_index(target_house_idx) else {
         return;
     };
@@ -315,9 +329,18 @@ pub fn handle_debug_grant(sender: House, target_house_idx: u8, aug_id: u8) {
     if get(target_house, Prop::IsDefeated) == Ok(1) {
         return;
     }
-    if (target.mask() & augment_bit(aug_id)) != 0 {
+    if target.mask().has(requested_id) {
         return;
     }
+
+    let (aug_id, transmuted) = if requested_id == id::G17_ALCHEMY_TRANSMUTE {
+        resolve_alchemy_transmute(target)
+    } else {
+        (requested_id, false)
+    };
+    let Some(def) = by_id(aug_id) else {
+        return;
+    };
 
     let existing = target.picked();
     let slot_idx = existing
@@ -340,15 +363,16 @@ pub fn handle_debug_grant(sender: House, target_house_idx: u8, aug_id: u8) {
     } else {
         line.text("电脑#");
     }
-    line.num(i64::from(target.house_index.load(Relaxed) + 1))
-        .text(" 注入【")
-        .text(def.name)
-        .text("】");
+    line.num(i64::from(target.house_index.load(Relaxed) + 1));
+    if transmuted {
+        line.text(" 炼金转化注入【").text(def.name).text("】");
+    } else {
+        line.text(" 注入【").text(def.name).text("】");
+    }
     log(line.as_str());
 }
 
-/// Single-player debug/sandbox helper: opens a 3-card draft offer immediately
-/// for the local human player (`tier_override`: 0 = next planned tier, 1..=3 = Silver/Gold/Prismatic).
+/// Single-player debug/sandbox helper: opens a 3-card draft offer immediately.
 pub fn handle_debug_trigger_round(sender: House, tier_override: u8) {
     if !state::is_single_player() {
         return;
@@ -366,11 +390,64 @@ pub fn handle_debug_trigger_round(sender: House, tier_override: u8) {
     open_offer_for_slot(slot, round_num, tier, frame());
 }
 
-fn pick_best_for_ai(cards: [u8; 3]) -> usize {
+/// Conditional card eligibility check (`G19_NAVAL_SUPREMACY` requires an owned shipyard).
+fn eligible(def: &AugmentDef, slot: &HouseSlot) -> bool {
+    match def.id {
+        id::G19_NAVAL_SUPREMACY => effects::house_owns_shipyard(slot.house()),
+        _ => true,
+    }
+}
+
+/// Dynamic draft weight supporting context-aware AI choices for `G14` and `G16`.
+fn effective_weight(def: &AugmentDef, slot: &HouseSlot, for_ai: bool) -> u16 {
+    if !for_ai {
+        return def.weight;
+    }
+    match def.id {
+        id::G14_COUNTER_PROTOCOL => {
+            if slot.side() == Side::Yuri {
+                50
+            } else if has_living_yuri_enemy(slot.house()) {
+                125
+            } else {
+                85
+            }
+        }
+        id::G16_LAST_STAND => {
+            if effects::is_house_behind_assets(slot) {
+                140
+            } else {
+                20
+            }
+        }
+        _ => def.ai_weight,
+    }
+}
+
+fn has_living_yuri_enemy(house: House) -> bool {
+    for other in state::active_slots() {
+        let oh = other.house();
+        if oh == house || other.side() != Side::Yuri || get(oh, Prop::IsDefeated) == Ok(1) {
+            continue;
+        }
+        if Find::houses()
+            .seen_by(house)
+            .where_prop(Prop::Relation, Op::Eq, Relation::Enemy as i64)
+            .where_prop(Prop::Index, Op::Eq, i64::from(other.house_index.load(Relaxed)))
+            .first()
+            != NO_HANDLE
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn pick_best_for_ai(cards: [u8; 3], slot: &HouseSlot) -> usize {
     let mut best_slot = 0usize;
     let mut best_score = 0u32;
     for (idx, &cid) in cards.iter().enumerate() {
-        let w = by_id(cid).map_or(1, |d| u32::from(d.ai_weight));
+        let w = by_id(cid).map_or(1, |d| u32::from(effective_weight(d, slot, true)));
         let score = w.saturating_mul(10) + (random(0, 99) as u32);
         if score > best_score {
             best_score = score;
@@ -380,37 +457,31 @@ fn pick_best_for_ai(cards: [u8; 3]) -> usize {
     best_slot
 }
 
-fn excluded_groups_of(owned_mask: u64) -> u32 {
-    let mut excluded_groups = 0u32;
+/// Bitwise union of `excl_mask` across all augments currently owned by the house.
+fn excluded_bits_of(owned_mask: AugmentMask) -> u16 {
+    let mut bits = 0u16;
     for def in &AUGMENTS {
-        if (owned_mask & augment_bit(def.id)) != 0 && def.excl_group != 0 {
-            excluded_groups |= 1u32 << def.excl_group;
+        if owned_mask.has(def.id) {
+            bits |= def.excl_mask;
         }
     }
-    excluded_groups
+    bits
 }
 
-/// Rolls 3 distinct augments of `tier` matching `faction`, avoiding already-picked
-/// cards, exclusivity-group conflicts, and (when possible) `avoid` cards.
-fn roll_three_cards(
-    tier: Tier,
-    faction: Faction,
-    owned_mask: u64,
-    for_ai: bool,
-    avoid: [u8; 3],
-) -> [u8; 3] {
-    let excluded_groups = excluded_groups_of(owned_mask);
+/// Rolls 3 distinct augments of `tier` matching `slot`'s faction & eligibility,
+/// avoiding already-picked cards, bitwise exclusion conflicts, and (when possible) `avoid`.
+fn roll_three_cards(tier: Tier, slot: &HouseSlot, for_ai: bool, avoid: [u8; 3]) -> [u8; 3] {
+    let owned_mask = slot.mask();
+    let excluded_bits = excluded_bits_of(owned_mask);
 
     let mut result = [0u8; 3];
     let mut chosen_mask = owned_mask;
-    for slot in &mut result {
-        let pick = weighted_pick(tier, faction, chosen_mask, excluded_groups, for_ai, avoid)
-            .or_else(|| {
-                weighted_pick(tier, faction, chosen_mask, excluded_groups, for_ai, [0, 0, 0])
-            });
-        if let Some(id) = pick {
-            *slot = id;
-            chosen_mask |= augment_bit(id);
+    for card in &mut result {
+        let pick = weighted_pick(tier, slot, chosen_mask, excluded_bits, for_ai, avoid)
+            .or_else(|| weighted_pick(tier, slot, chosen_mask, excluded_bits, for_ai, [0, 0, 0]));
+        if let Some(aug_id) = pick {
+            *card = aug_id;
+            chosen_mask = chosen_mask.with(aug_id);
         }
     }
     result
@@ -418,12 +489,13 @@ fn roll_three_cards(
 
 fn weighted_pick(
     tier: Tier,
-    faction: Faction,
-    chosen_mask: u64,
-    excluded_groups: u32,
+    slot: &HouseSlot,
+    chosen_mask: AugmentMask,
+    excluded_bits: u16,
     for_ai: bool,
     avoid: [u8; 3],
 ) -> Option<u8> {
+    let faction = slot.side().to_faction();
     let mut total: i32 = 0;
     for def in &AUGMENTS {
         if def.tier != tier {
@@ -432,17 +504,19 @@ fn weighted_pick(
         if def.faction != Faction::Any && def.faction != faction {
             continue;
         }
-        if (chosen_mask & augment_bit(def.id)) != 0 {
+        if chosen_mask.has(def.id) {
             continue;
         }
-        if def.excl_group != 0 && (excluded_groups & (1u32 << def.excl_group)) != 0 {
+        if (def.excl_mask & excluded_bits) != 0 {
             continue;
         }
         if def.id == avoid[0] || def.id == avoid[1] || def.id == avoid[2] {
             continue;
         }
-        let w = if for_ai { def.ai_weight } else { def.weight };
-        total += i32::from(w);
+        if !eligible(def, slot) {
+            continue;
+        }
+        total += i32::from(effective_weight(def, slot, for_ai));
     }
     if total <= 0 {
         return None;
@@ -455,16 +529,19 @@ fn weighted_pick(
         if def.faction != Faction::Any && def.faction != faction {
             continue;
         }
-        if (chosen_mask & augment_bit(def.id)) != 0 {
+        if chosen_mask.has(def.id) {
             continue;
         }
-        if def.excl_group != 0 && (excluded_groups & (1u32 << def.excl_group)) != 0 {
+        if (def.excl_mask & excluded_bits) != 0 {
             continue;
         }
         if def.id == avoid[0] || def.id == avoid[1] || def.id == avoid[2] {
             continue;
         }
-        let w = i32::from(if for_ai { def.ai_weight } else { def.weight });
+        if !eligible(def, slot) {
+            continue;
+        }
+        let w = i32::from(effective_weight(def, slot, for_ai));
         if w <= 0 {
             continue;
         }

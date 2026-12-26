@@ -1,0 +1,496 @@
+//! Real-engine integration tests for all 22 Prismatic augments (`P01`–`P22`),
+//! plus `P05`+`G14` immunity composition and pairwise mutual exclusion checks.
+
+use hextech_data::{Tier, id, unpack_offer};
+use vera20k_sim::sim::ext_state::modifiers::Stat;
+use vera20k_skirmish_launch::skirmish_launch::LaunchCountry;
+
+use crate::harness::{MAP_LAND, assert_approx, load_match};
+
+#[test]
+fn p01_glass_cannon_and_p02_double_salvo() {
+    let mut m = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, 301);
+    let cells = m.find_free_land_cells(m.base_cell(m.human), 6);
+    let tank = m.spawn("MTNK", m.human, cells[0]);
+    let v3 = m.spawn("V3", m.human, cells[1]);
+    m.tick();
+
+    m.grant_human(id::P01_GLASS_CANNON);
+    assert_approx(m.stat_f64(tank, Stat::Firepower), 1.75, 0.02, "P01 firepower +75%");
+    assert_approx(m.stat_f64(tank, Stat::Rof), 0.80, 0.02, "P01 ROF x0.80");
+    assert_approx(m.stat_f64(tank, Stat::Armor), 0.69, 0.02, "P01 armor x0.69");
+
+    // P02 applies fast salvo base ROF (~0.16 * 0.80 = 0.128) to MTNK, but skips spawner V3!
+    m.grant_human(id::P02_DOUBLE_SALVO);
+    assert!(
+        m.stat_f64(tank, Stat::Rof) < 0.20,
+        "P02 equips rapid double-tap salvo on MTNK (rof={:.3})",
+        m.stat_f64(tank, Stat::Rof)
+    );
+    assert_approx(
+        m.stat_f64(v3, Stat::Rof),
+        0.80,
+        0.02,
+        "P02 skips excluded spawner V3",
+    );
+}
+
+#[test]
+fn p03_second_wind_and_p07_berserker_blood() {
+    let mut m = load_match(LaunchCountry::Russia, LaunchCountry::America, MAP_LAND, 302);
+    let cells = m.find_free_land_cells(m.base_cell(m.human), 6);
+    let tank = m.spawn("HTNK", m.human, cells[0]);
+    let enemy = m.spawn("MTNK", m.enemy, cells[1]);
+    let dtruck = m.spawn("DTRUCK", m.human, cells[2]);
+    m.tick();
+
+    m.grant_human(id::P03_SECOND_WIND);
+    m.grant_human(id::P07_BERSERKER_BLOOD);
+
+    // Wound tank below 50% HP -> P07 Berserker Blood activates!
+    m.deal_damage(tank, 260, Some(enemy), "AP");
+    m.tick_n(3);
+    assert_approx(m.stat_f64(tank, Stat::Firepower), 1.60, 0.02, "P07 firepower +60%");
+    assert_approx(m.stat_f64(tank, Stat::Speed), 1.30, 0.02, "P07 speed +30%");
+
+    // Heal back to full -> P07 cleanly strips berserk buff on next 15-frame tick!
+    m.set_health(tank, 400);
+    m.tick_n(18);
+    assert_approx(m.stat_f64(tank, Stat::Firepower), 1.00, 0.02, "P07 clears above 50% HP");
+
+    // Lethal hit on HTNK -> P03 Second Wind saves it at >=1 HP with Unkillable + speed/ROF surge!
+    m.deal_damage(tank, 10_000, Some(enemy), "AP");
+    m.tick_n(2);
+    assert!(m.is_alive(tank), "P03 prevents lethal blow");
+    assert_eq!(m.stat_i64(tank, Stat::Unkillable), 1, "P03 grants Unkillable");
+    assert!(m.stat_f64(tank, Stat::Speed) >= 1.28, "P03 grants +30% speed surge");
+    assert!(m.stat_f64(tank, Stat::Rof) <= 0.52, "P03 grants doubled ROF (x0.50)");
+
+    // Suicide unit DTRUCK is excluded from P03 Second Wind and dies immediately.
+    m.deal_damage(dtruck, 10_000, Some(enemy), "AP");
+    m.tick_n(2);
+    assert!(!m.is_alive(dtruck), "P03 excludes suicide DTRUCK");
+}
+
+#[test]
+fn p04_orbital_strike_p05_chrono_vanguard_and_g14_immunity_merge() {
+    let mut m = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, 303);
+    let cells = m.find_free_land_cells(m.base_cell(m.human), 8);
+    // Put an enemy mobile tank right beside player's base (in player's vision!) for P04.
+    let vis_enemy = m.spawn("APOC", m.enemy, cells[0]);
+    let own_heavy = m.spawn("APOC", m.human, cells[1]);
+    m.tick_n(3);
+
+    // P04 Orbital Strike immediately strikes visible enemy mobile unit!
+    let hp_before = m.health(vis_enemy).unwrap();
+    m.grant_human(id::P04_ORBITAL_STRIKE);
+    m.tick_n(3);
+    assert!(
+        m.health(vis_enemy).unwrap() < hp_before,
+        "P04 Orbital Strike damages visible enemy mobile unit"
+    );
+    assert!(m.house_var(m.human_idx, "HexOrbNext") > 0, "P04 schedules next strike");
+
+    // P05 Chrono Vanguard spawns 2 Elite heavy tanks (`SREF`) and sets Chrono(4)|EMP(5) immunity.
+    let sref_before = m.count_type(m.human, "SREF");
+    m.grant_human(id::P05_CHRONO_VANGUARD);
+    assert_eq!(m.count_type(m.human, "SREF"), sref_before + 2, "P05 spawns 2 SREF");
+    assert_eq!(
+        m.stat_i64(own_heavy, Stat::Immunity) & ((1 << 4) | (1 << 5)),
+        (1 << 4) | (1 << 5),
+        "P05 grants Chrono & EMP immunity"
+    );
+
+    // Compose with G14 Counter Protocol -> single GRP_IMMUNITY override must preserve ALL 6 bits!
+    m.grant_human(id::G14_COUNTER_PROTOCOL);
+    let want = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4) | (1 << 5) | (1 << 6);
+    assert_eq!(
+        m.stat_i64(own_heavy, Stat::Immunity) & want,
+        want,
+        "P05 + G14 compose cleanly in GRP_IMMUNITY without overwriting each other"
+    );
+}
+
+#[test]
+fn p06_drone_infection_p08_arms_race_p12_kill_frenzy_p13_collector() {
+    let mut m = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, 304);
+    let cells = m.find_free_land_cells(m.base_cell(m.human), 12);
+    let killer = m.spawn("MTNK", m.human, cells[0]);
+    m.tick();
+
+    m.grant_human(id::P06_DRONE_INFECTION);
+    m.grant_human(id::P12_KILL_FRENZY);
+    m.grant_human(id::P13_THE_COLLECTOR);
+
+    // Kill 12 enemy land vehicles -> P06 spawns Terror Drones (~50% each), P12 hits 5 stacks!
+    let drones_before = m.count_type(m.human, "DRON");
+    for i in 0..12 {
+        let v = m.spawn("HTNK", m.enemy, cells[1 + (i % 8)]);
+        m.deal_damage(v, 50_000, Some(killer), "Super");
+        m.tick_n(2);
+    }
+    assert!(
+        m.count_type(m.human, "DRON") > drones_before,
+        "P06 spawns Terror Drones from killed enemy land vehicles"
+    );
+    assert_approx(m.stat_f64(killer, Stat::Rof), 0.66, 0.02, "P12 5-stack ROF x0.66");
+    assert_approx(m.stat_f64(killer, Stat::Speed), 1.30, 0.02, "P12 5-stack Speed x1.30");
+
+    // P13 Collector executes an enemy < 15% HP on a tiny 5-damage hit and awards +$150!
+    let wounded = m.spawn("APOC", m.enemy, cells[1]);
+    m.tick();
+    m.set_health(wounded, 100); // 100 / 800 = 12.5% < 15%
+    m.set_credits(m.human, 1000);
+    m.deal_damage(wounded, 5, Some(killer), "AP");
+    m.tick_n(3);
+    assert!(!m.is_alive(wounded), "P13 Collector executes enemy <15% HP");
+    assert_eq!(m.credits(m.human), 1150, "P13 awards +$150 execution bounty");
+
+    // P08 Arms Race: +$5000 + BuildTime x0.62 + LightningStormSpecial.
+    let pre = m.credits(m.human);
+    m.grant_human(id::P08_ARMS_RACE);
+    assert_eq!(m.credits(m.human), pre + 5000, "P08 immediate +$5000");
+    assert_approx(m.house_build_time(m.human_idx), 0.62, 0.02, "P08 BuildTime x0.62");
+    assert!(
+        m.has_superweapon(m.human, "LightningStormSpecial"),
+        "P08 grants Allied LightningStormSpecial"
+    );
+}
+
+#[test]
+fn p09_psychic_overclock_p10_iron_tide_p11_prism_matrix_faction_prismatics() {
+    // P09 (Yuri): upgrades YURI/MIND/YAPSYT to clones & spawns free YURI2.
+    {
+        let mut m = load_match(LaunchCountry::Yuri, LaunchCountry::Russia, MAP_LAND, 305);
+        let cells = m.find_free_land_cells(m.base_cell(m.human), 6);
+        let _y = m.spawn("YURI", m.human, cells[0]);
+        let _mind = m.spawn("MIND", m.human, cells[1]);
+        let _tower = m.spawn("YAPSYT", m.human, cells[2]);
+        m.tick_n(2);
+
+        m.grant_human(id::P09_PSYCHIC_OVERCLOCK);
+        m.tick_n(3);
+        assert!(m.count_type(m.human, "YURI2") >= 2, "P09 upgrades YURI & spawns YURI2");
+        assert!(m.count_type(m.human, "MIND2") >= 1, "P09 upgrades MIND -> MIND2");
+        assert!(m.count_type(m.human, "YAPSYT2") >= 1, "P09 upgrades YAPSYT -> YAPSYT2");
+    }
+
+    // P10 (Soviet): spawns Veteran APOC, buffs heavy speed/armor, heals APOC after 120 frames.
+    {
+        let mut m = load_match(LaunchCountry::Russia, LaunchCountry::America, MAP_LAND, 306);
+        m.grant_human(id::P10_IRON_TIDE);
+        let apocs = m.entities_of_type(m.human, "APOC");
+        assert_eq!(apocs.len(), 1, "P10 spawns 1 veteran APOC");
+        let apoc = apocs[0];
+        assert_eq!(m.rank(apoc), 1, "P10 APOC starts Veteran");
+        assert_approx(m.stat_f64(apoc, Stat::Speed), 1.30, 0.02, "P10 heavy speed +30%");
+        assert_approx(m.stat_f64(apoc, Stat::Armor), 1.35, 0.02, "P10 heavy armor +35%");
+
+        m.set_health(apoc, 400);
+        m.tick_n(135);
+        assert!(m.health(apoc).unwrap() > 400, "P10 auto-heals Soviet heavy units");
+    }
+
+    // P11 (Allied): spawns Veteran SREF, buffs range +512 / firepower +25% / salvo ROF.
+    {
+        let mut m = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, 307);
+        let cells = m.find_free_land_cells(m.base_cell(m.human), 4);
+        let mgtk = m.spawn("MGTK", m.human, cells[0]);
+        m.tick();
+
+        m.grant_human(id::P11_PRISM_MATRIX);
+        let srefs = m.entities_of_type(m.human, "SREF");
+        assert_eq!(srefs.len(), 1, "P11 spawns 1 veteran SREF");
+        assert_eq!(m.rank(srefs[0]), 1, "P11 SREF starts Veteran");
+        assert_eq!(m.stat_i64(mgtk, Stat::RangeExtra), 512, "P11 range +512 leptons");
+        assert_approx(m.stat_f64(mgtk, Stat::Firepower), 1.25, 0.02, "P11 firepower +25%");
+        assert_approx(m.stat_f64(mgtk, Stat::Rof), 0.74, 0.02, "P11 ROF x0.74");
+    }
+}
+
+#[test]
+fn p14_secret_protocol_and_p15_encore_draft() {
+    let mut m = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, 308);
+    m.grant_human(id::P14_SECRET_PROTOCOL);
+    assert!(
+        m.count_type(m.human, "APOC") >= 1 && m.count_type(m.human, "TTNK") >= 1,
+        "P14 spawns cross-faction Elite APOC + TTNK for Allied player"
+    );
+    assert!(
+        m.scene
+            .sim()
+            .ext_modules()
+            .held()
+            .house_controls(m.human_idx as u32)
+            .ignore_prerequisites,
+        "P14 enables IgnorePrerequisites"
+    );
+    assert!(m.house_var(m.human_idx, "HexSecUntil") > 0, "P14 sets expiry timer");
+
+    // P15 Encore Draft: +$1200 + opens bonus Round 4 Gold offer!
+    let pre = m.credits(m.human);
+    m.grant_human(id::P15_ENCORE_DRAFT);
+    assert_eq!(m.credits(m.human), pre + 1200, "P15 immediate +$1200");
+    m.tick_n(18);
+    assert_eq!(
+        m.house_var(m.human_idx, "HexOfferRound"),
+        4,
+        "P15 opens bonus Round 4 offer"
+    );
+    let (_, tier_opt) = unpack_offer(m.house_var(m.human_idx, "HexOfferCards"));
+    assert_eq!(tier_opt, Some(Tier::Gold), "P15 Round 4 offer is Gold tier");
+}
+
+#[test]
+fn p16_quantum_clone_duplicates_paid_factory_builds_at_25_percent() {
+    let mut m = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, 309);
+    let wf = m.spawn_near("GAWEAP", m.human, m.base_cell(m.human));
+    m.tick();
+    m.grant_human(id::P16_QUANTUM_CLONE);
+
+    let build_count = 24usize;
+    for _ in 0..build_count {
+        let _ = m.spawn_from_factory("MTNK", m.human, wf);
+    }
+    let total_mtnks = m.count_type(m.human, "MTNK");
+    assert!(
+        total_mtnks > build_count,
+        "P16 should produce free clones over {build_count} factory builds (got {total_mtnks})"
+    );
+}
+
+#[test]
+fn p17_colossus_frame_and_p18_micro_dodge_stats_dodge_and_miss_notify() {
+    // P17 Colossus Frame
+    {
+        let mut m = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, 310);
+        let cells = m.find_free_land_cells(m.base_cell(m.human), 4);
+        let tank = m.spawn("MTNK", m.human, cells[0]);
+        m.tick();
+
+        m.grant_human(id::P17_COLOSSUS_FRAME);
+        assert_approx(m.stat_f64(tank, Stat::Armor), 1.45, 0.02, "P17 armor +45%");
+        assert_approx(m.stat_f64(tank, Stat::Firepower), 1.15, 0.02, "P17 firepower +15%");
+        assert_approx(m.stat_f64(tank, Stat::Speed), 0.85, 0.02, "P17 speed -15%");
+        // Wait for the 30-frame prismatic pick flash (0xD060FF) to expire so permanent metallic tint shows.
+        m.tick_n(32);
+        assert_eq!(m.stat_i64(tank, Stat::TintColor), 0xB4C4D4, "P17 metallic tint");
+    }
+
+    // P18 Micro Dodge
+    {
+        let mut m = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, 311);
+        let cells = m.find_free_land_cells(m.base_cell(m.human), 4);
+        let tank = m.spawn("APOC", m.human, cells[0]);
+        let attacker = m.spawn("HTNK", m.enemy, cells[1]);
+        m.tick();
+
+        m.grant_human(id::P18_MICRO_DODGE);
+        assert_approx(m.stat_f64(tank, Stat::Speed), 1.30, 0.02, "P18 speed +30%");
+        assert_approx(m.stat_f64(tank, Stat::Firepower), 0.90, 0.02, "P18 firepower -10%");
+
+        let _ = m.take_notifies();
+        let mut dodges = 0;
+        let mut hits = 0;
+        for _ in 0..48 {
+            m.set_health(tank, 800);
+            m.deal_damage(tank, 50, Some(attacker), "AP");
+            if m.health(tank).unwrap() == 800 {
+                dodges += 1;
+            } else {
+                hits += 1;
+            }
+            m.tick();
+        }
+        assert!(dodges >= 3 && hits >= 10, "P18 dodges ~25% of attacks (dodges={dodges}, hits={hits})");
+
+        let miss_id = vera20k_wasm_ext::notify_id("HexMiss");
+        let notifies = m.take_notifies();
+        assert!(
+            notifies.iter().any(|(_, nid, _)| *nid == miss_id),
+            "P18 emits HexMiss floating-text notification"
+        );
+
+        // Superweapon warhead (`NUKE`) must NEVER be dodged!
+        for _ in 0..16 {
+            m.set_health(tank, 800);
+            m.deal_damage(tank, 100, None, "NUKE");
+            assert!(m.health(tank).unwrap() < 800, "P18 must NEVER dodge NUKE");
+        }
+    }
+}
+
+#[test]
+fn p19_chain_lightning_arcs_to_up_to_2_nearby_enemies_without_recursing() {
+    let mut m = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, 312);
+    let cells = m.find_free_land_cells(m.base_cell(m.human), 6);
+    let c = cells[0];
+    let attacker = m.spawn("MTNK", m.human, (c.0.saturating_sub(2), c.1));
+    let target = m.spawn("APOC", m.enemy, c);
+    let near1 = m.spawn("APOC", m.enemy, (c.0 + 1, c.1));
+    let near2 = m.spawn("APOC", m.enemy, (c.0, c.1 + 1));
+    let far = m.spawn("APOC", m.enemy, (c.0 + 8, c.1 + 8));
+    m.tick();
+
+    m.grant_human(id::P19_CHAIN_LIGHTNING);
+
+    let mut chained1 = false;
+    let mut chained2 = false;
+    let far_hp_init = m.health(far).unwrap();
+    for _ in 0..32 {
+        m.set_health(target, 800);
+        m.set_health(near1, 800);
+        m.set_health(near2, 800);
+        m.deal_damage(target, 100, Some(attacker), "AP");
+        // Advance 6 frames so 5-frame per-attacker chain CD resets.
+        m.tick_n(6);
+        if m.health(near1).unwrap() < 800 {
+            chained1 = true;
+        }
+        if m.health(near2).unwrap() < 800 {
+            chained2 = true;
+        }
+        if chained1 && chained2 {
+            break;
+        }
+    }
+    assert!(chained1 && chained2, "P19 chains damage to 2 enemies within 3 cells");
+    assert_eq!(m.health(far).unwrap(), far_hp_init, "P19 does NOT chain beyond 3 cells");
+}
+
+#[test]
+fn p20_iron_hive_spawns_free_mbts_from_war_factories_capped_at_8() {
+    let mut m = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, 313);
+    let base = m.base_cell(m.human);
+    let _wf1 = m.spawn_near("GAWEAP", m.human, base);
+    let _wf2 = m.spawn_near("GAWEAP", m.human, base);
+    m.tick_n(3);
+
+    let before = m.count_type(m.human, "MTNK");
+    m.grant_human(id::P20_IRON_HIVE);
+    let after_wave1 = m.count_type(m.human, "MTNK");
+    assert_eq!(
+        after_wave1,
+        before + 2,
+        "P20 immediately spawns 2 free Veteran MTNKs from 2 War Factories"
+    );
+    for id in m.entities_of_type(m.human, "MTNK") {
+        assert_eq!(m.rank(id), 1, "P20 Allied MTNK starts Veteran (rank 1)");
+    }
+
+    // Advance 1365 frames (90 game sec) -> spawns 2nd wave (+2 tanks).
+    m.tick_n(1365);
+    assert_eq!(
+        m.count_type(m.human, "MTNK"),
+        before + 4,
+        "P20 spawns 2nd wave after 1350 frames"
+    );
+}
+
+#[test]
+fn p21_stasis_field_slows_nearby_enemy_ground_skips_walls_and_far_units() {
+    let mut m = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, 314);
+    let cells = m.find_free_land_cells(m.base_cell(m.human), 12);
+    let bldg_cell = cells[0];
+    let _bldg = m.spawn("GAPOWR", m.human, bldg_cell);
+    let near_enemy = m.spawn("HTNK", m.enemy, (bldg_cell.0 + 2, bldg_cell.1));
+    let far_enemy = m.spawn("HTNK", m.enemy, (bldg_cell.0 + 12, bldg_cell.1 + 12));
+    m.tick_n(2);
+
+    m.grant_human(id::P21_STASIS_FIELD);
+    m.tick_n(35);
+
+    assert_approx(
+        m.stat_f64(near_enemy, Stat::Speed),
+        0.60,
+        0.02,
+        "P21 slows enemy ground unit within 6 cells (-40% speed)",
+    );
+    assert_approx(
+        m.stat_f64(near_enemy, Stat::Rof),
+        1.33,
+        0.03,
+        "P21 slows enemy ROF within 6 cells (-25% ROF)",
+    );
+    assert_approx(
+        m.stat_f64(far_enemy, Stat::Speed),
+        1.00,
+        0.02,
+        "P21 does NOT affect enemy > 6 cells away",
+    );
+}
+
+#[test]
+fn p22_back_to_basics_buffs_ground_only_forbids_air_and_heroes_and_excludes_pairs() {
+    let mut m = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, 315);
+    let cells = m.find_free_land_cells(m.base_cell(m.human), 6);
+    let tank = m.spawn("MTNK", m.human, cells[0]);
+    let rocketeer = m.spawn("JUMPJET", m.human, cells[1]);
+    m.tick();
+
+    // First grant G06 so Lightning/IronCurtain exists, then verify P22 resets SW & buffs ground!
+    m.grant_human(id::P22_BACK_TO_BASICS);
+    assert_approx(m.house_build_time(m.human_idx), 0.83, 0.02, "P22 BuildTime x0.83");
+    assert_approx(m.stat_f64(tank, Stat::Firepower), 1.25, 0.02, "P22 ground firepower +25%");
+    assert_approx(m.stat_f64(tank, Stat::Armor), 1.25, 0.02, "P22 ground armor +25%");
+    assert_approx(
+        m.stat_f64(rocketeer, Stat::Firepower),
+        1.00,
+        0.02,
+        "P22 does NOT buff air unit JUMPJET",
+    );
+
+    // Verify P22 disallowed superweapon buildings, heroes (`TANY`), and air (`ORCA`/`JUMPJET`),
+    // while keeping ground tanks (`MTNK`) buildable when prerequisites are satisfied.
+    let base = m.base_cell(m.human);
+    let _p = m.spawn_near("GAPOWR", m.human, base);
+    let _r = m.spawn_near("GAREFN", m.human, base);
+    let _b = m.spawn_near("GAPILE", m.human, base);
+    let _w = m.spawn_near("GAWEAP", m.human, base);
+    let _a = m.spawn_near("GAAIRC", m.human, base);
+    let _t = m.spawn_near("GATECH", m.human, base);
+    m.tick_n(3);
+    let sim = m.scene.sim();
+    let rules = &m.scene.runtime.resources.rules;
+    let check_build = |name: &str| {
+        let obj = rules.object(name).expect(name);
+        vera20k_sim::sim::production::can_build(
+            sim.entities(),
+            sim.interner(),
+            sim.type_tech_levels(),
+            sim.production(),
+            sim.session(),
+            sim.debug_tools(),
+            sim.houses(),
+            sim.trigger_runtime(),
+            sim.ext_modules(),
+            rules,
+            m.human,
+            obj,
+            true,
+            false,
+        )
+    };
+    assert_eq!(
+        check_build("MTNK"),
+        vera20k_sim::sim::production::CanBuild::Yes,
+        "P22 keeps ground MTNK buildable"
+    );
+    for forbidden in ["GAWEAT", "TANY", "ORCA", "JUMPJET"] {
+        assert_eq!(
+            check_build(forbidden),
+            vera20k_sim::sim::production::CanBuild::No,
+            "P22 must forbid {forbidden}"
+        );
+    }
+
+    // Verify pairwise excl_mask: once P22 is owned, Gold offers NEVER contain G06 or G09!
+    for _ in 0..8 {
+        m.trigger_round(Tier::Gold as u8);
+        let (cards, _) = unpack_offer(m.house_var(m.human_idx, "HexOfferCards"));
+        for c in cards {
+            assert_ne!(c, id::G06_IRON_SUPPORT, "P22 excludes G06");
+            assert_ne!(c, id::G09_AIR_SUPREMACY, "P22 excludes G09");
+        }
+    }
+}

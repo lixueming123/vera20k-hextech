@@ -10,13 +10,13 @@
 //! - Top-right 4-slot pointy-top hexagonal HUD + All-Players Intel (up to 8 players)
 #![no_std]
 
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, Ordering::Relaxed};
 
 use hextech_data::{
     AUGMENTS, BASE_ROUNDS, Faction, Line, MAX_HOUSES, MAX_INTEL_ROWS, MAX_ROUNDS,
-    PICK_WINDOW_FRAMES, ROUND_FRAMES, Tier, augment_bit, augment_icon, augment_micro_icon,
-    augment_mini_icon, by_id, id, mask_from_picked, msg, notify, tier_name, unpack_offer,
-    unpack_picked, unpack_plan_tier, unpack_rerolls, var,
+    PICK_WINDOW_FRAMES, ROUND_FRAMES, Tier, augment_icon, augment_micro_icon, augment_mini_icon,
+    by_id, id, mask_from_picked, msg, notify, quest_status, tier_name, unpack_offer, unpack_picked,
+    unpack_plan_tier, unpack_rerolls, var,
 };
 use vera20k_sdk::client::{self, prelude::*};
 use vera20k_sdk::{Find, Relation};
@@ -186,8 +186,19 @@ static HUD_BG: Item = Item::NEW;
 static HUD_PLAN: Item = Item::NEW;
 static HUD_SLOT_FRAMES: [Item; MAX_ROUNDS] = [const { Item::NEW }; MAX_ROUNDS];
 static HUD_SLOT_ICONS: [Item; MAX_ROUNDS] = [const { Item::NEW }; MAX_ROUNDS];
+static HUD_SLOT_QBARS: [Item; MAX_ROUNDS] = [const { Item::NEW }; MAX_ROUNDS];
+static HUD_SLOT_QLBLS: [Item; MAX_ROUNDS] = [const { Item::NEW }; MAX_ROUNDS];
 static INTEL_BTN: Item = Item::NEW;
 static INTEL_LBL: Item = Item::NEW;
+
+// Pooled world-space `"MISS"` floating text decorations for `P18_MICRO_DODGE`.
+const MISS_POOL_CAP: usize = 12;
+const MISS_DURATION_FRAMES: i32 = 18;
+static MISS_NODES: [NodeSlot; MISS_POOL_CAP] = [const { NodeSlot::new() }; MISS_POOL_CAP];
+static MISS_ANCHOR: [AtomicI64; MISS_POOL_CAP] = [const { AtomicI64::new(NO_HANDLE) }; MISS_POOL_CAP];
+static MISS_START: [AtomicI32; MISS_POOL_CAP] = [const { AtomicI32::new(0) }; MISS_POOL_CAP];
+static MISS_EXPIRE: [AtomicI32; MISS_POOL_CAP] = [const { AtomicI32::new(0) }; MISS_POOL_CAP];
+static MISS_CURSOR: AtomicU32 = AtomicU32::new(0);
 
 const ROW_REL_ENEMY: u32 = 0;
 const ROW_REL_SELF: u32 = 1;
@@ -205,6 +216,7 @@ struct IntelRow {
     country_code: AtomicU32,
     rel_flags: AtomicU32,
     picked_packed: AtomicU32,
+    quest_prog: AtomicI64,
     visible: AtomicBool,
 }
 
@@ -219,6 +231,7 @@ impl IntelRow {
         country_code: AtomicU32::new(0),
         rel_flags: AtomicU32::new(0),
         picked_packed: AtomicU32::new(0),
+        quest_prog: AtomicI64::new(0),
         visible: AtomicBool::new(false),
     };
 
@@ -249,8 +262,8 @@ static TOOLTIP_TAG: Item = Item::NEW;
 static TOOLTIP_DESC1: Item = Item::NEW;
 static TOOLTIP_DESC2: Item = Item::NEW;
 
-// Single-player Debug Augment Picker (`Shift+F8`, auto-disabled in multiplayer)
-const DBG_GRID_SLOTS: usize = 16;
+// Single-player Debug Augment Picker (`Shift+F8`, auto-disabled in multiplayer; 3x8 = 24 slots)
+const DBG_GRID_SLOTS: usize = 24;
 static DBG_BG: Item = Item::NEW;
 static DBG_TITLE: Item = Item::NEW;
 static DBG_TAB_SILVER: Item = Item::NEW;
@@ -307,11 +320,15 @@ static VAR_IRON_NEXT: ClientVar = ClientVar::new(var::IRON_NEXT);
 static VAR_PARADROP_NEXT: ClientVar = ClientVar::new(var::PARADROP_NEXT);
 static VAR_ORBITAL_NEXT: ClientVar = ClientVar::new(var::ORBITAL_NEXT);
 static VAR_SECRET_UNTIL: ClientVar = ClientVar::new(var::SECRET_UNTIL);
+static VAR_QUEST_PROG: ClientVar = ClientVar::new(var::QUEST_PROG);
+static VAR_LAST_STAND: ClientVar = ClientVar::new(var::LAST_STAND_ON);
 
 static NOTIFY_OFFER: NotifyName = NotifyName::new(notify::OFFER);
 static NOTIFY_PICKED: NotifyName = NotifyName::new(notify::PICKED);
 static NOTIFY_REROLLED: NotifyName = NotifyName::new(notify::REROLLED);
 static NOTIFY_SPAWN: NotifyName = NotifyName::new(notify::SPAWN);
+static NOTIFY_QUEST_DONE: NotifyName = NotifyName::new(notify::QUEST_DONE);
+static NOTIFY_MISS: NotifyName = NotifyName::new(notify::MISS);
 
 fn card_frame_art(tier: Tier) -> &'static str {
     match tier {
@@ -634,6 +651,47 @@ fn start() {
             ],
         );
         HUD_SLOT_ICONS[i].show(false);
+
+        // Compact quest progress mini-bar & counter overlaid at the bottom of the hex medallion.
+        HUD_SLOT_QBARS[i].create(
+            NodeKind::Bar,
+            root,
+            &[
+                (Prop::Hold, TOP_RIGHT),
+                (Prop::X, sx + 5),
+                (Prop::Y, SLOT_Y + 46),
+                (Prop::Width, 40),
+                (Prop::Height, 4),
+            ],
+        );
+        HUD_SLOT_QBARS[i].show(false);
+
+        HUD_SLOT_QLBLS[i].create(
+            NodeKind::Text,
+            root,
+            &[
+                (Prop::Hold, TOP_RIGHT),
+                (Prop::X, sx + 2),
+                (Prop::Y, SLOT_Y + 33),
+                (Prop::Width, 46),
+                (Prop::Backdrop, 1),
+            ],
+        );
+        HUD_SLOT_QLBLS[i].show(false);
+    }
+
+    // Pooled world-space `"MISS"` decorations for `P18_MICRO_DODGE`.
+    for slot in &MISS_NODES {
+        let node = Ui::create_with(
+            NodeKind::Decoration,
+            root,
+            &[(Prop::Visible, 0), (Prop::X, 0), (Prop::Y, -18)],
+        )
+        .unwrap_or(Node(NO_HANDLE));
+        if !node.is_none() {
+            let _ = node.set_label("MISS");
+        }
+        slot.set(node);
     }
 
     INTEL_BTN.create(
@@ -861,7 +919,7 @@ fn start() {
     );
     TOOLTIP_DESC2.show(false);
 
-    // 5c. Single-player Debug Augment Picker (`Shift+F8`, hidden by default, 26 nodes total)
+    // 5c. Single-player Debug Augment Picker (`Shift+F8`, hidden by default, 3x8 = 24 grid slots)
     DBG_BG.create(
         NodeKind::Image,
         root,
@@ -869,7 +927,7 @@ fn start() {
             (Prop::Hold, MIDDLE),
             (Prop::X, 0),
             (Prop::Y, 0),
-            (Prop::Width, 580),
+            (Prop::Width, 780),
             (Prop::Height, 438),
         ],
     );
@@ -886,7 +944,7 @@ fn start() {
             (Prop::Backdrop, 0),
         ],
     );
-    DBG_TITLE.label("海克斯测试选卡器  [Shift+F8 开关 · 仅单人局生效]");
+    DBG_TITLE.label("海克斯测试选卡器 v1.0 (61卡)  [Shift+F8 开关 · 仅单人局生效]");
     DBG_TITLE.show(false);
 
     DBG_TAB_SILVER.create(
@@ -894,9 +952,9 @@ fn start() {
         root,
         &[
             (Prop::Hold, MIDDLE),
-            (Prop::X, -232),
+            (Prop::X, -326),
             (Prop::Y, -163),
-            (Prop::Width, 84),
+            (Prop::Width, 92),
             (Prop::Height, 26),
         ],
     );
@@ -907,9 +965,9 @@ fn start() {
         root,
         &[
             (Prop::Hold, MIDDLE),
-            (Prop::X, -142),
+            (Prop::X, -228),
             (Prop::Y, -163),
-            (Prop::Width, 84),
+            (Prop::Width, 92),
             (Prop::Height, 26),
         ],
     );
@@ -920,9 +978,9 @@ fn start() {
         root,
         &[
             (Prop::Hold, MIDDLE),
-            (Prop::X, -52),
+            (Prop::X, -130),
             (Prop::Y, -163),
-            (Prop::Width, 84),
+            (Prop::Width, 92),
             (Prop::Height, 26),
         ],
     );
@@ -933,9 +991,9 @@ fn start() {
         root,
         &[
             (Prop::Hold, MIDDLE),
-            (Prop::X, 61),
+            (Prop::X, 60),
             (Prop::Y, -163),
-            (Prop::Width, 126),
+            (Prop::Width, 160),
             (Prop::Height, 26),
         ],
     );
@@ -946,9 +1004,9 @@ fn start() {
         root,
         &[
             (Prop::Hold, MIDDLE),
-            (Prop::X, 176),
+            (Prop::X, 212),
             (Prop::Y, -163),
-            (Prop::Width, 92),
+            (Prop::Width, 112),
             (Prop::Height, 26),
         ],
     );
@@ -960,9 +1018,9 @@ fn start() {
         root,
         &[
             (Prop::Hold, MIDDLE),
-            (Prop::X, 251),
+            (Prop::X, 326),
             (Prop::Y, -163),
-            (Prop::Width, 46),
+            (Prop::Width, 64),
             (Prop::Height, 26),
         ],
     );
@@ -970,9 +1028,9 @@ fn start() {
     DBG_CLOSE_BTN.button(false, false);
 
     for (idx, btn) in DBG_GRID.iter().enumerate() {
-        let col = (idx % 2) as i64;
-        let row = (idx / 2) as i64;
-        let gx = if col == 0 { -140 } else { 140 };
+        let col = (idx % 3) as i64;
+        let row = (idx / 3) as i64;
+        let gx = (col - 1) * 252;
         let gy = -125 + row * 32;
         let node = btn.create(
             NodeKind::Button,
@@ -981,7 +1039,7 @@ fn start() {
                 (Prop::Hold, MIDDLE),
                 (Prop::X, gx),
                 (Prop::Y, gy),
-                (Prop::Width, 268),
+                (Prop::Width, 242),
                 (Prop::Height, 26),
             ],
         );
@@ -1051,6 +1109,7 @@ fn render(_dt: f32, _alpha: f32) {
     let is_spec = Client::is_spectator() || me.is_none();
 
     render_hud(now, me, is_spec);
+    render_miss_popups(now);
     render_debug_picker(me, is_spec);
 
     if is_spec {
@@ -1247,18 +1306,53 @@ fn render_hud(now: i32, me: House, is_spec: bool) {
     }
     HUD_PLAN.label(line.as_str());
 
+    let my_quest_prog = if !is_spec {
+        VAR_QUEST_PROG.get_house(me).unwrap_or(0)
+    } else {
+        0
+    };
     let my_picked = if !is_spec {
         let picked = unpack_picked(VAR_PICKED.get_house(me).unwrap_or(0));
         for i in 0..MAX_ROUNDS {
             HUD_SLOT_FRAMES[i].show(true);
             let aug_id = picked[i];
             if let Some(def) = by_id(aug_id) {
-                HUD_SLOT_FRAMES[i].art(slot_frame_art(Some(def.tier)));
+                let qinfo = quest_status(aug_id, my_quest_prog);
+                // Completed quests upgrade their medallion rim glow (Silver->Gold, Gold->Prismatic).
+                let rim_tier = match qinfo {
+                    Some((_, _, true)) => match def.tier {
+                        Tier::Silver => Tier::Gold,
+                        _ => Tier::Prismatic,
+                    },
+                    _ => def.tier,
+                };
+                HUD_SLOT_FRAMES[i].art(slot_frame_art(Some(rim_tier)));
                 HUD_SLOT_ICONS[i].art(augment_mini_icon(def.id));
                 HUD_SLOT_ICONS[i].show(true);
+
+                if let Some((cur, target, done)) = qinfo {
+                    if done {
+                        HUD_SLOT_QBARS[i].show(false);
+                        HUD_SLOT_QLBLS[i].label("★完成");
+                        HUD_SLOT_QLBLS[i].show(true);
+                    } else {
+                        let pct = ((i32::from(cur) * 100) / i32::from(target.max(1))).clamp(0, 100);
+                        HUD_SLOT_QBARS[i].fill(pct);
+                        HUD_SLOT_QBARS[i].show(true);
+                        let mut ql = Line::<16>::new();
+                        ql.num(i64::from(cur)).text("/").num(i64::from(target));
+                        HUD_SLOT_QLBLS[i].label(ql.as_str());
+                        HUD_SLOT_QLBLS[i].show(true);
+                    }
+                } else {
+                    HUD_SLOT_QBARS[i].show(false);
+                    HUD_SLOT_QLBLS[i].show(false);
+                }
             } else {
                 HUD_SLOT_FRAMES[i].art(slot_frame_art(None));
                 HUD_SLOT_ICONS[i].show(false);
+                HUD_SLOT_QBARS[i].show(false);
+                HUD_SLOT_QLBLS[i].show(false);
             }
         }
         picked
@@ -1266,6 +1360,8 @@ fn render_hud(now: i32, me: House, is_spec: bool) {
         for i in 0..MAX_ROUNDS {
             HUD_SLOT_FRAMES[i].show(false);
             HUD_SLOT_ICONS[i].show(false);
+            HUD_SLOT_QBARS[i].show(false);
+            HUD_SLOT_QLBLS[i].show(false);
         }
         [0; MAX_ROUNDS]
     };
@@ -1445,6 +1541,26 @@ fn render_tooltip(now: i32, me: House, is_spec: bool, plan: i64, my_picked: [u8;
                         append_mmss(&mut tag, until - now);
                     }
                 }
+                id::S17_QUEST_TYCOON | id::G18_QUEST_SLAYER => {
+                    let qp = VAR_QUEST_PROG.get_house(me).unwrap_or(0);
+                    if let Some((cur, target, done)) = quest_status(def.id, qp) {
+                        if done {
+                            tag.text(" · ★已完成");
+                        } else {
+                            tag.text(" · ")
+                                .num(i64::from(cur))
+                                .text("/")
+                                .num(i64::from(target));
+                        }
+                    }
+                }
+                id::G16_LAST_STAND => {
+                    if VAR_LAST_STAND.get_house(me).unwrap_or(0) != 0 {
+                        tag.text(" · 激活中");
+                    } else {
+                        tag.text(" · 待触发");
+                    }
+                }
                 _ => {}
             }
             tag.text(" ◆");
@@ -1518,14 +1634,24 @@ fn render_tooltip(now: i32, me: House, is_spec: bool, plan: i64, my_picked: [u8;
             TOOLTIP_BG.art(tooltip_bg_art(Some(def.tier)));
             TOOLTIP_TITLE.label(def.name);
 
-            let mut tag = Line::<80>::new();
+            let mut tag = Line::<96>::new();
             tag.text("◆ ");
             append_intel_owner(&mut tag, disp_num, is_human, ccode, rel_flags);
             tag.text(" · ")
                 .text(tier_name(def.tier))
                 .text(" · ")
-                .text(def.tag)
-                .text(" ◆");
+                .text(def.tag);
+            if let Some((cur, target, done)) = quest_status(def.id, row.quest_prog.load(Relaxed)) {
+                if done {
+                    tag.text(" · ★已完成");
+                } else {
+                    tag.text(" · ")
+                        .num(i64::from(cur))
+                        .text("/")
+                        .num(i64::from(target));
+                }
+            }
+            tag.text(" ◆");
             TOOLTIP_TAG.label(tag.as_str());
             TOOLTIP_DESC1.label(def.desc_line1);
             TOOLTIP_DESC2.label(def.desc_line2);
@@ -1748,12 +1874,14 @@ fn refresh_intel_rows(me: House, is_spec: bool) {
         let disp_num = (row_idx + 1) as u32;
 
         let picked = unpack_picked(packed);
+        let qprog = VAR_QUEST_PROG.get_house(h).unwrap_or(0);
         let row = &INTEL_ROWS[row_idx];
         row.display_num.store(disp_num, Relaxed);
         row.is_human.store(is_human, Relaxed);
         row.country_code.store(country_code, Relaxed);
         row.rel_flags.store(rel_flags, Relaxed);
         row.picked_packed.store(packed as u32, Relaxed);
+        row.quest_prog.store(qprog, Relaxed);
         row.visible.store(true, Relaxed);
 
         let mut lbl = Line::<40>::new();
@@ -1766,7 +1894,14 @@ fn refresh_intel_rows(me: House, is_spec: bool) {
         for s in 0..MAX_ROUNDS {
             row.frames[s].show(true);
             if let Some(def) = by_id(picked[s]) {
-                row.frames[s].art(intel_slot_frame_art(Some(def.tier)));
+                let rim_tier = match quest_status(def.id, qprog) {
+                    Some((_, _, true)) => match def.tier {
+                        Tier::Silver => Tier::Gold,
+                        _ => Tier::Prismatic,
+                    },
+                    _ => def.tier,
+                };
+                row.frames[s].art(intel_slot_frame_art(Some(rim_tier)));
                 row.icons[s].art(augment_micro_icon(def.id));
                 row.icons[s].show(true);
             } else {
@@ -1905,11 +2040,11 @@ fn render_debug_picker(me: House, is_spec: bool) {
 
     DBG_BG.show(true);
     DBG_TITLE.show(true);
-    DBG_TAB_SILVER.label(if sel_tier == Tier::Silver { "▶白银(11)" } else { "白银 (11)" });
+    DBG_TAB_SILVER.label(if sel_tier == Tier::Silver { "▶白银(17)" } else { "白银 (17)" });
     DBG_TAB_SILVER.button(true, true);
-    DBG_TAB_GOLD.label(if sel_tier == Tier::Gold { "▶黄金(12)" } else { "黄金 (12)" });
+    DBG_TAB_GOLD.label(if sel_tier == Tier::Gold { "▶黄金(22)" } else { "黄金 (22)" });
     DBG_TAB_GOLD.button(true, true);
-    DBG_TAB_PRISM.label(if sel_tier == Tier::Prismatic { "▶棱彩(15)" } else { "棱彩 (15)" });
+    DBG_TAB_PRISM.label(if sel_tier == Tier::Prismatic { "▶棱彩(22)" } else { "棱彩 (22)" });
     DBG_TAB_PRISM.button(true, true);
     DBG_TARGET_BTN.label(tgt_lbl.as_str());
     DBG_TARGET_BTN.button(true, tcount > 1);
@@ -1923,7 +2058,7 @@ fn render_debug_picker(me: House, is_spec: bool) {
             continue;
         }
         DEBUG_SLOT_IDS[slot].store(u32::from(def.id), Relaxed);
-        let already = (owned_mask & augment_bit(def.id)) != 0;
+        let already = owned_mask.has(def.id);
         let mut lbl = Line::<48>::new();
         lbl.text(def.name);
         match def.faction {
@@ -2263,9 +2398,113 @@ fn on_notify(e: &ClientEventRecord) {
                     .num(i64::from(cy))
                     .text(")，8 分钟全阵营科技解锁！");
             }
+            id::S14_WAR_INSURANCE => {
+                msg_line
+                    .text("战争保险：紧急基地车已空投就位 @ (")
+                    .num(i64::from(cx))
+                    .text(", ")
+                    .num(i64::from(cy))
+                    .text(")！");
+            }
+            id::G19_NAVAL_SUPREMACY => {
+                msg_line
+                    .text("海上霸主：")
+                    .num(count)
+                    .text(" 艘老兵主力舰已抵达船坞 @ (")
+                    .num(i64::from(cx))
+                    .text(", ")
+                    .num(i64::from(cy))
+                    .text(")！");
+            }
+            id::G21_IFV_ARMOR => {
+                msg_line
+                    .text("多功能装甲：")
+                    .num(count)
+                    .text(" 辆老兵多功能步兵车已抵达基地！");
+            }
+            id::P20_IRON_HIVE => {
+                msg_line
+                    .text("钢铁母巢：战车工厂免费产出 ")
+                    .num(count)
+                    .text(" 辆主战坦克！");
+            }
             _ => return,
         }
         let _ = Local::show_message(msg_line.as_str(), 0);
+    } else if NOTIFY_QUEST_DONE.is(e) && data.len() >= 2 {
+        let hidx = data[0];
+        let aug_id = data[1];
+        let _ = Local::play_speech("EVA_UnitPromoted");
+        if let Some(def) = by_id(aug_id) {
+            let mut msg_line = Line::<160>::new();
+            msg_line
+                .text("★ 海克斯任务完成：阵营 #")
+                .num(i64::from(hidx) + 1)
+                .text(" 达成了【")
+                .text(def.name)
+                .text("】！");
+            let _ = Local::show_message(msg_line.as_str(), 0);
+        }
+    } else if NOTIFY_MISS.is(e) && !data.is_empty() {
+        let count = usize::from(data[0]).min(16);
+        let now = client::frame();
+        for i in 0..count {
+            let off = 1 + i * 8;
+            if off + 8 > data.len() {
+                break;
+            }
+            let raw = i64::from_le_bytes([
+                data[off],
+                data[off + 1],
+                data[off + 2],
+                data[off + 3],
+                data[off + 4],
+                data[off + 5],
+                data[off + 6],
+                data[off + 7],
+            ]);
+            spawn_miss_popup(raw, now);
+        }
+    }
+}
+
+fn spawn_miss_popup(anchor: i64, now: i32) {
+    if anchor == NO_HANDLE {
+        return;
+    }
+    let idx = (MISS_CURSOR.fetch_add(1, Relaxed) as usize) % MISS_POOL_CAP;
+    let node = MISS_NODES[idx].get();
+    if node.is_none() {
+        return;
+    }
+    MISS_ANCHOR[idx].store(anchor, Relaxed);
+    MISS_START[idx].store(now, Relaxed);
+    MISS_EXPIRE[idx].store(now + MISS_DURATION_FRAMES, Relaxed);
+    let _ = node.set(Prop::Anchor, anchor);
+    let _ = node.set(Prop::X, 0);
+    let _ = node.set(Prop::Y, -18);
+    let _ = node.set_visible(true);
+}
+
+fn render_miss_popups(now: i32) {
+    for i in 0..MISS_POOL_CAP {
+        let anchor = MISS_ANCHOR[i].load(Relaxed);
+        if anchor == NO_HANDLE {
+            continue;
+        }
+        let node = MISS_NODES[i].get();
+        let exp = MISS_EXPIRE[i].load(Relaxed);
+        let alive = now < exp && client::get(Techno(anchor), Prop::Health).is_ok();
+        if !alive {
+            MISS_ANCHOR[i].store(NO_HANDLE, Relaxed);
+            if !node.is_none() {
+                let _ = node.set_visible(false);
+                let _ = node.set(Prop::Anchor, 0);
+            }
+        } else if !node.is_none() {
+            let elapsed = (now - MISS_START[i].load(Relaxed)).max(0);
+            let _ = node.set(Prop::Y, i64::from(-18 - elapsed));
+        }
     }
 }
 

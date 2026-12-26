@@ -1,9 +1,9 @@
-//! Persistent in-memory state for `hextech-rules` (automatically saved and
+//! Persistent in-memory state for `hextech-rules` v1.0 (automatically saved and
 //! hashed by VERA20k's Wasm sandbox alongside `vera.vars`).
 
 use core::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
 
-use hextech_data::{Faction, MAX_HOUSES, MAX_ROUNDS, Tier, augment_bit, id};
+use hextech_data::{AugmentMask, Faction, MAX_HOUSES, MAX_ROUNDS, Tier, id};
 use vera20k_sdk::prelude::*;
 use vera20k_sdk::{NO_HANDLE, get};
 
@@ -33,15 +33,16 @@ impl Side {
     }
 }
 
-/// Per-house runtime tracking (atomics avoid `static mut` UB in `no_std`).
+/// Per-house runtime tracking (atomics avoid `static mut` UB in `no_std`,
+/// and `mask_lo`/`mask_hi` provide 128-bit ownership masks on `wasm32`).
 pub struct HouseSlot {
     pub active: AtomicU32,
     pub house: AtomicI64,
     pub house_index: AtomicU32,
     pub side: AtomicU32,
     pub human: AtomicU32,
-    pub mask: AtomicU64,
-    /// Packed `p0 | (p1 << 8) | (p2 << 16)`.
+    pub mask_words: [AtomicU64; 2],
+    /// Packed `p0 | (p1 << 8) | (p2 << 16) | (p3 << 24)`.
     pub picked_packed: AtomicU32,
     /// Scheduled logic frame for AI auto-pick (`0` = none).
     pub ai_pick_frame: AtomicI32,
@@ -55,11 +56,38 @@ pub struct HouseSlot {
     pub last_iron_tide_heal: AtomicI32,
     /// Frame at which `P14_SECRET_PROTOCOL` temporary `IgnorePrerequisites` expires (`0` = inactive).
     pub ignore_prereq_until: AtomicI32,
-    /// Bitmask of the 6 shell-disableable superweapons currently granted by the P14 fallback
-    /// (for matches where the lobby `SuperWeapons` switch is OFF).
+    /// Bitmask of the 6 shell-disableable superweapons currently granted by the P14 fallback.
     pub p14_sw_granted_mask: AtomicU32,
     /// `1` when `P15_ENCORE_DRAFT` has queued a bonus Gold round (slot 4) for this house.
     pub encore_pending: AtomicU32,
+
+    // ---- Batch 2 per-house state ----
+    /// `S13_OVERLOAD_GRID`: last 60-frame power poll & cached surplus tier (`0..=5`).
+    pub last_power_poll: AtomicI32,
+    pub s13_power_tier: AtomicU32,
+    /// `S14_WAR_INSURANCE`: `1` once the one-time emergency MCV drop has fired.
+    pub s14_mcv_used: AtomicU32,
+    /// `S14_WAR_INSURANCE`: queued anchor cell for same-frame MCV spawn (and 1-frame defeat veto).
+    pub s14_pending_mcv_cell: AtomicI64,
+    /// `S16_BULK_ORDER`: current production count (`0..6`) and accumulated cost.
+    pub s16_count: AtomicU32,
+    pub s16_cost_sum: AtomicU32,
+    /// `S17_QUEST_TYCOON`: unloaded ore bales (`0..=320`), completion flag, and 60s subsidy timer.
+    pub s17_bales: AtomicU32,
+    pub s17_done: AtomicU32,
+    pub last_tycoon_subsidy: AtomicI32,
+    /// `G13_WOLF_PACK`: round-robin `Find::objects` pagination cursor.
+    pub g13_cursor: AtomicI64,
+    /// `G16_LAST_STAND`: cached total asset value, hysteresis active flag, and 30s subsidy timer.
+    pub g16_assets: AtomicI64,
+    pub g16_active: AtomicU32,
+    pub g16_last_subsidy: AtomicI32,
+    /// `G18_QUEST_SLAYER`: enemy combat kills (`0..=40`) and completion flag.
+    pub g18_kills: AtomicU32,
+    pub g18_done: AtomicU32,
+    /// `P20_IRON_HIVE`: last spawn frame and handle table of up to 8 live hive tanks.
+    pub p20_last_spawn: AtomicI32,
+    pub p20_hive_units: [AtomicI64; 8],
 }
 
 impl HouseSlot {
@@ -69,7 +97,7 @@ impl HouseSlot {
         house_index: AtomicU32::new(0),
         side: AtomicU32::new(0),
         human: AtomicU32::new(0),
-        mask: AtomicU64::new(0),
+        mask_words: [const { AtomicU64::new(0) }; 2],
         picked_packed: AtomicU32::new(0),
         ai_pick_frame: AtomicI32::new(0),
         last_subsidy: AtomicI32::new(0),
@@ -82,6 +110,23 @@ impl HouseSlot {
         ignore_prereq_until: AtomicI32::new(0),
         p14_sw_granted_mask: AtomicU32::new(0),
         encore_pending: AtomicU32::new(0),
+        last_power_poll: AtomicI32::new(0),
+        s13_power_tier: AtomicU32::new(0),
+        s14_mcv_used: AtomicU32::new(0),
+        s14_pending_mcv_cell: AtomicI64::new(NO_HANDLE),
+        s16_count: AtomicU32::new(0),
+        s16_cost_sum: AtomicU32::new(0),
+        s17_bales: AtomicU32::new(0),
+        s17_done: AtomicU32::new(0),
+        last_tycoon_subsidy: AtomicI32::new(0),
+        g13_cursor: AtomicI64::new(0),
+        g16_assets: AtomicI64::new(0),
+        g16_active: AtomicU32::new(0),
+        g16_last_subsidy: AtomicI32::new(0),
+        g18_kills: AtomicU32::new(0),
+        g18_done: AtomicU32::new(0),
+        p20_last_spawn: AtomicI32::new(0),
+        p20_hive_units: [const { AtomicI64::new(NO_HANDLE) }; 8],
     };
 
     pub fn is_active(&self) -> bool {
@@ -100,8 +145,21 @@ impl HouseSlot {
         self.human.load(Relaxed) != 0
     }
 
-    pub fn mask(&self) -> u64 {
-        self.mask.load(Relaxed)
+    pub fn mask(&self) -> AugmentMask {
+        AugmentMask([
+            self.mask_words[0].load(Relaxed),
+            self.mask_words[1].load(Relaxed),
+        ])
+    }
+
+    pub fn add_mask_bit(&self, aug_id: u8) {
+        if aug_id == 0 || aug_id >= 128 {
+            return;
+        }
+        let word = (aug_id as usize) >> 6;
+        let bit = 1u64 << ((aug_id as u32) & 63);
+        let next = self.mask_words[word].load(Relaxed) | bit;
+        self.mask_words[word].store(next, Relaxed);
     }
 
     pub fn picked(&self) -> [u8; MAX_ROUNDS] {
@@ -124,8 +182,7 @@ impl HouseSlot {
             | ((arr[2] as u32) << 16)
             | ((arr[3] as u32) << 24);
         self.picked_packed.store(packed, Relaxed);
-        let new_mask = self.mask() | augment_bit(aug_id);
-        self.mask.store(new_mask, Relaxed);
+        self.add_mask_bit(aug_id);
         i64::from(packed)
     }
 }
@@ -138,12 +195,89 @@ static PLAN: AtomicI64 = AtomicI64::new(0);
 /// Rounds already started (`0..=3`, mirrored in `HexRound`).
 pub static STARTED_ROUND: AtomicU32 = AtomicU32::new(0);
 
-/// Lazy-enabled heavy trigger handles (kept disabled until someone picks their augment).
+/// Lazy-enabled trigger handles (kept disabled until someone picks their augment).
 pub static TRIG_SALVO_FIRE: AtomicI64 = AtomicI64::new(NO_HANDLE);
 pub static TRIG_DAMAGE_DECIDE: AtomicI64 = AtomicI64::new(NO_HANDLE);
 pub static TRIG_BERSERK: AtomicI64 = AtomicI64::new(NO_HANDLE);
 pub static TRIG_REFLECT: AtomicI64 = AtomicI64::new(NO_HANDLE);
 pub static TRIG_PROMOTED: AtomicI64 = AtomicI64::new(NO_HANDLE);
+pub static TRIG_FATAL_BLDG: AtomicI64 = AtomicI64::new(NO_HANDLE);
+pub static TRIG_FATAL_CONYARD: AtomicI64 = AtomicI64::new(NO_HANDLE);
+pub static TRIG_DEFEAT: AtomicI64 = AtomicI64::new(NO_HANDLE);
+pub static TRIG_DEPLOYED: AtomicI64 = AtomicI64::new(NO_HANDLE);
+pub static TRIG_GARRISON_ADD: AtomicI64 = AtomicI64::new(NO_HANDLE);
+pub static TRIG_GARRISON_REM: AtomicI64 = AtomicI64::new(NO_HANDLE);
+pub static TRIG_IFV_ADD: AtomicI64 = AtomicI64::new(NO_HANDLE);
+pub static TRIG_IFV_REM: AtomicI64 = AtomicI64::new(NO_HANDLE);
+pub static TRIG_CRUSHED: AtomicI64 = AtomicI64::new(NO_HANDLE);
+pub static TRIG_MIND_TRANSFER: AtomicI64 = AtomicI64::new(NO_HANDLE);
+pub static TRIG_ON_HIT_DMG: AtomicI64 = AtomicI64::new(NO_HANDLE);
+
+/// Round-robin house indices for staggered periodic scans (`G13`, `G16`, `P21`).
+pub static G13_HOUSE_IDX: AtomicU32 = AtomicU32::new(0);
+pub static P21_HOUSE_IDX: AtomicU32 = AtomicU32::new(0);
+pub static G16_LAST_EVAL: AtomicI32 = AtomicI32::new(0);
+
+/// Resolved superweapon warhead IDs for `G14` / `P18` (loaded from Rules at start).
+const SW_WH_CAP: usize = 8;
+static SW_WARHEAD_IDS: [AtomicI32; SW_WH_CAP] = [const { AtomicI32::new(-1) }; SW_WH_CAP];
+static SW_WARHEAD_LEN: AtomicU32 = AtomicU32::new(0);
+
+pub fn push_sw_warhead_id(wh_id: i32) {
+    if wh_id < 0 || is_sw_warhead_id(wh_id) {
+        return;
+    }
+    let len = SW_WARHEAD_LEN.load(Relaxed) as usize;
+    if len < SW_WH_CAP {
+        SW_WARHEAD_IDS[len].store(wh_id, Relaxed);
+        SW_WARHEAD_LEN.store((len + 1) as u32, Relaxed);
+    }
+}
+
+pub fn is_sw_warhead_id(wh_id: i32) -> bool {
+    if wh_id < 0 {
+        return false;
+    }
+    let len = (SW_WARHEAD_LEN.load(Relaxed) as usize).min(SW_WH_CAP);
+    for slot in &SW_WARHEAD_IDS[..len] {
+        if slot.load(Relaxed) == wh_id {
+            return true;
+        }
+    }
+    false
+}
+
+/// Cached list of air TechnoTypes (`Category::Aircraft` + `JUMPJET`/`SCHP`/`DISK`)
+/// for `P22_BACK_TO_BASICS` type forbidding.
+const AIR_TYPE_CAP: usize = 64;
+static AIR_TYPES: [AtomicI64; AIR_TYPE_CAP] = [const { AtomicI64::new(NO_HANDLE) }; AIR_TYPE_CAP];
+static AIR_TYPE_LEN: AtomicU32 = AtomicU32::new(0);
+
+pub fn push_air_type(ty: TypeRef) {
+    if ty.is_none() {
+        return;
+    }
+    let len = AIR_TYPE_LEN.load(Relaxed) as usize;
+    for slot in &AIR_TYPES[..len.min(AIR_TYPE_CAP)] {
+        if slot.load(Relaxed) == ty.0 {
+            return;
+        }
+    }
+    if len < AIR_TYPE_CAP {
+        AIR_TYPES[len].store(ty.0, Relaxed);
+        AIR_TYPE_LEN.store((len + 1) as u32, Relaxed);
+    }
+}
+
+pub fn for_each_air_type(mut f: impl FnMut(TypeRef)) {
+    let len = (AIR_TYPE_LEN.load(Relaxed) as usize).min(AIR_TYPE_CAP);
+    for slot in &AIR_TYPES[..len] {
+        let raw = slot.load(Relaxed);
+        if raw != NO_HANDLE {
+            f(TypeRef(raw));
+        }
+    }
+}
 
 /// Queue of units whose fatal hit was intercepted by Second Wind (P03) inside
 /// read-only `on_decide`, to be buffed immediately in `on_frame`.
@@ -151,19 +285,262 @@ const SW_CAP: usize = 32;
 static SW_QUEUE: [AtomicI64; SW_CAP] = [const { AtomicI64::new(NO_HANDLE) }; SW_CAP];
 static SW_LEN: AtomicU32 = AtomicU32::new(0);
 
-/// Active Second Wind (P03) units awaiting exact expiry frame (`now >= expire`)
-/// to receive the 25% max-HP post-invulnerability survival heal.
+/// Active Second Wind (P03) units awaiting exact expiry frame (`now >= expire`).
 const SW_ACTIVE_CAP: usize = 128;
 static SW_ACTIVE_UNITS: [AtomicI64; SW_ACTIVE_CAP] =
     [const { AtomicI64::new(NO_HANDLE) }; SW_ACTIVE_CAP];
 static SW_ACTIVE_EXPIRE: [AtomicI32; SW_ACTIVE_CAP] = [const { AtomicI32::new(0) }; SW_ACTIVE_CAP];
 static SW_ACTIVE_LEN: AtomicU32 = AtomicU32::new(0);
 
-/// Queue of Collector (P13) executions decided in `on_decide`: `(killer_house, victim_unit)`.
+/// Queue of Collector (P13) executions decided in `on_decide`.
 const COLL_CAP: usize = 32;
 static COLL_HOUSE: [AtomicI64; COLL_CAP] = [const { AtomicI64::new(NO_HANDLE) }; COLL_CAP];
 static COLL_CELL: [AtomicI64; COLL_CAP] = [const { AtomicI64::new(NO_HANDLE) }; COLL_CAP];
 static COLL_LEN: AtomicU32 = AtomicU32::new(0);
+
+/// Queue of `S14_WAR_INSURANCE` building losses inspected while alive in read-only
+/// `on_decide` (`FatalDamageDecision`), drained in `on_frame` for money refund & MCV drop.
+const S14_Q_CAP: usize = 32;
+static S14_Q_HOUSE: [AtomicI64; S14_Q_CAP] = [const { AtomicI64::new(NO_HANDLE) }; S14_Q_CAP];
+static S14_Q_REFUND: [AtomicI32; S14_Q_CAP] = [const { AtomicI32::new(0) }; S14_Q_CAP];
+static S14_Q_CONYARD_CELL: [AtomicI64; S14_Q_CAP] = [const { AtomicI64::new(NO_HANDLE) }; S14_Q_CAP];
+static S14_Q_LEN: AtomicU32 = AtomicU32::new(0);
+static S14_SEEN_VICTIM: [AtomicI64; S14_Q_CAP] = [const { AtomicI64::new(NO_HANDLE) }; S14_Q_CAP];
+static S14_SEEN_CURSOR: AtomicU32 = AtomicU32::new(0);
+
+pub fn queue_s14_bldg_loss(victim: Techno, house: House, refund: i32, conyard_cell: Cell) {
+    let seen_idx = (S14_SEEN_CURSOR.fetch_add(1, Relaxed) as usize) % S14_Q_CAP;
+    S14_SEEN_VICTIM[seen_idx].store(victim.0, Relaxed);
+    let len = S14_Q_LEN.load(Relaxed) as usize;
+    if len < S14_Q_CAP {
+        S14_Q_HOUSE[len].store(house.0, Relaxed);
+        S14_Q_REFUND[len].store(refund, Relaxed);
+        S14_Q_CONYARD_CELL[len].store(conyard_cell.0, Relaxed);
+        S14_Q_LEN.store((len + 1) as u32, Relaxed);
+    }
+}
+
+pub fn s14_already_seen(victim: Techno) -> bool {
+    if victim.is_none() {
+        return false;
+    }
+    for slot in &S14_SEEN_VICTIM {
+        if slot.load(Relaxed) == victim.0 {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn drain_s14_bldg_losses(mut f: impl FnMut(House, i32, Cell)) {
+    let len = (S14_Q_LEN.swap(0, Relaxed) as usize).min(S14_Q_CAP);
+    if len == 0 {
+        return;
+    }
+    let mut houses = [NO_HANDLE; S14_Q_CAP];
+    let mut refunds = [0i32; S14_Q_CAP];
+    let mut cells = [NO_HANDLE; S14_Q_CAP];
+    for i in 0..len {
+        houses[i] = S14_Q_HOUSE[i].swap(NO_HANDLE, Relaxed);
+        refunds[i] = S14_Q_REFUND[i].swap(0, Relaxed);
+        cells[i] = S14_Q_CONYARD_CELL[i].swap(NO_HANDLE, Relaxed);
+    }
+    for i in 0..len {
+        if houses[i] != NO_HANDLE {
+            f(House(houses[i]), refunds[i], Cell(cells[i]));
+        }
+    }
+}
+
+/// Queue of `P18_MICRO_DODGE` dodges decided in read-only `on_decide`, drained in `on_frame`.
+const MISS_Q_CAP: usize = 32;
+static MISS_Q_UNIT: [AtomicI64; MISS_Q_CAP] = [const { AtomicI64::new(NO_HANDLE) }; MISS_Q_CAP];
+static MISS_Q_VHOUSE: [AtomicI64; MISS_Q_CAP] = [const { AtomicI64::new(NO_HANDLE) }; MISS_Q_CAP];
+static MISS_Q_AHOUSE: [AtomicI64; MISS_Q_CAP] = [const { AtomicI64::new(NO_HANDLE) }; MISS_Q_CAP];
+static MISS_Q_LEN: AtomicU32 = AtomicU32::new(0);
+
+/// Per-unit throttle table for `P18` `"MISS"` floating text (prevents spam in big battles).
+const MISS_CD_CAP: usize = 64;
+static MISS_CD_UNIT: [AtomicI64; MISS_CD_CAP] = [const { AtomicI64::new(NO_HANDLE) }; MISS_CD_CAP];
+static MISS_CD_UNTIL: [AtomicI32; MISS_CD_CAP] = [const { AtomicI32::new(0) }; MISS_CD_CAP];
+static MISS_CD_CURSOR: AtomicU32 = AtomicU32::new(0);
+
+pub fn queue_miss_dodge(victim: Techno, victim_house: House, attacker_house: House) {
+    let len = MISS_Q_LEN.load(Relaxed) as usize;
+    if len < MISS_Q_CAP {
+        MISS_Q_UNIT[len].store(victim.0, Relaxed);
+        MISS_Q_VHOUSE[len].store(victim_house.0, Relaxed);
+        MISS_Q_AHOUSE[len].store(attacker_house.0, Relaxed);
+        MISS_Q_LEN.store((len + 1) as u32, Relaxed);
+    }
+}
+
+pub fn drain_miss_dodges(mut f: impl FnMut(Techno, House, House)) {
+    let len = (MISS_Q_LEN.swap(0, Relaxed) as usize).min(MISS_Q_CAP);
+    if len == 0 {
+        return;
+    }
+    let mut units = [NO_HANDLE; MISS_Q_CAP];
+    let mut vhouses = [NO_HANDLE; MISS_Q_CAP];
+    let mut ahouses = [NO_HANDLE; MISS_Q_CAP];
+    for i in 0..len {
+        units[i] = MISS_Q_UNIT[i].swap(NO_HANDLE, Relaxed);
+        vhouses[i] = MISS_Q_VHOUSE[i].swap(NO_HANDLE, Relaxed);
+        ahouses[i] = MISS_Q_AHOUSE[i].swap(NO_HANDLE, Relaxed);
+    }
+    for i in 0..len {
+        if units[i] != NO_HANDLE {
+            f(Techno(units[i]), House(vhouses[i]), House(ahouses[i]));
+        }
+    }
+}
+
+/// Returns `true` if `unit` is allowed to emit a `"MISS"` popup at `now`,
+/// and records a cooldown until `now + cooldown_frames`.
+pub fn allow_miss_popup(unit: Techno, now: i32, cooldown_frames: i32) -> bool {
+    for i in 0..MISS_CD_CAP {
+        if MISS_CD_UNIT[i].load(Relaxed) == unit.0 {
+            if now < MISS_CD_UNTIL[i].load(Relaxed) {
+                return false;
+            }
+            MISS_CD_UNTIL[i].store(now + cooldown_frames, Relaxed);
+            return true;
+        }
+    }
+    for i in 0..MISS_CD_CAP {
+        if MISS_CD_UNIT[i].load(Relaxed) == NO_HANDLE || now >= MISS_CD_UNTIL[i].load(Relaxed) {
+            MISS_CD_UNIT[i].store(unit.0, Relaxed);
+            MISS_CD_UNTIL[i].store(now + cooldown_frames, Relaxed);
+            return true;
+        }
+    }
+    let idx = (MISS_CD_CURSOR.fetch_add(1, Relaxed) as usize) % MISS_CD_CAP;
+    MISS_CD_UNIT[idx].store(unit.0, Relaxed);
+    MISS_CD_UNTIL[idx].store(now + cooldown_frames, Relaxed);
+    true
+}
+
+/// Per-attacker 5-frame internal cooldown table for `P19_CHAIN_LIGHTNING`.
+const CHAIN_CD_CAP: usize = 64;
+static CHAIN_CD_UNIT: [AtomicI64; CHAIN_CD_CAP] =
+    [const { AtomicI64::new(NO_HANDLE) }; CHAIN_CD_CAP];
+static CHAIN_CD_UNTIL: [AtomicI32; CHAIN_CD_CAP] = [const { AtomicI32::new(0) }; CHAIN_CD_CAP];
+static CHAIN_CD_CURSOR: AtomicU32 = AtomicU32::new(0);
+
+pub fn allow_chain_lightning(attacker: Techno, now: i32, cooldown_frames: i32) -> bool {
+    for i in 0..CHAIN_CD_CAP {
+        if CHAIN_CD_UNIT[i].load(Relaxed) == attacker.0 {
+            if now < CHAIN_CD_UNTIL[i].load(Relaxed) {
+                return false;
+            }
+            CHAIN_CD_UNTIL[i].store(now + cooldown_frames, Relaxed);
+            return true;
+        }
+    }
+    for i in 0..CHAIN_CD_CAP {
+        if CHAIN_CD_UNIT[i].load(Relaxed) == NO_HANDLE || now >= CHAIN_CD_UNTIL[i].load(Relaxed) {
+            CHAIN_CD_UNIT[i].store(attacker.0, Relaxed);
+            CHAIN_CD_UNTIL[i].store(now + cooldown_frames, Relaxed);
+            return true;
+        }
+    }
+    let idx = (CHAIN_CD_CURSOR.fetch_add(1, Relaxed) as usize) % CHAIN_CD_CAP;
+    CHAIN_CD_UNIT[idx].store(attacker.0, Relaxed);
+    CHAIN_CD_UNTIL[idx].store(now + cooldown_frames, Relaxed);
+    true
+}
+
+/// `G14_COUNTER_PROTOCOL`: light/medium units mind-controlled from a G14 house,
+/// automatically freed via `Action::clear_mind_control` after 60 frames (4 game sec).
+const MC_RELEASE_CAP: usize = 64;
+static MC_UNIT: [AtomicI64; MC_RELEASE_CAP] = [const { AtomicI64::new(NO_HANDLE) }; MC_RELEASE_CAP];
+static MC_DUE: [AtomicI32; MC_RELEASE_CAP] = [const { AtomicI32::new(0) }; MC_RELEASE_CAP];
+static MC_LEN: AtomicU32 = AtomicU32::new(0);
+
+pub fn schedule_mc_release(unit: Techno, due_frame: i32) {
+    let len = (MC_LEN.load(Relaxed) as usize).min(MC_RELEASE_CAP);
+    for i in 0..len {
+        if MC_UNIT[i].load(Relaxed) == unit.0 {
+            MC_DUE[i].store(due_frame, Relaxed);
+            return;
+        }
+    }
+    if len < MC_RELEASE_CAP {
+        MC_UNIT[len].store(unit.0, Relaxed);
+        MC_DUE[len].store(due_frame, Relaxed);
+        MC_LEN.store((len + 1) as u32, Relaxed);
+    }
+}
+
+pub fn drain_due_mc_releases(now: i32, mut on_due: impl FnMut(Techno)) {
+    let len = (MC_LEN.load(Relaxed) as usize).min(MC_RELEASE_CAP);
+    if len == 0 {
+        return;
+    }
+    let mut write = 0usize;
+    for read in 0..len {
+        let raw = MC_UNIT[read].load(Relaxed);
+        let due = MC_DUE[read].load(Relaxed);
+        if raw == NO_HANDLE {
+            continue;
+        }
+        if now >= due {
+            on_due(Techno(raw));
+        } else {
+            if write != read {
+                MC_UNIT[write].store(raw, Relaxed);
+                MC_DUE[write].store(due, Relaxed);
+            }
+            write += 1;
+        }
+    }
+    for i in write..len {
+        MC_UNIT[i].store(NO_HANDLE, Relaxed);
+        MC_DUE[i].store(0, Relaxed);
+    }
+    MC_LEN.store(write as u32, Relaxed);
+}
+
+/// `S12_VEIN_RESONANCE` / `S17_QUEST_TYCOON`: per-harvester & per-slave `Storage`
+/// tracker to detect positive unload deltas safely across ticks.
+const MINER_CAP: usize = 160;
+static MINER_HANDLE: [AtomicI64; MINER_CAP] = [const { AtomicI64::new(NO_HANDLE) }; MINER_CAP];
+static MINER_STORAGE: [AtomicI32; MINER_CAP] = [const { AtomicI32::new(0) }; MINER_CAP];
+static MINER_SEEN_FRAME: [AtomicI32; MINER_CAP] = [const { AtomicI32::new(0) }; MINER_CAP];
+
+/// Updates tracked storage for a live harvester/slave and returns the positive
+/// decrease in bales (`prev - current`) when `prev > current`.
+pub fn update_miner_storage(unit: Techno, current: i32, now: i32) -> i32 {
+    let mut empty_idx = None;
+    for i in 0..MINER_CAP {
+        let h = MINER_HANDLE[i].load(Relaxed);
+        if h == unit.0 {
+            let prev = MINER_STORAGE[i].swap(current, Relaxed);
+            MINER_SEEN_FRAME[i].store(now, Relaxed);
+            return (prev - current).max(0);
+        }
+        if empty_idx.is_none() && (h == NO_HANDLE || now - MINER_SEEN_FRAME[i].load(Relaxed) > 45)
+        {
+            empty_idx = Some(i);
+        }
+    }
+    if let Some(i) = empty_idx {
+        MINER_HANDLE[i].store(unit.0, Relaxed);
+        MINER_STORAGE[i].store(current, Relaxed);
+        MINER_SEEN_FRAME[i].store(now, Relaxed);
+    }
+    0
+}
+
+pub fn prune_stale_miners(now: i32) {
+    for i in 0..MINER_CAP {
+        let h = MINER_HANDLE[i].load(Relaxed);
+        if h != NO_HANDLE && now - MINER_SEEN_FRAME[i].load(Relaxed) > 45 {
+            MINER_HANDLE[i].store(NO_HANDLE, Relaxed);
+            MINER_STORAGE[i].store(0, Relaxed);
+        }
+    }
+}
 
 /// Queue of berserk-tracked units (P07) so we can cleanly strip the red tint
 /// and buff if they get healed back above 50% HP.
@@ -172,24 +549,19 @@ static BERSERK_UNITS: [AtomicI64; BERSERK_CAP] = [const { AtomicI64::new(NO_HAND
 static BERSERK_LEN: AtomicU32 = AtomicU32::new(0);
 
 /// Queue of newly created in-limbo factory objects (`OnMap == 0` at `Event::BIRTH`)
-/// waiting to exit onto the map (`OnMap == 1`) before finalizing G05/S03/P09/passives.
+/// waiting to exit onto the map (`OnMap == 1`) before finalizing hooks.
 const LIMBO_CAP: usize = 128;
 static LIMBO_UNITS: [AtomicI64; LIMBO_CAP] = [const { AtomicI64::new(NO_HANDLE) }; LIMBO_CAP];
 static LIMBO_LEN: AtomicU32 = AtomicU32::new(0);
 
 /// In-memory mirror of free/summoned unit handles so `S08_FIELD_SALVAGE` and
-/// `G05_SWARM_DOCTRINE` still recognize free units even if `ObjectVar::get`
+/// `G22_BONE_FORGE` still recognize free units even if `ObjectVar::get`
 /// returns `Status::Gone` on a dead object during `Event::KILLED`.
-const FREE_CAP: usize = 256;
+const FREE_CAP: usize = 512;
 static FREE_HANDLES: [AtomicI64; FREE_CAP] = [const { AtomicI64::new(NO_HANDLE) }; FREE_CAP];
 static FREE_CURSOR: AtomicU32 = AtomicU32::new(0);
 
-/// Cached list of non-multiplayer / unbuildable TechnoTypes (TechLevel outside
-/// `1..=10`, zero/negative Cost, no playable Owner, or `Slaved=yes`), populated
-/// once during `setup_triggers`. `P14_SECRET_PROTOCOL` forbids these via
-/// `Action::allow_type(..., false)` before setting `IgnorePrerequisites = 1` so
-/// civilians, animals, campaign/cut units, `MISSING CAMEO` placeholders, dry-map
-/// shipyards, and internal clones (`YURI2`, etc.) never pollute the sidebar.
+/// Cached list of non-multiplayer / unbuildable TechnoTypes for `P14_SECRET_PROTOCOL`.
 const NON_PLAYABLE_CAP: usize = 1024;
 static NON_PLAYABLE_TYPES: [AtomicI64; NON_PLAYABLE_CAP] =
     [const { AtomicI64::new(NO_HANDLE) }; NON_PLAYABLE_CAP];
@@ -232,7 +604,8 @@ pub fn init_houses() {
             slot.house_index.store(idx, Relaxed);
             slot.side.store(side as u32, Relaxed);
             slot.human.store(human, Relaxed);
-            slot.mask.store(0, Relaxed);
+            slot.mask_words[0].store(0, Relaxed);
+            slot.mask_words[1].store(0, Relaxed);
             slot.picked_packed.store(0, Relaxed);
             slot.ai_pick_frame.store(0, Relaxed);
             count += 1;
@@ -270,7 +643,6 @@ fn detect_combatant_side(house: House) -> Option<Side> {
             return Some(Side::Yuri);
         }
     }
-    // Fallback by known YR country names.
     if eq_ignore_ascii_case(country_name, "YuriCountry") {
         Some(Side::Yuri)
     } else if eq_ignore_ascii_case(country_name, "Russians")
@@ -294,8 +666,8 @@ pub fn slot_of(house: House) -> Option<&'static HouseSlot> {
     None
 }
 
-pub fn house_mask(house: House) -> u64 {
-    slot_of(house).map_or(0, HouseSlot::mask)
+pub fn house_mask(house: House) -> AugmentMask {
+    slot_of(house).map_or(AugmentMask::EMPTY, HouseSlot::mask)
 }
 
 pub fn active_slots() -> &'static [HouseSlot] {
@@ -325,22 +697,55 @@ pub fn slot_by_house_index(house_index: u8) -> Option<&'static HouseSlot> {
 }
 
 pub fn enable_lazy_trigger_for(aug_id: u8) {
-    let handle = match aug_id {
+    let enable = |h: i64| {
+        if h != NO_HANDLE {
+            let _ = TriggerRef(h).set_enabled(true);
+        }
+    };
+    match aug_id {
         id::P02_DOUBLE_SALVO | id::P10_IRON_TIDE | id::P11_PRISM_MATRIX => {
-            TRIG_SALVO_FIRE.load(Relaxed)
+            enable(TRIG_SALVO_FIRE.load(Relaxed));
         }
         id::P03_SECOND_WIND
         | id::S09_JEWELED_ROUNDS
         | id::G10_GIANT_SLAYER
         | id::G12_ARMOR_PIERCER
-        | id::P13_THE_COLLECTOR => TRIG_DAMAGE_DECIDE.load(Relaxed),
-        id::P07_BERSERKER_BLOOD => TRIG_BERSERK.load(Relaxed),
-        id::G04_REACTIVE_ARMOR => TRIG_REFLECT.load(Relaxed),
-        id::G11_VETERAN_CRADLE => TRIG_PROMOTED.load(Relaxed),
-        _ => NO_HANDLE,
-    };
-    if handle != NO_HANDLE {
-        let _ = TriggerRef(handle).set_enabled(true);
+        | id::P13_THE_COLLECTOR
+        | id::G14_COUNTER_PROTOCOL
+        | id::P18_MICRO_DODGE
+        | id::P19_CHAIN_LIGHTNING => {
+            enable(TRIG_DAMAGE_DECIDE.load(Relaxed));
+            if aug_id == id::G14_COUNTER_PROTOCOL {
+                enable(TRIG_MIND_TRANSFER.load(Relaxed));
+            }
+            if aug_id == id::P19_CHAIN_LIGHTNING {
+                enable(TRIG_ON_HIT_DMG.load(Relaxed));
+            }
+        }
+        id::G20_TESLA_PARALYSIS => {
+            enable(TRIG_ON_HIT_DMG.load(Relaxed));
+        }
+        id::P07_BERSERKER_BLOOD => enable(TRIG_BERSERK.load(Relaxed)),
+        id::G04_REACTIVE_ARMOR => enable(TRIG_REFLECT.load(Relaxed)),
+        id::G11_VETERAN_CRADLE => enable(TRIG_PROMOTED.load(Relaxed)),
+        id::S14_WAR_INSURANCE => {
+            enable(TRIG_FATAL_BLDG.load(Relaxed));
+            enable(TRIG_FATAL_CONYARD.load(Relaxed));
+            enable(TRIG_DEFEAT.load(Relaxed));
+        }
+        id::S15_FORTIFY_POSITION => {
+            enable(TRIG_DEPLOYED.load(Relaxed));
+            enable(TRIG_GARRISON_ADD.load(Relaxed));
+            enable(TRIG_GARRISON_REM.load(Relaxed));
+        }
+        id::G15_IRON_CHARGE => {
+            enable(TRIG_CRUSHED.load(Relaxed));
+        }
+        id::G21_IFV_ARMOR => {
+            enable(TRIG_IFV_ADD.load(Relaxed));
+            enable(TRIG_IFV_REM.load(Relaxed));
+        }
+        _ => {}
     }
 }
 
@@ -371,10 +776,7 @@ pub fn drain_collector_exec(mut f: impl FnMut(House, Cell)) {
     }
 }
 
-/// Lightweight runtime captive tracker for non-P09 stock `MIND` units so they
-/// still take normal 50-damage overload ticks at 4..6 captives even though
-/// `[CombatDamage] OverloadCount` starts at 6 (keeping P09 `MIND2` free of
-/// overload sparks/sound/rocking at 1..6 captives).
+/// Lightweight runtime captive tracker for non-P09 stock `MIND` units.
 const STOCK_MIND_CAP: usize = 16;
 const STOCK_MIND_CAPTIVES: usize = 8;
 
@@ -437,9 +839,6 @@ pub fn record_stock_mind_captive(mind: Techno, victim: Techno) {
     }
 }
 
-/// Visits every tracked stock `MIND`, pruning stale captives via `still_held`
-/// and invoking `on_overload(mind)` when a live non-P09 `MIND` holds 4..=6
-/// captives and 60 frames have elapsed since its last tick.
 pub fn tick_stock_minds(
     now: i32,
     mut mind_owner: impl FnMut(Techno) -> Option<House>,
@@ -480,7 +879,6 @@ pub fn tick_stock_minds(
         if (4..=6).contains(&live_count) {
             let last = slot.last_tick.load(Relaxed);
             if last == 0 {
-                // Match retail OverloadFrames[0]=30 grace delay before first tick.
                 slot.last_tick.store(now - 30, Relaxed);
             } else if now - last >= 60 {
                 slot.last_tick.store(now, Relaxed);
@@ -625,7 +1023,6 @@ pub fn retain_limbo(mut keep: impl FnMut(Techno) -> bool) {
     if len == 0 {
         return;
     }
-    // Snapshot current entries so callbacks spawning new objects cannot corrupt iteration.
     let mut local = [NO_HANDLE; LIMBO_CAP];
     for (dst, src) in local[..len].iter_mut().zip(&LIMBO_UNITS[..len]) {
         *dst = src.swap(NO_HANDLE, Relaxed);
