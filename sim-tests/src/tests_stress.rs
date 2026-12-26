@@ -13,8 +13,8 @@ use vera20k_skirmish_launch::skirmish_launch::{
 use vera20k_wasm_ext::client::CLIENT_FRAME_BUDGET;
 use vera20k_wasm_ext::{
     ActionParams, ClientEvent, ClientHost, ClientModule, FindPage, Invalid, Limits, NAME_COUNTRY,
-    NAME_SUPER_WEAPON, NAME_VARIABLE, NodeInit, Order, Query, SCOPE_HOUSES, SCOPE_SUPER_WEAPONS,
-    Source, Status, property_id,
+    NAME_SUPER_WEAPON, NAME_VARIABLE, NodeInit, Order, Query, SCOPE_HOUSES, SCOPE_OBJECTS,
+    SCOPE_SUPER_WEAPONS, Source, Status, property_id,
 };
 
 use crate::harness::{MAP_LAND, Match, mod_dir, retail_dir};
@@ -281,10 +281,14 @@ struct MockClientHost {
     viewer: i64,
     is_spectator: bool,
     houses: Vec<MockHouse>,
+    /// Simulated `HexNativeSw` global count of active native superweapons across ALL houses.
+    global_native_sw_timers: i64,
     /// Simulated native `ShowTimer=yes` superweapon count for bottom-right stacking check.
     native_super_timers: usize,
     /// Simulated `HexIronNext` value for viewer (`0` = ready/paused, `> frame` = recharging).
     iron_next: i64,
+    /// Simulated currently selected battlefield unit `(entity_handle, owner_house_handle)`.
+    selected_unit: Option<(i64, i64)>,
     /// Intentionally small `find` page size to force multi-page `collect_all_houses`.
     find_page_cap: usize,
     next_node_id: i64,
@@ -298,6 +302,7 @@ struct MockClientHost {
     p_defeated: i32,
     p_index: i32,
     p_type: i32,
+    p_owner: i32,
     p_visible: i32,
     p_enabled: i32,
     p_label: i32,
@@ -325,6 +330,7 @@ impl MockClientHost {
             "HexSecretUntil",
             "HexQuestProg",
             "HexLastStandOn",
+            "HexNativeSw",
         ]
         .iter()
         .enumerate()
@@ -337,8 +343,10 @@ impl MockClientHost {
             viewer: KIND_HOUSE | 3, // first combatant (after Neutral + Special)
             is_spectator: false,
             houses: Vec::new(),
+            global_native_sw_timers: 0,
             native_super_timers: 0,
             iron_next: 0,
+            selected_unit: None,
             find_page_cap: 12,
             next_node_id: 1,
             nodes: HashMap::new(),
@@ -351,6 +359,7 @@ impl MockClientHost {
             p_defeated: property_id("IsDefeated").expect("IsDefeated prop"),
             p_index: property_id("Index").expect("Index prop"),
             p_type: property_id("Type").expect("Type prop"),
+            p_owner: property_id("Owner").expect("Owner prop"),
             p_visible: property_id("Visible").expect("Visible prop"),
             p_enabled: property_id("Enabled").expect("Enabled prop"),
             p_label: property_id("Label").expect("Label prop"),
@@ -472,6 +481,13 @@ impl ClientHost for MockClientHost {
         if prop == self.p_type && (reference & 0xFFFF_0000) == 0x0007_0000 {
             return Ok((KIND_TYPE | 77, Status::Ok));
         }
+        if prop == self.p_owner {
+            if let Some((ent, owner)) = self.selected_unit {
+                if reference == ent {
+                    return Ok((owner, Status::Ok));
+                }
+            }
+        }
         if let Some((idx, h)) = self
             .houses
             .iter()
@@ -498,6 +514,21 @@ impl ClientHost for MockClientHost {
     }
 
     fn find(&mut self, query: &Query, cap: usize) -> Result<(FindPage, Status), Invalid> {
+        if query.scope == SCOPE_OBJECTS {
+            let found = match self.selected_unit {
+                Some((ent, _)) if cap > 0 => vec![(ent, ent)],
+                _ => Vec::new(),
+            };
+            return Ok((
+                FindPage {
+                    scanned: found.len() as u64,
+                    found,
+                    resume: None,
+                    skipped: 0,
+                },
+                Status::Ok,
+            ));
+        }
         if query.scope == SCOPE_SUPER_WEAPONS {
             let found: Vec<(i64, i64)> = (0..self.native_super_timers.min(cap))
                 .map(|i| {
@@ -570,6 +601,9 @@ impl ClientHost for MockClientHost {
             if let Some(h) = self.houses.iter().find(|h| h.handle == scope) {
                 return Ok((h.picked, Status::Ok));
             }
+        }
+        if var == self.vars["HexNativeSw"] {
+            return Ok((self.global_native_sw_timers, Status::Ok));
         }
         if var == self.vars["HexIronNext"] && scope == self.viewer {
             return Ok((self.iron_next, Status::Ok));
@@ -799,15 +833,22 @@ fn ui_wasm_32_player_intel_pagination_and_8_player_auto_hide() {
     assert!(labels_8.iter().any(|l| l.starts_with("AI8·")));
     assert!(!labels_8.iter().any(|l| l.contains("/1")));
 
-    // ---- Bottom-right superweapon-style countdown checks ----
-    // 1. Next round countdown lives in BottomRight (`Hold == 8`, `Backdrop == 1`).
-    let round_timer = host
-        .nodes
-        .values()
-        .find(|n| n.visible && n.hold == 8 && n.backdrop == 1 && n.label.starts_with("第 2 轮黄金  "))
-        .expect("next round countdown must render in BottomRight with black backdrop");
-    let base_y = round_timer.y;
-    assert_eq!(round_timer.x, 171, "flush with native superweapon timer right margin");
+    // ---- Top-right HUD round countdown + bottom-right augment timer checks ----
+    // 1. Next round countdown lives cleanly inside the top-right HUD (`Hold == 2`), NOT bottom-right!
+    assert!(
+        host.nodes
+            .values()
+            .any(|n| n.visible && n.hold == 2 && n.label.starts_with("白银→黄金→棱彩 · 第 2 轮 ")),
+        "next round countdown must live in top-right HUD, got {:?}",
+        host.visible_labels()
+    );
+    assert!(
+        !host
+            .nodes
+            .values()
+            .any(|n| n.visible && n.hold == 8 && n.label.contains("第 2 轮")),
+        "next round countdown must NOT appear in bottom-right stack"
+    );
 
     // 2. While G06 Iron Curtain is unused (`iron_next == 0`), NO iron countdown row is shown!
     assert!(
@@ -818,27 +859,176 @@ fn ui_wasm_32_player_intel_pagination_and_8_player_auto_hide() {
         "unused G06 Iron Curtain must NOT show a ticking countdown"
     );
 
-    // 3. Once G06 is used (`iron_next > frame`), `紧急铁幕支援  MM:SS` appears right above it;
-    //    and when 2 native superweapon timers are active, Hextech timers shift up cleanly above them!
+    // 3. Once G06 is used (`iron_next > frame`), `紧急铁幕支援  MM:SS` appears in BottomRight;
+    //    and when enemy/allied native superweapon timers exist (reported via `HexNativeSw`),
+    //    Hextech augment timers shift cleanly ABOVE them even when `client_find` returns 0!
     host.iron_next = i64::from(host.frame + 3600); // 04:00 remaining
-    host.native_super_timers = 2;
+    host.global_native_sw_timers = 0;
+    module.begin_frame();
+    module.render(&mut host, 1.0 / 60.0, 0.0).expect("base iron render");
+    let base_iron_y = host
+        .nodes
+        .values()
+        .find(|n| n.visible && n.hold == 8 && n.backdrop == 1 && n.label == "紧急铁幕支援  04:00")
+        .expect("recharging G06 Iron Curtain countdown must render in BottomRight")
+        .y;
+
+    host.global_native_sw_timers = 2; // e.g. 2 enemy Iron Curtains/Nukes (invisible to client_find!)
+    host.native_super_timers = 0;
     module.begin_frame();
     module.render(&mut host, 1.0 / 60.0, 0.0).expect("timer shift render");
 
-    let shifted_round = host
-        .nodes
-        .values()
-        .find(|n| n.visible && n.hold == 8 && n.label.starts_with("第 2 轮黄金  "))
-        .expect("round timer still visible");
-    assert_eq!(
-        shifted_round.y,
-        base_y + 2 * 19 + 4,
-        "Hextech timers must shift cleanly above active native superweapon timers"
-    );
-    let iron_row = host
+    let shifted_iron = host
         .nodes
         .values()
         .find(|n| n.visible && n.hold == 8 && n.label == "紧急铁幕支援  04:00")
-        .expect("recharging G06 Iron Curtain countdown must render in BottomRight");
-    assert_eq!(iron_row.y, shifted_round.y + 19);
+        .expect("recharging G06 Iron Curtain countdown still visible above enemy supers");
+    assert_eq!(
+        shifted_iron.y,
+        base_iron_y + 2 * 19 + 4,
+        "Hextech timers must shift cleanly above enemy/allied native superweapons via HexNativeSw"
+    );
+    assert_eq!(shifted_iron.x, 171, "flush with native superweapon timer right margin");
+}
+
+fn send_event_and_render(module: &mut ClientModule, host: &mut MockClientHost, ev: ClientEvent) {
+    module.begin_frame();
+    module.events(host, &[ev]).expect("client_on_events");
+    module.render(host, 1.0 / 60.0, 0.0).expect("client_on_render");
+}
+
+#[test]
+fn ui_wasm_click_enemy_pops_hex_icons_and_hover_shows_details() {
+    let bytes = std::fs::read(mod_dir().join("ui.wasm")).expect("read compiled ui.wasm");
+    let mut module =
+        ClientModule::load(&bytes, Limits::MOD, CLIENT_FRAME_BUDGET).expect("load ui.wasm");
+    let mut host = MockClientHost::new(32);
+
+    // Give AI12 (index 2 + 11 = 13 in host.houses: Neutral, Special, self, AI2..AI12)
+    // 3 distinct augments across Silver / Gold / Prismatic.
+    let ai12_house = host.houses[2 + 11].handle;
+    host.houses[2 + 11].picked = pack_picked([
+        id::S01_WAR_BONDS,
+        id::G03_GHOST_ARMOR,
+        id::P10_IRON_TIDE,
+        0,
+    ]);
+
+    module.init(&mut host).expect("client_init");
+    module.start(&mut host).expect("client_on_start");
+    module.begin_frame();
+    module.render(&mut host, 1.0 / 60.0, 0.0).expect("initial render");
+
+    // 1. Nothing selected -> Target Inspector stays hidden.
+    assert!(!host.visible_labels().iter().any(|l| l.starts_with("目标 · ")));
+
+    // 2. Selecting own unit -> Target Inspector stays hidden.
+    host.selected_unit = Some((1001, host.viewer));
+    send_event_and_render(
+        &mut module,
+        &mut host,
+        ClientEvent {
+            kind: 5, // SelectionChanged
+            source: Source::Mod,
+            reference: 0,
+            id: -1,
+            value: 0,
+            data: Vec::new(),
+        },
+    );
+    assert!(!host.visible_labels().iter().any(|l| l.starts_with("目标 · ")));
+
+    // 3. Clicking an AI12 enemy unit -> bottom-center Target Inspector pops up with 4 hex slots!
+    host.selected_unit = Some((2002, ai12_house));
+    send_event_and_render(
+        &mut module,
+        &mut host,
+        ClientEvent {
+            kind: 5, // SelectionChanged
+            source: Source::Mod,
+            reference: 0,
+            id: -1,
+            value: 0,
+            data: Vec::new(),
+        },
+    );
+    let labels = host.visible_labels();
+    assert!(
+        labels.iter().any(|l| l.starts_with("目标 · AI12·") && l.ends_with("[敌]")),
+        "expected Target Inspector header for AI12, got {labels:?}"
+    );
+    assert!(labels.iter().any(|l| l == "悬停图标查看海克斯详情"));
+
+    // Locate the 2nd Target Inspector medallion (`Hold == 7`, `x == -29`, Gold frame for G03).
+    let slot1_node = host
+        .nodes
+        .iter()
+        .find(|(_, n)| {
+            n.visible && n.hold == 7 && n.x == -29 && n.art == "hex_slot_gold.png"
+        })
+        .map(|(&h, _)| h)
+        .expect("Target Inspector slot 1 Gold medallion must be visible");
+
+    // 4. Hover slot 1 -> Target tooltip pops up right above with full G03 details!
+    send_event_and_render(
+        &mut module,
+        &mut host,
+        ClientEvent {
+            kind: 1, // Hover enter
+            source: Source::Mod,
+            reference: slot1_node,
+            id: -1,
+            value: 1,
+            data: Vec::new(),
+        },
+    );
+    let hov_labels = host.visible_labels();
+    assert!(
+        hov_labels.iter().any(|l| l == "幽灵装甲"),
+        "hovering slot 1 must display G03 name, got {hov_labels:?}"
+    );
+    assert!(
+        hov_labels
+            .iter()
+            .any(|l| l.contains("AI12") && l.contains("黄金") && l.contains("突袭")),
+        "hover tooltip tag must include owner, tier and tag: {hov_labels:?}"
+    );
+    assert!(
+        hov_labels
+            .iter()
+            .any(|l| l.contains("永久潜行")),
+        "hover tooltip must show full description"
+    );
+
+    // 5. Mouse leaves slot 1 -> detail tooltip hides while medallions stay visible.
+    send_event_and_render(
+        &mut module,
+        &mut host,
+        ClientEvent {
+            kind: 1, // Hover leave
+            source: Source::Mod,
+            reference: slot1_node,
+            id: -1,
+            value: 0,
+            data: Vec::new(),
+        },
+    );
+    assert!(!host.visible_labels().iter().any(|l| l == "幽灵装甲"));
+    assert!(host.visible_labels().iter().any(|l| l.starts_with("目标 · AI12·")));
+
+    // 6. Click empty ground (deselect) -> Target Inspector hides cleanly.
+    host.selected_unit = None;
+    send_event_and_render(
+        &mut module,
+        &mut host,
+        ClientEvent {
+            kind: 5, // SelectionChanged
+            source: Source::Mod,
+            reference: 0,
+            id: -1,
+            value: 0,
+            data: Vec::new(),
+        },
+    );
+    assert!(!host.visible_labels().iter().any(|l| l.starts_with("目标 · ")));
 }

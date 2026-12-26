@@ -32,6 +32,7 @@ vera20k_sdk::vars! {
     pub static SECRET_UNTIL: HouseVar = ("HexSecUntil", Private, 0);
     pub static QUEST_PROG: HouseVar = ("HexQuestProg", Public, 0);
     pub static LAST_STAND_ON: HouseVar = ("HexLastStand", Public, 0);
+    pub static NATIVE_SW_TIMERS: GlobalVar = ("HexNativeSw", Public, 0);
     pub static SECOND_WIND_USED: ObjectVar = ("HexSWUsed", Private, 0);
     pub static FREE_UNIT: ObjectVar = ("HexFreeUnit", Private, 0);
     pub static BIRTH_DONE: ObjectVar = ("HexBirthDone", Private, 0);

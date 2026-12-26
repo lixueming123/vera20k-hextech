@@ -247,6 +247,8 @@ pub mod var {
     pub const QUEST_PROG: &str = "HexQuestProg";
     /// House Public: 1 while `G16_LAST_STAND` comeback buff is active.
     pub const LAST_STAND_ON: &str = "HexLastStand";
+    /// Global Public: total active `ShowTimer=yes` native superweapon timer lines across all houses.
+    pub const NATIVE_SW_TIMERS: &str = "HexNativeSw";
     /// Object Private: 0 = unused; > 0 = expiry frame of P03 Second Wind's unkillable window.
     pub const SECOND_WIND_USED: &str = "HexSWUsed";
     /// Object Private: 1 for free bonus/summoned units (never refunded by S08 Field Salvage).

@@ -8,6 +8,8 @@
 //! - Per-card independent Hextech Dice reroll buttons directly beneath each card
 //!   (`Shift+1/2/3`, 1 free reroll per card per round, +2 with `S10_DICE_MANIAC`)
 //! - Top-right 4-slot pointy-top hexagonal HUD + paginated All-Players Intel (up to 36 players, 8/page)
+//! - Bottom-center click-to-inspect Opponent Hextech Popup (click any enemy/ally unit to view
+//!   its 4 hex medallions and hover any icon for full details)
 #![no_std]
 
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, Ordering::Relaxed};
@@ -19,14 +21,19 @@ use hextech_data::{
     unpack_plan_tier, unpack_rerolls, var,
 };
 use vera20k_sdk::client::{self, prelude::*};
-use vera20k_sdk::{Find, Relation};
+use vera20k_sdk::{Find, Op, Relation};
 
 // ------------------------------------------------------------------ Layout
 
 const TOP: i64 = 1;
 const TOP_RIGHT: i64 = 2;
 const MIDDLE: i64 = 4;
+const BOTTOM: i64 = 7;
 const BOTTOM_RIGHT: i64 = 8;
+
+/// Horizontal centers of the 4 `50 x 50` hex medallions inside the bottom-center
+/// Target Hextech Inspector (`246 x 118`, exact `11px` outer symmetry with `8px` gaps).
+const TGT_SLOT_XS: [i64; MAX_ROUNDS] = [-87, -29, 29, 87];
 
 /// Leaves room for the right-hand YR sidebar (`TopRight` X is inset inward from right edge).
 const SIDEBAR_OFFSET: i64 = 180;
@@ -316,6 +323,29 @@ static TOOLTIP_TAG: Item = Item::NEW;
 static TOOLTIP_DESC1: Item = Item::NEW;
 static TOOLTIP_DESC2: Item = Item::NEW;
 
+// Bottom-center Selected-Target Hextech Inspector (246 x 118, pops up when clicking
+// any enemy/ally unit on the battlefield, or any player's unit while spectating).
+static TGT_BG: Item = Item::NEW;
+static TGT_TITLE: Item = Item::NEW;
+static TGT_HINT: Item = Item::NEW;
+static TGT_SLOT_FRAMES: [Item; MAX_ROUNDS] = [const { Item::NEW }; MAX_ROUNDS];
+static TGT_SLOT_ICONS: [Item; MAX_ROUNDS] = [const { Item::NEW }; MAX_ROUNDS];
+static TGT_SLOT_QBARS: [Item; MAX_ROUNDS] = [const { Item::NEW }; MAX_ROUNDS];
+static TGT_SLOT_QLBLS: [Item; MAX_ROUNDS] = [const { Item::NEW }; MAX_ROUNDS];
+static TGT_TIP_BG: Item = Item::NEW;
+static TGT_TIP_TITLE: Item = Item::NEW;
+static TGT_TIP_TAG: Item = Item::NEW;
+static TGT_TIP_DESC1: Item = Item::NEW;
+static TGT_TIP_DESC2: Item = Item::NEW;
+
+static SEL_DIRTY: AtomicBool = AtomicBool::new(true);
+static SEL_LAST_POLL: AtomicI32 = AtomicI32::new(-100);
+static INSPECT_HOUSE: AtomicI64 = AtomicI64::new(NO_HANDLE);
+static INSPECT_DISP_NUM: AtomicU32 = AtomicU32::new(0);
+static INSPECT_IS_HUMAN: AtomicBool = AtomicBool::new(false);
+static INSPECT_CCODE: AtomicU32 = AtomicU32::new(0);
+static INSPECT_REL_FLAGS: AtomicU32 = AtomicU32::new(0);
+
 // Single-player Debug Augment Picker (`Shift+F8`, auto-disabled in multiplayer; 3x8 = 24 slots)
 const DBG_GRID_SLOTS: usize = 24;
 static DBG_BG: Item = Item::NEW;
@@ -345,7 +375,8 @@ static DEBUG_SLOT_IDS: [AtomicU32; DBG_GRID_SLOTS] = [const { AtomicU32::new(0) 
 /// Hovered Debug Picker slot (`-1` = none, `0..14` = grid button index).
 static DEBUG_HOVERED: AtomicI32 = AtomicI32::new(-1);
 /// Hover target encoding: `-1` none, `0..MAX_ROUNDS` own HUD hex slot,
-/// `100 + row * MAX_ROUNDS + slot` Intel hex slot.
+/// `100 + row * MAX_ROUNDS + slot` Intel hex slot,
+/// `200 + slot` Selected-Target Inspector hex slot.
 static HOVERED_TARGET: AtomicI32 = AtomicI32::new(-1);
 static LAST_SEEN_ROUND: AtomicI32 = AtomicI32::new(0);
 static LAST_OFFER_PACKED: AtomicU32 = AtomicU32::new(0);
@@ -376,6 +407,7 @@ static VAR_ORBITAL_NEXT: ClientVar = ClientVar::new(var::ORBITAL_NEXT);
 static VAR_SECRET_UNTIL: ClientVar = ClientVar::new(var::SECRET_UNTIL);
 static VAR_QUEST_PROG: ClientVar = ClientVar::new(var::QUEST_PROG);
 static VAR_LAST_STAND: ClientVar = ClientVar::new(var::LAST_STAND_ON);
+static VAR_NATIVE_SW_TIMERS: ClientVar = ClientVar::new(var::NATIVE_SW_TIMERS);
 
 static NOTIFY_OFFER: NotifyName = NotifyName::new(notify::OFFER);
 static NOTIFY_PICKED: NotifyName = NotifyName::new(notify::PICKED);
@@ -424,6 +456,9 @@ fn tooltip_bg_art(tier: Option<Tier>) -> &'static str {
 fn start() {
     INTEL_PAGE.store(0, Relaxed);
     INTEL_TOTAL_PAGES.store(1, Relaxed);
+    SEL_DIRTY.store(true, Relaxed);
+    SEL_LAST_POLL.store(-100, Relaxed);
+    INSPECT_HOUSE.store(NO_HANDLE, Relaxed);
     for i in 0..ALL_HOUSES_CAP {
         COUNTRY_CACHE_HANDLE[i].store(NO_HANDLE, Relaxed);
         COUNTRY_CACHE_DATA[i].store(0, Relaxed);
@@ -1029,7 +1064,175 @@ fn start() {
     );
     TOOLTIP_DESC2.show(false);
 
-    // 5c. Single-player Debug Augment Picker (`Shift+F8`, hidden by default, 3x8 = 24 grid slots)
+    // 5c-bis. Bottom-center Selected-Target Hextech Inspector (`246 x 118` + `304 x 114` tooltip)
+    // Pops up whenever the player clicks an opponent/ally unit on the battlefield (or any unit
+    // while spectating), displaying their 4 hex medallions with hoverable detail tooltips.
+    const TGT_INIT_Y: i64 = DEFAULT_TIMER_BOTTOM_Y + 4;
+    TGT_BG.create(
+        NodeKind::Image,
+        root,
+        &[
+            (Prop::Hold, BOTTOM),
+            (Prop::X, 0),
+            (Prop::Y, TGT_INIT_Y),
+            (Prop::Width, 246),
+            (Prop::Height, 118),
+        ],
+    );
+    TGT_BG.art("hex_hud_panel.png");
+    TGT_BG.show(false);
+
+    TGT_TITLE.create(
+        NodeKind::Text,
+        root,
+        &[
+            (Prop::Hold, BOTTOM),
+            (Prop::X, 0),
+            (Prop::Y, TGT_INIT_Y + 92),
+            (Prop::Width, 222),
+            (Prop::Backdrop, 0),
+        ],
+    );
+    TGT_TITLE.show(false);
+
+    for i in 0..MAX_ROUNDS {
+        let sx = TGT_SLOT_XS[i];
+        let fnode = TGT_SLOT_FRAMES[i].create(
+            NodeKind::Image,
+            root,
+            &[
+                (Prop::Hold, BOTTOM),
+                (Prop::X, sx),
+                (Prop::Y, TGT_INIT_Y + 35),
+                (Prop::Width, 50),
+                (Prop::Height, 50),
+            ],
+        );
+        let _ = fnode.set_hoverable(true);
+        TGT_SLOT_FRAMES[i].art("hex_slot_empty.png");
+        TGT_SLOT_FRAMES[i].show(false);
+
+        TGT_SLOT_ICONS[i].create(
+            NodeKind::Image,
+            root,
+            &[
+                (Prop::Hold, BOTTOM),
+                (Prop::X, sx),
+                (Prop::Y, TGT_INIT_Y + 43),
+                (Prop::Width, 34),
+                (Prop::Height, 34),
+            ],
+        );
+        TGT_SLOT_ICONS[i].show(false);
+
+        TGT_SLOT_QBARS[i].create(
+            NodeKind::Bar,
+            root,
+            &[
+                (Prop::Hold, BOTTOM),
+                (Prop::X, sx),
+                (Prop::Y, TGT_INIT_Y + 35),
+                (Prop::Width, 40),
+                (Prop::Height, 4),
+            ],
+        );
+        TGT_SLOT_QBARS[i].show(false);
+
+        TGT_SLOT_QLBLS[i].create(
+            NodeKind::Text,
+            root,
+            &[
+                (Prop::Hold, BOTTOM),
+                (Prop::X, sx),
+                (Prop::Y, TGT_INIT_Y + 37),
+                (Prop::Width, 46),
+                (Prop::Backdrop, 1),
+            ],
+        );
+        TGT_SLOT_QLBLS[i].show(false);
+    }
+
+    TGT_HINT.create(
+        NodeKind::Text,
+        root,
+        &[
+            (Prop::Hold, BOTTOM),
+            (Prop::X, 0),
+            (Prop::Y, TGT_INIT_Y + 10),
+            (Prop::Width, 222),
+            (Prop::Backdrop, 0),
+        ],
+    );
+    TGT_HINT.show(false);
+
+    const TGT_TIP_INIT_Y: i64 = TGT_INIT_Y + 124;
+    TGT_TIP_BG.create(
+        NodeKind::Image,
+        root,
+        &[
+            (Prop::Hold, BOTTOM),
+            (Prop::X, 0),
+            (Prop::Y, TGT_TIP_INIT_Y),
+            (Prop::Width, 304),
+            (Prop::Height, 114),
+        ],
+    );
+    TGT_TIP_BG.art("hex_tooltip_empty.png");
+    TGT_TIP_BG.show(false);
+
+    TGT_TIP_TITLE.create(
+        NodeKind::Text,
+        root,
+        &[
+            (Prop::Hold, BOTTOM),
+            (Prop::X, 0),
+            (Prop::Y, TGT_TIP_INIT_Y + 86),
+            (Prop::Width, 276),
+            (Prop::Backdrop, 0),
+        ],
+    );
+    TGT_TIP_TITLE.show(false);
+
+    TGT_TIP_TAG.create(
+        NodeKind::Text,
+        root,
+        &[
+            (Prop::Hold, BOTTOM),
+            (Prop::X, 0),
+            (Prop::Y, TGT_TIP_INIT_Y + 66),
+            (Prop::Width, 276),
+            (Prop::Backdrop, 0),
+        ],
+    );
+    TGT_TIP_TAG.show(false);
+
+    TGT_TIP_DESC1.create(
+        NodeKind::Text,
+        root,
+        &[
+            (Prop::Hold, BOTTOM),
+            (Prop::X, 0),
+            (Prop::Y, TGT_TIP_INIT_Y + 37),
+            (Prop::Width, 276),
+            (Prop::Backdrop, 0),
+        ],
+    );
+    TGT_TIP_DESC1.show(false);
+
+    TGT_TIP_DESC2.create(
+        NodeKind::Text,
+        root,
+        &[
+            (Prop::Hold, BOTTOM),
+            (Prop::X, 0),
+            (Prop::Y, TGT_TIP_INIT_Y + 17),
+            (Prop::Width, 276),
+            (Prop::Backdrop, 0),
+        ],
+    );
+    TGT_TIP_DESC2.show(false);
+
+    // 5d. Single-player Debug Augment Picker (`Shift+F8`, hidden by default, 3x8 = 24 grid slots)
     DBG_BG.create(
         NodeKind::Image,
         root,
@@ -1221,6 +1424,7 @@ fn render(_dt: f32, _alpha: f32) {
     render_hud(now, me, is_spec);
     render_miss_popups(now);
     render_debug_picker(me, is_spec);
+    render_target_inspector(now, me, is_spec);
 
     if is_spec {
         hide_draft_ui();
@@ -1398,14 +1602,12 @@ fn render_hud(now: i32, me: House, is_spec: bool) {
             line.text("?");
         }
     }
-    if round == 0 {
-        line.text(" · 待发");
-    } else if round < BASE_ROUNDS {
-        line.text(" · ")
-            .num(round as i64)
-            .text("/")
-            .num(BASE_ROUNDS as i64)
-            .text("轮");
+    if round < BASE_ROUNDS {
+        let rem = (ROUND_FRAMES[round] - now).max(0);
+        line.text(" · 第 ")
+            .num((round + 1) as i64)
+            .text(" 轮 ");
+        append_mmss(&mut line, rem);
     } else {
         line.text(" · 三轮已发");
     }
@@ -1483,7 +1685,7 @@ fn render_hud(now: i32, me: House, is_spec: bool) {
         hide_intel_rows();
     }
 
-    render_timers(now, me, is_spec, plan, round, my_picked);
+    render_timers(now, me, is_spec, my_picked);
     render_tooltip(now, me, is_spec, plan, my_picked);
 }
 
@@ -1590,19 +1792,21 @@ fn bottom_right_timer_origin() -> (i64, i64) {
     (right_x, bottom_y)
 }
 
-/// Renders ALL Hextech countdowns in the bottom-right corner using the exact same
-/// style as native RA2/YR superweapon timers (`标签  MM:SS`, 1px black backdrop,
-/// faction-colored text, stacked upward cleanly above native superweapon timers).
-fn render_timers(
-    now: i32,
-    me: House,
-    is_spec: bool,
-    plan: i64,
-    round: usize,
-    my_picked: [u8; MAX_ROUNDS],
-) {
+/// Renders player-specific Hextech countdowns in the bottom-right corner using the
+/// exact same style as native RA2/YR superweapon timers (`标签  MM:SS`, 1px black
+/// backdrop, faction-colored text), stacked cleanly above ALL houses' native
+/// superweapon timers via `HexNativeSw` so enemy superweapons never overlap them.
+fn render_timers(now: i32, me: House, is_spec: bool, my_picked: [u8; MAX_ROUNDS]) {
+    if is_spec || me.is_none() {
+        for item in &TIMER_ROWS {
+            item.show(false);
+        }
+        return;
+    }
+
     let (right_x, bottom_base) = bottom_right_timer_origin();
-    let native_rows = count_native_super_timers();
+    let global_native = VAR_NATIVE_SW_TIMERS.get().unwrap_or(0).max(0) as usize;
+    let native_rows = global_native.max(count_native_super_timers()).min(8);
     let start_y = bottom_base
         + if native_rows > 0 {
             (native_rows as i64) * TIMER_ROW_STEP + 4
@@ -1621,83 +1825,64 @@ fn render_timers(
         }
     };
 
-    // 1. Next Hextech round countdown (visible to both players & spectators).
-    if round < BASE_ROUNDS {
-        let rem = ROUND_FRAMES[round] - now;
+    // 1. Active draft pick window countdown.
+    let offer_round = VAR_OFFER_ROUND.get_house(me).unwrap_or(0) as i32;
+    if offer_round > 0 {
+        let deadline = VAR_OFFER_DEADLINE.get_house(me).unwrap_or(0) as i32;
+        let rem = deadline - now;
         if rem > 0 {
             let mut line = Line::<64>::new();
-            line.text("第 ").num((round + 1) as i64).text(" 轮");
-            if let Some(t) = unpack_plan_tier(plan, round) {
-                line.text(tier_name(t));
+            if offer_round > BASE_ROUNDS as i32 {
+                line.text("额外海克斯选卡  ");
             } else {
-                line.text("海克斯");
+                line.text("海克斯选卡  ");
             }
-            line.text("  ");
             append_mmss(&mut line, rem);
             push_row(line.as_str());
         }
     }
 
-    if !is_spec && !me.is_none() {
-        // 2. Active draft pick window countdown.
-        let offer_round = VAR_OFFER_ROUND.get_house(me).unwrap_or(0) as i32;
-        if offer_round > 0 {
-            let deadline = VAR_OFFER_DEADLINE.get_house(me).unwrap_or(0) as i32;
-            let rem = deadline - now;
-            if rem > 0 {
-                let mut line = Line::<64>::new();
-                if offer_round > BASE_ROUNDS as i32 {
-                    line.text("额外海克斯选卡  ");
-                } else {
-                    line.text("海克斯选卡  ");
-                }
-                append_mmss(&mut line, rem);
-                push_row(line.as_str());
-            }
+    // 2. G06 Iron Support — ONLY counts down once the granted Iron Curtain is used!
+    if has_picked(my_picked, id::G06_IRON_SUPPORT) {
+        let next = VAR_IRON_NEXT.get_house(me).unwrap_or(0) as i32;
+        if next > now {
+            let mut line = Line::<64>::new();
+            line.text("紧急铁幕支援  ");
+            append_mmss(&mut line, next - now);
+            push_row(line.as_str());
         }
+    }
 
-        // 3. G06 Iron Support — ONLY counts down once the granted Iron Curtain is used!
-        if has_picked(my_picked, id::G06_IRON_SUPPORT) {
-            let next = VAR_IRON_NEXT.get_house(me).unwrap_or(0) as i32;
-            if next > now {
-                let mut line = Line::<64>::new();
-                line.text("紧急铁幕支援  ");
-                append_mmss(&mut line, next - now);
-                push_row(line.as_str());
-            }
+    // 3. P14 Secret Protocol remaining free-tech window.
+    if has_picked(my_picked, id::P14_SECRET_PROTOCOL) {
+        let until = VAR_SECRET_UNTIL.get_house(me).unwrap_or(0) as i32;
+        if until > now {
+            let mut line = Line::<64>::new();
+            line.text("秘密科技协议  ");
+            append_mmss(&mut line, until - now);
+            push_row(line.as_str());
         }
+    }
 
-        // 4. P14 Secret Protocol remaining free-tech window.
-        if has_picked(my_picked, id::P14_SECRET_PROTOCOL) {
-            let until = VAR_SECRET_UNTIL.get_house(me).unwrap_or(0) as i32;
-            if until > now {
-                let mut line = Line::<64>::new();
-                line.text("秘密科技协议  ");
-                append_mmss(&mut line, until - now);
-                push_row(line.as_str());
-            }
+    // 4. G08 Elite Paradrop next drop countdown.
+    if has_picked(my_picked, id::G08_ELITE_PARADROP) {
+        let next = VAR_PARADROP_NEXT.get_house(me).unwrap_or(0) as i32;
+        if next > now {
+            let mut line = Line::<64>::new();
+            line.text("精英伞兵营  ");
+            append_mmss(&mut line, next - now);
+            push_row(line.as_str());
         }
+    }
 
-        // 5. G08 Elite Paradrop next drop countdown.
-        if has_picked(my_picked, id::G08_ELITE_PARADROP) {
-            let next = VAR_PARADROP_NEXT.get_house(me).unwrap_or(0) as i32;
-            if next > now {
-                let mut line = Line::<64>::new();
-                line.text("精英伞兵营  ");
-                append_mmss(&mut line, next - now);
-                push_row(line.as_str());
-            }
-        }
-
-        // 6. P04 Orbital Strike next strike countdown.
-        if has_picked(my_picked, id::P04_ORBITAL_STRIKE) {
-            let next = VAR_ORBITAL_NEXT.get_house(me).unwrap_or(0) as i32;
-            if next > now {
-                let mut line = Line::<64>::new();
-                line.text("天基打击  ");
-                append_mmss(&mut line, next - now);
-                push_row(line.as_str());
-            }
+    // 5. P04 Orbital Strike next strike countdown.
+    if has_picked(my_picked, id::P04_ORBITAL_STRIKE) {
+        let next = VAR_ORBITAL_NEXT.get_house(me).unwrap_or(0) as i32;
+        if next > now {
+            let mut line = Line::<64>::new();
+            line.text("天基打击  ");
+            append_mmss(&mut line, next - now);
+            push_row(line.as_str());
         }
     }
 
@@ -1716,9 +1901,307 @@ fn hide_intel_rows() {
     for row in &INTEL_ROWS {
         row.hide();
     }
-    if HOVERED_TARGET.load(Relaxed) >= 100 {
+    let hov = HOVERED_TARGET.load(Relaxed);
+    if (100..200).contains(&hov) {
         HOVERED_TARGET.store(-1, Relaxed);
     }
+}
+
+fn hide_target_tooltip() {
+    TGT_TIP_BG.show(false);
+    TGT_TIP_TITLE.show(false);
+    TGT_TIP_TAG.show(false);
+    TGT_TIP_DESC1.show(false);
+    TGT_TIP_DESC2.show(false);
+}
+
+fn hide_target_inspector() {
+    TGT_BG.show(false);
+    TGT_TITLE.show(false);
+    TGT_HINT.show(false);
+    for i in 0..MAX_ROUNDS {
+        TGT_SLOT_FRAMES[i].show(false);
+        TGT_SLOT_ICONS[i].show(false);
+        TGT_SLOT_QBARS[i].show(false);
+        TGT_SLOT_QLBLS[i].show(false);
+    }
+    hide_target_tooltip();
+    if HOVERED_TARGET.load(Relaxed) >= 200 {
+        HOVERED_TARGET.store(-1, Relaxed);
+    }
+}
+
+/// Resolves the Diplomacy/Kills 1-based display number of `target_house`, matching
+/// `refresh_intel_rows` so the Target Inspector label is 100% consistent with the scoreboard.
+fn house_display_num(target_house: House, me: House, is_spec: bool) -> u32 {
+    let mut houses = [0i64; ALL_HOUSES_CAP];
+    let count = collect_all_houses(&mut houses);
+    if !is_spec && !me.is_none() {
+        if let Some(pos) = houses[..count].iter().position(|&raw| House(raw) == me) {
+            if pos > 0 {
+                houses.swap(0, pos);
+            }
+        }
+    }
+    let mut num = 0u32;
+    for &raw in &houses[..count] {
+        let h = House(raw);
+        let packed = VAR_PICKED.get_house(h).unwrap_or(0);
+        let offer_r = VAR_OFFER_ROUND.get_house(h).unwrap_or(0);
+        let is_human = client::get(h, Prop::IsHuman) == Ok(1);
+        let is_self = !is_spec && h == me;
+        let (_, is_multiplay, is_passive) = inspect_house_country(h);
+        let relation = client::get(h, Prop::Relation).ok();
+        if !is_self
+            && (is_passive || relation == Some(Relation::Neutral as i64))
+            && packed == 0
+            && offer_r == 0
+        {
+            continue;
+        }
+        if !is_multiplay && packed == 0 && offer_r == 0 && !is_human {
+            continue;
+        }
+        num += 1;
+        if h == target_house {
+            return num;
+        }
+    }
+    (client::get(target_house, Prop::Index).unwrap_or(0).max(0) as u32) + 1
+}
+
+/// Checks the player's currently selected battlefield object and updates `INSPECT_*`
+/// when an opponent/ally unit (or any combatant's unit while spectating) is selected.
+fn refresh_inspected_house(me: House, is_spec: bool) {
+    let mut buf = [0i64; 4];
+    let mut q = Find::objects().where_prop(Prop::Selected, Op::Eq, 1);
+    let Ok((n, _)) = client::find_page(&mut q, &mut buf, 0) else {
+        INSPECT_HOUSE.store(NO_HANDLE, Relaxed);
+        return;
+    };
+    if n == 0 {
+        INSPECT_HOUSE.store(NO_HANDLE, Relaxed);
+        return;
+    }
+    let Ok(owner_raw) = client::get(Techno(buf[0]), Prop::Owner) else {
+        INSPECT_HOUSE.store(NO_HANDLE, Relaxed);
+        return;
+    };
+    let owner = House(owner_raw);
+    if owner.is_none() || (!is_spec && owner == me) {
+        INSPECT_HOUSE.store(NO_HANDLE, Relaxed);
+        return;
+    }
+
+    let packed = VAR_PICKED.get_house(owner).unwrap_or(0);
+    let offer_r = VAR_OFFER_ROUND.get_house(owner).unwrap_or(0);
+    let is_human = client::get(owner, Prop::IsHuman) == Ok(1);
+    let (ccode, is_multiplay, is_passive) = inspect_house_country(owner);
+    let relation = client::get(owner, Prop::Relation).ok();
+    if (is_passive || relation == Some(Relation::Neutral as i64)) && packed == 0 && offer_r == 0 {
+        INSPECT_HOUSE.store(NO_HANDLE, Relaxed);
+        return;
+    }
+    if !is_multiplay && !is_human && packed == 0 && offer_r == 0 {
+        INSPECT_HOUSE.store(NO_HANDLE, Relaxed);
+        return;
+    }
+
+    let prev = INSPECT_HOUSE.swap(owner.0, Relaxed);
+    if prev != owner.0 {
+        let disp_num = house_display_num(owner, me, is_spec);
+        INSPECT_DISP_NUM.store(disp_num, Relaxed);
+        INSPECT_IS_HUMAN.store(is_human, Relaxed);
+        INSPECT_CCODE.store(ccode, Relaxed);
+    }
+    let is_defeated = client::get(owner, Prop::IsDefeated) == Ok(1);
+    let rel_kind = if relation == Some(Relation::Ally as i64) {
+        ROW_REL_ALLY
+    } else {
+        ROW_REL_ENEMY
+    };
+    INSPECT_REL_FLAGS.store(
+        rel_kind | if is_defeated { ROW_FLAG_DEFEATED } else { 0 },
+        Relaxed,
+    );
+}
+
+fn render_target_inspector(now: i32, me: House, is_spec: bool) {
+    if EXPANDED.load(Relaxed) || DEBUG_OPEN.load(Relaxed) {
+        hide_target_inspector();
+        return;
+    }
+
+    let dirty = SEL_DIRTY.swap(false, Relaxed);
+    let has_target = INSPECT_HOUSE.load(Relaxed) != NO_HANDLE;
+    if dirty || (has_target && now - SEL_LAST_POLL.load(Relaxed) >= 15) {
+        SEL_LAST_POLL.store(now, Relaxed);
+        refresh_inspected_house(me, is_spec);
+    }
+
+    let target_raw = INSPECT_HOUSE.load(Relaxed);
+    if target_raw == NO_HANDLE {
+        hide_target_inspector();
+        return;
+    }
+    let target_house = House(target_raw);
+
+    let packed = VAR_PICKED.get_house(target_house).unwrap_or(0);
+    let qprog = VAR_QUEST_PROG.get_house(target_house).unwrap_or(0);
+    let last_stand = VAR_LAST_STAND.get_house(target_house).unwrap_or(0) != 0;
+    let is_defeated = client::get(target_house, Prop::IsDefeated) == Ok(1);
+    let rel_flags = (INSPECT_REL_FLAGS.load(Relaxed) & !ROW_FLAG_DEFEATED)
+        | if is_defeated { ROW_FLAG_DEFEATED } else { 0 };
+    INSPECT_REL_FLAGS.store(rel_flags, Relaxed);
+
+    let base_y = bottom_right_timer_origin().1 + 4;
+    TGT_BG.pos(0, base_y);
+    TGT_BG.show(true);
+
+    let disp_num = i64::from(INSPECT_DISP_NUM.load(Relaxed));
+    let is_human = INSPECT_IS_HUMAN.load(Relaxed);
+    let ccode = INSPECT_CCODE.load(Relaxed);
+    let mut title = Line::<64>::new();
+    title.text("目标 · ");
+    append_intel_owner(&mut title, disp_num, is_human, ccode, rel_flags);
+    if (rel_flags & 0x0F) == ROW_REL_ENEMY && (rel_flags & ROW_FLAG_DEFEATED) == 0 && !is_spec {
+        title.text(" [敌]");
+    }
+    TGT_TITLE.pos(0, base_y + 92);
+    TGT_TITLE.label(title.as_str());
+    TGT_TITLE.show(true);
+
+    let picked = unpack_picked(packed);
+    for i in 0..MAX_ROUNDS {
+        let sx = TGT_SLOT_XS[i];
+        TGT_SLOT_FRAMES[i].pos(sx, base_y + 35);
+        TGT_SLOT_FRAMES[i].show(true);
+        let aug_id = picked[i];
+        if let Some(def) = by_id(aug_id) {
+            let qinfo = quest_status(aug_id, qprog);
+            let rim_tier = match qinfo {
+                Some((_, _, true)) => match def.tier {
+                    Tier::Silver => Tier::Gold,
+                    _ => Tier::Prismatic,
+                },
+                _ => def.tier,
+            };
+            TGT_SLOT_FRAMES[i].art(slot_frame_art(Some(rim_tier)));
+            TGT_SLOT_ICONS[i].pos(sx, base_y + 43);
+            TGT_SLOT_ICONS[i].art(augment_mini_icon(def.id));
+            TGT_SLOT_ICONS[i].show(true);
+
+            if let Some((cur, target, done)) = qinfo {
+                if done {
+                    TGT_SLOT_QBARS[i].show(false);
+                    TGT_SLOT_QLBLS[i].pos(sx, base_y + 37);
+                    TGT_SLOT_QLBLS[i].label("★完成");
+                    TGT_SLOT_QLBLS[i].show(true);
+                } else {
+                    let pct = ((i32::from(cur) * 100) / i32::from(target.max(1))).clamp(0, 100);
+                    TGT_SLOT_QBARS[i].pos(sx, base_y + 35);
+                    TGT_SLOT_QBARS[i].fill(pct);
+                    TGT_SLOT_QBARS[i].show(true);
+                    let mut ql = Line::<16>::new();
+                    ql.num(i64::from(cur)).text("/").num(i64::from(target));
+                    TGT_SLOT_QLBLS[i].pos(sx, base_y + 37);
+                    TGT_SLOT_QLBLS[i].label(ql.as_str());
+                    TGT_SLOT_QLBLS[i].show(true);
+                }
+            } else {
+                TGT_SLOT_QBARS[i].show(false);
+                TGT_SLOT_QLBLS[i].show(false);
+            }
+        } else {
+            TGT_SLOT_FRAMES[i].art(slot_frame_art(None));
+            TGT_SLOT_ICONS[i].show(false);
+            TGT_SLOT_QBARS[i].show(false);
+            TGT_SLOT_QLBLS[i].show(false);
+        }
+    }
+
+    TGT_HINT.pos(0, base_y + 10);
+    TGT_HINT.label(if packed == 0 {
+        "该阵营尚未激活海克斯"
+    } else {
+        "悬停图标查看海克斯详情"
+    });
+    TGT_HINT.show(true);
+
+    // Render target hover tooltip cleanly right above the Target Inspector.
+    let hov = HOVERED_TARGET.load(Relaxed);
+    if !(200..(200 + MAX_ROUNDS as i32)).contains(&hov) {
+        hide_target_tooltip();
+        return;
+    }
+    let s = (hov - 200) as usize;
+    let tip_y = base_y + 124;
+    let plan = VAR_TIER_PLAN.get().unwrap_or(0);
+    let aug_id = picked[s];
+
+    TGT_TIP_BG.pos(0, tip_y);
+    TGT_TIP_TITLE.pos(0, tip_y + 86);
+    TGT_TIP_TAG.pos(0, tip_y + 66);
+    TGT_TIP_DESC1.pos(0, tip_y + 37);
+    TGT_TIP_DESC2.pos(0, tip_y + 17);
+
+    if let Some(def) = by_id(aug_id) {
+        TGT_TIP_BG.art(tooltip_bg_art(Some(def.tier)));
+        TGT_TIP_TITLE.label(def.name);
+
+        let mut tag = Line::<96>::new();
+        tag.text("◆ ");
+        append_intel_owner(&mut tag, disp_num, is_human, ccode, rel_flags);
+        tag.text(" · ")
+            .text(tier_name(def.tier))
+            .text(" · ")
+            .text(def.tag);
+        if let Some((cur, target, done)) = quest_status(def.id, qprog) {
+            if done {
+                tag.text(" · ★已完成");
+            } else {
+                tag.text(" · ")
+                    .num(i64::from(cur))
+                    .text("/")
+                    .num(i64::from(target));
+            }
+        } else if def.id == id::G16_LAST_STAND {
+            tag.text(if last_stand {
+                " · 激活中"
+            } else {
+                " · 待触发"
+            });
+        }
+        tag.text(" ◆");
+        TGT_TIP_TAG.label(tag.as_str());
+        TGT_TIP_DESC1.label(def.desc_line1);
+        TGT_TIP_DESC2.label(def.desc_line2);
+    } else {
+        let planned_tier = unpack_plan_tier(plan, s);
+        TGT_TIP_BG.art(tooltip_bg_art(planned_tier));
+
+        let mut t = Line::<64>::new();
+        append_intel_owner(&mut t, disp_num, is_human, ccode, rel_flags);
+        if s >= BASE_ROUNDS {
+            t.text(" · 额外槽位");
+            TGT_TIP_TITLE.label(t.as_str());
+            TGT_TIP_TAG.label("◆ 未解锁 ◆");
+            TGT_TIP_DESC1.label("需选择【再接再厉】解锁此槽");
+            TGT_TIP_DESC2.label("激活后悬停此处即可查看强化详情");
+        } else {
+            t.text(" · 第 ").num((s + 1) as i64).text(" 轮");
+            TGT_TIP_TITLE.label(t.as_str());
+            TGT_TIP_TAG.label("◆ 尚未激活 ◆");
+            TGT_TIP_DESC1.label("该阵营尚未选择本轮海克斯强化");
+            TGT_TIP_DESC2.label("激活后悬停此处即可查看强化详情");
+        }
+    }
+
+    TGT_TIP_BG.show(true);
+    TGT_TIP_TITLE.show(true);
+    TGT_TIP_TAG.show(true);
+    TGT_TIP_DESC1.show(true);
+    TGT_TIP_DESC2.show(true);
 }
 
 fn hide_tooltip() {
@@ -1856,7 +2339,7 @@ fn render_tooltip(now: i32, me: House, is_spec: bool, plan: i64, my_picked: [u8;
                 }
             }
         }
-    } else if target >= 100 {
+    } else if (100..200).contains(&target) {
         // Case B: Hovering an All-Players Intel hex medallion (100 + row * MAX_ROUNDS + slot).
         let enc = (target - 100) as usize;
         let r = enc / MAX_ROUNDS;
@@ -2513,6 +2996,21 @@ fn on_hover(e: &ClientEventRecord) {
             }
         }
     }
+    for (idx, frame) in TGT_SLOT_FRAMES.iter().enumerate() {
+        if frame.is(node) {
+            let code = 200 + idx as i32;
+            if entered {
+                HOVERED_TARGET.store(code, Relaxed);
+            } else if HOVERED_TARGET.load(Relaxed) == code {
+                HOVERED_TARGET.store(-1, Relaxed);
+            }
+            return;
+        }
+    }
+}
+
+fn on_selection_changed(_e: &ClientEventRecord) {
+    SEL_DIRTY.store(true, Relaxed);
 }
 
 fn on_click(e: &ClientEventRecord) {
@@ -2575,7 +3073,7 @@ fn on_click(e: &ClientEventRecord) {
         let cur = INTEL_PAGE.load(Relaxed);
         let next = if cur == 0 { total - 1 } else { cur - 1 };
         INTEL_PAGE.store(next, Relaxed);
-        if HOVERED_TARGET.load(Relaxed) >= 100 {
+        if (100..200).contains(&HOVERED_TARGET.load(Relaxed)) {
             HOVERED_TARGET.store(-1, Relaxed);
         }
         return;
@@ -2585,7 +3083,7 @@ fn on_click(e: &ClientEventRecord) {
         let cur = INTEL_PAGE.load(Relaxed);
         let next = (cur + 1) % total;
         INTEL_PAGE.store(next, Relaxed);
-        if HOVERED_TARGET.load(Relaxed) >= 100 {
+        if (100..200).contains(&HOVERED_TARGET.load(Relaxed)) {
             HOVERED_TARGET.store(-1, Relaxed);
         }
         return;
@@ -2932,5 +3430,6 @@ vera20k_sdk::on_client_event!(
     ClientEvent::Hover => on_hover,
     ClientEvent::Click => on_click,
     ClientEvent::Hotkey => on_hotkey,
+    ClientEvent::SelectionChanged => on_selection_changed,
     ClientEvent::Notify => on_notify,
 );

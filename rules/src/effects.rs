@@ -8,7 +8,7 @@
 //! - Periodic ticks (war bonds, building/vehicle regen, iron curtain, paradrop, orbital strike,
 //!   secret tech expiry, faction upgrades)
 
-use core::sync::atomic::Ordering::Relaxed;
+use core::sync::atomic::{AtomicI64, AtomicU32, Ordering::Relaxed};
 
 use hextech_data::{AugmentMask, Line, Tier, by_id, id};
 use vera20k_sdk::prelude::*;
@@ -22,8 +22,8 @@ use crate::rules_patch::{
 };
 use crate::state::{self, HouseSlot, Side};
 use crate::{
-    BIRTH_DONE, FREE_UNIT, FRENZY_STACKS, HEX_SPAWN, IRON_NEXT, ORBITAL_NEXT, PARADROP_NEXT,
-    SALVO_STATE, SECOND_WIND_USED, SECRET_UNTIL,
+    BIRTH_DONE, FREE_UNIT, FRENZY_STACKS, HEX_SPAWN, IRON_NEXT, NATIVE_SW_TIMERS, ORBITAL_NEXT,
+    PARADROP_NEXT, SALVO_STATE, SECOND_WIND_USED, SECRET_UNTIL,
 };
 
 // Distinct modifier groups so no two augments ever overwrite each other.
@@ -1595,6 +1595,7 @@ pub fn tick_periodic(now: i32) {
     }
 
     effects_b2::tick_periodic_b2(now);
+    sync_native_sw_timer_count();
 }
 
 // ------------------------------------------------------------ Helpers
@@ -2841,6 +2842,79 @@ struct SwRef(i64);
 impl Ref for SwRef {
     fn raw(self) -> i64 {
         self.0
+    }
+}
+
+const SW_TIMER_CACHE_CAP: usize = 16;
+static SW_TIMER_CACHE_TY: [AtomicI64; SW_TIMER_CACHE_CAP] =
+    [const { AtomicI64::new(NO_HANDLE) }; SW_TIMER_CACHE_CAP];
+/// `0` = empty, `1` = ShowTimer=no, `2` = ShowTimer=yes.
+static SW_TIMER_CACHE_FLAG: [AtomicU32; SW_TIMER_CACHE_CAP] =
+    [const { AtomicU32::new(0) }; SW_TIMER_CACHE_CAP];
+static LAST_NATIVE_SW_COUNT: AtomicU32 = AtomicU32::new(u32::MAX);
+
+fn sw_type_shows_timer(ty: TypeRef) -> bool {
+    let mut empty = None;
+    for i in 0..SW_TIMER_CACHE_CAP {
+        let cached = SW_TIMER_CACHE_TY[i].load(Relaxed);
+        if cached == ty.0 {
+            let flag = SW_TIMER_CACHE_FLAG[i].load(Relaxed);
+            if flag != 0 {
+                return flag == 2;
+            }
+        } else if empty.is_none() && cached == NO_HANDLE {
+            empty = Some(i);
+        }
+    }
+    let mut name_buf = [0u8; 48];
+    let mut val_buf = [0u8; 16];
+    let shows = vera20k_sdk::name_of(NameKind::SuperWeapon, ty.id(), &mut name_buf)
+        .ok()
+        .and_then(|name| Rules::get(state::trim_ascii(name), "ShowTimer", &mut val_buf).ok())
+        .is_some_and(|v| {
+            matches!(
+                state::trim_ascii(v).as_bytes().first(),
+                Some(b'y' | b'Y' | b't' | b'T' | b'1')
+            )
+        });
+    if let Some(i) = empty {
+        SW_TIMER_CACHE_TY[i].store(ty.0, Relaxed);
+        SW_TIMER_CACHE_FLAG[i].store(if shows { 2 } else { 1 }, Relaxed);
+    }
+    shows
+}
+
+/// Publishes the total count of active `ShowTimer=yes` native superweapon timer lines
+/// across ALL houses so `ui.wasm` bottom-right augment timers stack cleanly above enemy
+/// and allied superweapons (since `client_find(SCOPE_SUPER_WEAPONS)` only lists own supers).
+fn sync_native_sw_timer_count() {
+    if budget_left() < 90_000 {
+        return;
+    }
+    let mut buf = [0i64; 32];
+    let mut after = 0;
+    let mut shown = 0u32;
+    for _ in 0..2 {
+        let Ok((n, next)) = Find::super_weapons().page(&mut buf, after) else {
+            break;
+        };
+        for &raw in &buf[..n] {
+            if let Ok(ty_raw) = get(SwRef(raw), Prop::Type) {
+                if sw_type_shows_timer(TypeRef(ty_raw)) {
+                    shown += 1;
+                    if shown >= 8 {
+                        break;
+                    }
+                }
+            }
+        }
+        if next == 0 || shown >= 8 {
+            break;
+        }
+        after = next;
+    }
+    if LAST_NATIVE_SW_COUNT.swap(shown, Relaxed) != shown {
+        let _ = NATIVE_SW_TIMERS.set(i64::from(shown));
     }
 }
 
