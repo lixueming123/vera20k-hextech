@@ -740,6 +740,9 @@ fn retro_apply_s15_deployed_and_garrison(house: House) {
     let mut buf = [0i64; 64];
     let mut after = 0;
     for _ in 0..8 {
+        if budget_left() < 100_000 {
+            break;
+        }
         let Ok((n, next)) = Find::objects()
             .owned_by(house)
             .where_prop(Prop::OnMap, Op::Eq, 1)
@@ -1203,10 +1206,33 @@ pub fn flush_same_frame_b2(now: i32) {
 
 /// Runs once per second (`frame % 15 == 0`) from `effects::tick_periodic`.
 pub fn tick_periodic_b2(now: i32) {
+    let slots = state::active_slots();
+    if slots.is_empty() {
+        return;
+    }
     let mut any_miner_tracking = false;
     let mut any_last_stand = false;
 
-    for slot in state::active_slots() {
+    // Quick scan (zero host calls beyond checking masks) so `any_last_stand` stays
+    // accurate even if the loop below stops early on budget.
+    for slot in slots {
+        let mask = slot.mask();
+        if has(mask, id::G16_LAST_STAND) {
+            any_last_stand = true;
+        }
+        if has(mask, id::S12_VEIN_RESONANCE)
+            || (has(mask, id::S17_QUEST_TYCOON) && slot.s17_done.load(Relaxed) == 0)
+        {
+            any_miner_tracking = true;
+        }
+    }
+
+    let start = (state::PERIODIC_B2_HOUSE_IDX.fetch_add(1, Relaxed) as usize) % slots.len();
+    for offset in 0..slots.len() {
+        if budget_left() < 120_000 {
+            break;
+        }
+        let slot = &slots[(start + offset) % slots.len()];
         let house = slot.house();
         let mask = slot.mask();
         if mask.is_empty() || get(house, Prop::IsDefeated) == Ok(1) {
@@ -1217,7 +1243,6 @@ pub fn tick_periodic_b2(now: i32) {
         if has(mask, id::S12_VEIN_RESONANCE)
             || (has(mask, id::S17_QUEST_TYCOON) && slot.s17_done.load(Relaxed) == 0)
         {
-            any_miner_tracking = true;
             tick_miner_unloads(slot, now);
         }
 
@@ -1230,24 +1255,23 @@ pub fn tick_periodic_b2(now: i32) {
             let _ = Action::add_money(house, 450);
         }
 
-        // S13: Catch up newly finished power plants + poll surplus ROF every 60 frames.
-        if has(mask, id::S13_OVERLOAD_GRID) {
+        // S13: Catch up newly finished power plants + poll surplus ROF every 60 frames
+        // (newly built plants are already upgraded immediately on Event::BIRTH).
+        if has(mask, id::S13_OVERLOAD_GRID)
+            && now - slot.last_power_poll.load(Relaxed) >= POWER_POLL_INTERVAL_FRAMES
+        {
+            slot.last_power_poll.store(now, Relaxed);
             upgrade_existing_power_plants(house, mask);
-            if now - slot.last_power_poll.load(Relaxed) >= POWER_POLL_INTERVAL_FRAMES {
-                slot.last_power_poll.store(now, Relaxed);
-                refresh_s13_power_bonus(slot, false);
-            }
+            refresh_s13_power_bonus(slot, false);
         }
 
-        // G16: Flag asset evaluation + 30s subsidy while Last Stand is active.
-        if has(mask, id::G16_LAST_STAND) {
-            any_last_stand = true;
-            if slot.g16_active.load(Relaxed) != 0
-                && now - slot.g16_last_subsidy.load(Relaxed) >= LAST_STAND_SUBSIDY_FRAMES
-            {
-                slot.g16_last_subsidy.store(now, Relaxed);
-                let _ = Action::add_money(house, 400);
-            }
+        // G16: 30s subsidy while Last Stand is active.
+        if has(mask, id::G16_LAST_STAND)
+            && slot.g16_active.load(Relaxed) != 0
+            && now - slot.g16_last_subsidy.load(Relaxed) >= LAST_STAND_SUBSIDY_FRAMES
+        {
+            slot.g16_last_subsidy.store(now, Relaxed);
+            let _ = Action::add_money(house, 400);
         }
 
         // P20: Iron Hive — spawn up to 2 war factories' free MBTs every 90 game sec (cap 8).
@@ -1258,8 +1282,11 @@ pub fn tick_periodic_b2(now: i32) {
             spawn_iron_hive_wave(slot);
         }
 
-        // P22: Keep all 6 ultimate superweapons permanently uncharged.
-        if has(mask, id::P22_BACK_TO_BASICS) {
+        // P22: Keep all 6 ultimate superweapons permanently uncharged (poll every 60 frames).
+        if has(mask, id::P22_BACK_TO_BASICS)
+            && now - slot.last_p22_reset.load(Relaxed) >= 60
+        {
+            slot.last_p22_reset.store(now, Relaxed);
             reset_all_superweapons(house);
         }
     }
@@ -1268,17 +1295,29 @@ pub fn tick_periodic_b2(now: i32) {
         state::prune_stale_miners(now);
     }
 
-    // G16: Evaluate all houses' assets every 10 game sec (150 frames) if anyone holds G16.
-    if any_last_stand && now - state::G16_LAST_EVAL.load(Relaxed) >= LAST_STAND_EVAL_FRAMES {
-        state::G16_LAST_EVAL.store(now, Relaxed);
-        evaluate_all_last_stand(now);
+    // G16: Evaluate assets if anyone holds G16 (incremental on >6 house maps so 32-player
+    // games never spike budget; full immediate refresh on <=6 house matches every 150 frames).
+    if any_last_stand && budget_left() >= 160_000 {
+        let interval = if slots.len() > 6 {
+            15
+        } else {
+            LAST_STAND_EVAL_FRAMES
+        };
+        if now - state::G16_LAST_EVAL.load(Relaxed) >= interval {
+            state::G16_LAST_EVAL.store(now, Relaxed);
+            evaluate_all_last_stand(now);
+        }
     }
 
     // G13: Staggered Wolf Pack scan (1 holding house per 15-frame tick, max 64 units/tick).
-    tick_wolf_pack_staggered();
+    if budget_left() >= 150_000 {
+        tick_wolf_pack_staggered();
+    }
 
     // P21: Staggered Stasis Field scan (1 holding house per 15-frame tick, inverted building-cache check).
-    tick_stasis_field_staggered();
+    if budget_left() >= 150_000 {
+        tick_stasis_field_staggered();
+    }
 }
 
 // ------------------------------------------------------------ S12 & S17
@@ -1291,6 +1330,9 @@ fn tick_miner_unloads(slot: &HouseSlot, now: i32) {
     let mut total_unloaded = 0i32;
 
     for type_name in ["CMIN", "HARV", "SLAV"] {
+        if budget_left() < 100_000 {
+            break;
+        }
         let Ok(ty) = TypeRef::techno_type(type_name) else {
             continue;
         };
@@ -1353,6 +1395,9 @@ fn complete_g18_slayer(slot: &HouseSlot) {
     let mut buf = [0i64; 64];
     let mut after = 0;
     for _ in 0..10 {
+        if budget_left() < 100_000 {
+            break;
+        }
         let Ok((n, next)) = Find::objects()
             .owned_by(house)
             .where_prop(Prop::OnMap, Op::Eq, 1)
@@ -1507,6 +1552,9 @@ fn refresh_s13_power_bonus(slot: &HouseSlot, force: bool) {
 fn upgrade_existing_power_plants(house: House, mask: AugmentMask) {
     let mut buf = [NO_HANDLE; 32];
     for &(src, _) in &POWER_CLONE_PAIRS {
+        if budget_left() < 100_000 {
+            break;
+        }
         if let Ok(ty) = TypeRef::techno_type(src) {
             let n = collect_owned_of_type(house, ty, &mut buf);
             for &raw in &buf[..n] {
@@ -1713,58 +1761,137 @@ fn compute_house_assets(house: House) -> i64 {
     total
 }
 
-/// Used by `draft.rs` dynamic AI weight for `G16_LAST_STAND`.
-pub fn is_house_behind_assets(slot: &HouseSlot) -> bool {
+/// Fast, zero-object-scan estimate for `draft.rs` AI weight on `G16_LAST_STAND`.
+/// Uses cached `g16_assets` when populated, else cheap `Prop::Money` comparison so
+/// rolling Gold offers on 32-player maps never runs O(N^2) army scans.
+pub fn is_house_behind_fast(slot: &HouseSlot) -> bool {
     let house = slot.house();
-    let my_assets = compute_house_assets(house);
-    let mut enemy_sum = 0i64;
-    let mut enemy_cnt = 0i64;
-    for other in state::active_slots() {
+    let slots = state::active_slots();
+    let my_val = {
+        let cached = slot.g16_assets.load(Relaxed);
+        if cached > 0 {
+            cached
+        } else {
+            get(house, Prop::Money).unwrap_or(0).max(0)
+        }
+    };
+    let mut sum = 0i64;
+    let mut cnt = 0i64;
+    for other in slots {
         let oh = other.house();
         if oh == house || get(oh, Prop::IsDefeated) == Ok(1) {
             continue;
         }
-        if is_enemy_house(house, oh) {
-            enemy_sum += compute_house_assets(oh);
-            enemy_cnt += 1;
-        }
+        let v = {
+            let cached = other.g16_assets.load(Relaxed);
+            if cached > 0 {
+                cached
+            } else {
+                get(oh, Prop::Money).unwrap_or(0).max(0)
+            }
+        };
+        sum += v;
+        cnt += 1;
     }
-    if enemy_cnt == 0 {
+    if cnt == 0 {
         return false;
     }
-    let avg_enemy = enemy_sum / enemy_cnt;
-    avg_enemy > 0 && my_assets * 100 < avg_enemy * 65
+    let avg = sum / cnt;
+    avg > 0 && my_val * 100 < avg * 65
+}
+
+/// Computes a bitmask (indexed by `state::active_slots()` position) of all enemy houses
+/// of `house` using a SINGLE `Find::houses()` call instead of O(N) individual lookups.
+fn enemy_slot_mask(house: House) -> u64 {
+    let mut mask = 0u64;
+    let slots = state::active_slots();
+    let mut buf = [NO_HANDLE; hextech_data::MAX_HOUSES];
+    let mut after = 0;
+    for _ in 0..2 {
+        let Ok((n, next)) = Find::houses()
+            .seen_by(house)
+            .where_prop(Prop::Relation, Op::Eq, Relation::Enemy as i64)
+            .page(&mut buf, after)
+        else {
+            break;
+        };
+        for &raw in &buf[..n] {
+            let eh = House(raw);
+            for (idx, s) in slots.iter().enumerate() {
+                if idx < 64 && s.house() == eh {
+                    mask |= 1u64 << idx;
+                    break;
+                }
+            }
+        }
+        if next == 0 {
+            break;
+        }
+        after = next;
+    }
+    mask
 }
 
 fn evaluate_all_last_stand(now: i32) {
-    // 1. Snapshot total assets (cash + non-free units/buildings) for every living combatant.
-    for slot in state::active_slots() {
+    let slots = state::active_slots();
+    if slots.is_empty() {
+        return;
+    }
+
+    // 1. Snapshot total assets (cash + non-free units/buildings).
+    // On <=6 house matches, refresh all houses at once; on >6 house matches (up to 32),
+    // refresh at most 3 houses per call round-robin so we never exceed frame budget.
+    let max_refresh = if slots.len() <= 6 { slots.len() } else { 3 };
+    let cursor = (state::G16_ASSET_CURSOR.load(Relaxed) as usize) % slots.len();
+    let mut refreshed = 0usize;
+    for offset in 0..slots.len() {
+        if refreshed >= max_refresh || budget_left() < 150_000 {
+            break;
+        }
+        let idx = (cursor + offset) % slots.len();
+        let slot = &slots[idx];
         let h = slot.house();
         if get(h, Prop::IsDefeated) == Ok(1) {
             slot.g16_assets.store(0, Relaxed);
-            continue;
+        } else {
+            slot.g16_assets.store(compute_house_assets(h), Relaxed);
+            refreshed += 1;
         }
-        slot.g16_assets.store(compute_house_assets(h), Relaxed);
+        state::G16_ASSET_CURSOR.store(((idx + 1) % slots.len()) as u32, Relaxed);
     }
 
     // 2. Apply <60% activate / >70% deactivate hysteresis vs average living enemy assets.
-    for slot in state::active_slots() {
+    for slot in slots {
+        if budget_left() < 120_000 {
+            break;
+        }
         let house = slot.house();
         if !has(slot.mask(), id::G16_LAST_STAND) || get(house, Prop::IsDefeated) == Ok(1) {
             continue;
         }
-        let my_assets = slot.g16_assets.load(Relaxed);
+        // Ensure the G16 holder itself has a fresh snapshot on pick.
+        let mut my_assets = slot.g16_assets.load(Relaxed);
+        if my_assets == 0 {
+            my_assets = compute_house_assets(house);
+            slot.g16_assets.store(my_assets, Relaxed);
+        }
+        let emask = enemy_slot_mask(house);
         let mut enemy_sum = 0i64;
         let mut enemy_cnt = 0i64;
-        for other in state::active_slots() {
-            let oh = other.house();
-            if oh == house || get(oh, Prop::IsDefeated) == Ok(1) {
+        for (idx, other) in slots.iter().enumerate() {
+            if idx >= 64 || (emask & (1u64 << idx)) == 0 {
                 continue;
             }
-            if is_enemy_house(house, oh) {
-                enemy_sum += other.g16_assets.load(Relaxed);
-                enemy_cnt += 1;
+            let oh = other.house();
+            if get(oh, Prop::IsDefeated) == Ok(1) {
+                continue;
             }
+            let mut oa = other.g16_assets.load(Relaxed);
+            if oa == 0 {
+                oa = get(oh, Prop::Money).unwrap_or(0).max(0);
+            }
+            enemy_sum += oa;
+            enemy_cnt += 1;
         }
         let was_active = slot.g16_active.load(Relaxed) != 0;
         let should_active = if enemy_cnt == 0 {
@@ -1807,6 +1934,9 @@ fn set_house_g16_firepower(house: House, enable: bool) {
     let mut buf = [0i64; 64];
     let mut after = 0;
     for _ in 0..10 {
+        if budget_left() < 100_000 {
+            break;
+        }
         let Ok((n, next)) = Find::objects()
             .owned_by(house)
             .where_prop(Prop::OnMap, Op::Eq, 1)

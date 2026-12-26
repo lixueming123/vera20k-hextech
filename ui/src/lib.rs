@@ -7,7 +7,7 @@
 //!   with circular glowing emblems, filigree dividers and soft translucent lower glass
 //! - Per-card independent Hextech Dice reroll buttons directly beneath each card
 //!   (`Shift+1/2/3`, 1 free reroll per card per round, +2 with `S10_DICE_MANIAC`)
-//! - Top-right 4-slot pointy-top hexagonal HUD + All-Players Intel (up to 8 players)
+//! - Top-right 4-slot pointy-top hexagonal HUD + paginated All-Players Intel (up to 36 players, 8/page)
 #![no_std]
 
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, Ordering::Relaxed};
@@ -26,10 +26,18 @@ use vera20k_sdk::{Find, Relation};
 const TOP: i64 = 1;
 const TOP_RIGHT: i64 = 2;
 const MIDDLE: i64 = 4;
+const BOTTOM_RIGHT: i64 = 8;
 
 /// Leaves room for the right-hand YR sidebar (`TopRight` X is inset inward from right edge).
 const SIDEBAR_OFFSET: i64 = 180;
 const HUD_TOP: i64 = 20;
+
+/// Native RA2/YR superweapon timer geometry (`super_timers.rs`: 168px sidebar + 3px margin,
+/// `font_height(17) + 2 = 19px` per row, stacked upward from the bottom-right corner).
+const DEFAULT_TIMER_RIGHT_X: i64 = 171;
+const DEFAULT_TIMER_BOTTOM_Y: i64 = 36;
+const TIMER_ROW_STEP: i64 = 19;
+const MAX_TIMER_ROWS: usize = 6;
 
 /// Center-to-center spacing of the 3 floating portrait cards (`256 x 356` each).
 const CARD_STEP: i64 = 276;
@@ -45,6 +53,8 @@ struct Item {
     art: AtomicU32,
     state: AtomicI32,
     fill: AtomicI32,
+    pos_x: AtomicI32,
+    pos_y: AtomicI32,
 }
 
 impl Item {
@@ -54,6 +64,8 @@ impl Item {
         art: AtomicU32::new(0),
         state: AtomicI32::new(-1),
         fill: AtomicI32::new(-1),
+        pos_x: AtomicI32::new(i32::MIN),
+        pos_y: AtomicI32::new(i32::MIN),
     };
 
     fn node(&self) -> Node {
@@ -66,7 +78,24 @@ impl Item {
             let _ = node.set_clickable(true);
         }
         self.node.set(node);
+        self.pos_x.store(i32::MIN, Relaxed);
+        self.pos_y.store(i32::MIN, Relaxed);
         node
+    }
+
+    fn pos(&self, x: i64, y: i64) {
+        let xi = x as i32;
+        let yi = y as i32;
+        let node = self.node();
+        if node.is_none() {
+            return;
+        }
+        if self.pos_x.load(Relaxed) != xi && client::set(node, Prop::X, x).is_ok() {
+            self.pos_x.store(xi, Relaxed);
+        }
+        if self.pos_y.load(Relaxed) != yi && client::set(node, Prop::Y, y).is_ok() {
+            self.pos_y.store(yi, Relaxed);
+        }
     }
 
     fn label(&self, text: &str) {
@@ -249,11 +278,36 @@ impl IntelRow {
 static INTEL_ROWS: [IntelRow; MAX_INTEL_ROWS] = [const { IntelRow::NEW }; MAX_INTEL_ROWS];
 static INTEL_EMPTY_BG: Item = Item::NEW;
 static INTEL_EMPTY_TXT: Item = Item::NEW;
+static INTEL_PAGER_BG: Item = Item::NEW;
+static INTEL_PREV_BTN: Item = Item::NEW;
+static INTEL_PAGE_LBL: Item = Item::NEW;
+static INTEL_NEXT_BTN: Item = Item::NEW;
+static INTEL_PAGE: AtomicU32 = AtomicU32::new(0);
+static INTEL_TOTAL_PAGES: AtomicU32 = AtomicU32::new(1);
 
-// Floating live cooldown strip for timed augments (G06 Iron Curtain, G08 Paradrop,
-// P04 Orbital Strike, P14 Secret Protocol), aligned with the 15-fps superweapon clock.
-static TIMER_BG: Item = Item::NEW;
-static TIMER_LBL: Item = Item::NEW;
+/// Multi-page house scan buffer (covers 32 combatants + Neutral/Special/Observer).
+const ALL_HOUSES_CAP: usize = 48;
+static COUNTRY_CACHE_HANDLE: [AtomicI64; ALL_HOUSES_CAP] =
+    [const { AtomicI64::new(NO_HANDLE) }; ALL_HOUSES_CAP];
+/// Packed `(code & 0xFF) | (is_multiplay << 8) | (is_passive << 9) | (1 << 16)`.
+static COUNTRY_CACHE_DATA: [AtomicU32; ALL_HOUSES_CAP] =
+    [const { AtomicU32::new(0) }; ALL_HOUSES_CAP];
+
+// Bottom-right native RA2/YR superweapon-style countdown stack (all Hextech timers:
+// next round, pick window, G06 Iron Curtain recharge, P14 Secret Protocol,
+// G08 Elite Paradrop, P04 Orbital Strike), aligned flush with native superweapon timers.
+static TIMER_ROWS: [Item; MAX_TIMER_ROWS] = [const { Item::NEW }; MAX_TIMER_ROWS];
+static ENGINE_SIDE_NODE: NodeSlot = NodeSlot::new();
+static ENGINE_BAR_NODE: NodeSlot = NodeSlot::new();
+
+/// Cached `ShowTimer=` flags per SuperWeapon `TypeRef` so counting native bottom-right
+/// superweapon timer lines costs zero `rules_get` calls after first encounter.
+const SW_TIMER_CACHE_CAP: usize = 16;
+static SW_TIMER_CACHE_TY: [AtomicI64; SW_TIMER_CACHE_CAP] =
+    [const { AtomicI64::new(NO_HANDLE) }; SW_TIMER_CACHE_CAP];
+/// `0` = empty, `1` = ShowTimer=no, `2` = ShowTimer=yes.
+static SW_TIMER_CACHE_FLAG: [AtomicU32; SW_TIMER_CACHE_CAP] =
+    [const { AtomicU32::new(0) }; SW_TIMER_CACHE_CAP];
 
 // Floating Hextech hover tooltip card (304 x 114, placed cleanly to the left of HUD)
 static TOOLTIP_BG: Item = Item::NEW;
@@ -368,6 +422,19 @@ fn tooltip_bg_art(tier: Option<Tier>) -> &'static str {
 // ------------------------------------------------------------------ Setup
 
 fn start() {
+    INTEL_PAGE.store(0, Relaxed);
+    INTEL_TOTAL_PAGES.store(1, Relaxed);
+    for i in 0..ALL_HOUSES_CAP {
+        COUNTRY_CACHE_HANDLE[i].store(NO_HANDLE, Relaxed);
+        COUNTRY_CACHE_DATA[i].store(0, Relaxed);
+    }
+    for i in 0..SW_TIMER_CACHE_CAP {
+        SW_TIMER_CACHE_TY[i].store(NO_HANDLE, Relaxed);
+        SW_TIMER_CACHE_FLAG[i].store(0, Relaxed);
+    }
+    ENGINE_SIDE_NODE.set(Ui::find("Side").unwrap_or(Node(NO_HANDLE)));
+    ENGINE_BAR_NODE.set(Ui::find("Bar").unwrap_or(Node(NO_HANDLE)));
+
     let root = Node(NO_HANDLE);
 
     // 1. Top-center minimized notification badge + countdown bar
@@ -819,39 +886,82 @@ fn start() {
     INTEL_EMPTY_TXT.label("暂无阵营激活海克斯");
     INTEL_EMPTY_TXT.show(false);
 
-    // 5b. Live cooldown timer strip (246 x 32, left of HUD bottom edge so it never
-    // collides with the top-center minimized badge even on 1280px/1440px screens).
-    const TIP_X: i64 = SIDEBAR_OFFSET + 254;
-    const TIMER_Y: i64 = HUD_TOP + 94;
-    TIMER_BG.create(
+    // Pagination footer shown automatically when > 8 combatant houses are in the match.
+    // Note: under `Hold = TOP_RIGHT`, larger `X` is further LEFT.
+    const INTEL_PAGER_Y: i64 = INTEL_TOP + (MAX_INTEL_ROWS as i64) * INTEL_ROW_STEP;
+    INTEL_PAGER_BG.create(
         NodeKind::Image,
         root,
         &[
             (Prop::Hold, TOP_RIGHT),
-            (Prop::X, TIP_X),
-            (Prop::Y, TIMER_Y),
+            (Prop::X, SIDEBAR_OFFSET),
+            (Prop::Y, INTEL_PAGER_Y),
             (Prop::Width, 246),
             (Prop::Height, 32),
         ],
     );
-    TIMER_BG.art("hex_intel_row.png");
-    TIMER_BG.show(false);
+    INTEL_PAGER_BG.art("hex_intel_row.png");
+    INTEL_PAGER_BG.show(false);
 
-    TIMER_LBL.create(
+    INTEL_PREV_BTN.create(
+        NodeKind::Button,
+        root,
+        &[
+            (Prop::Hold, TOP_RIGHT),
+            (Prop::X, SIDEBAR_OFFSET + 174),
+            (Prop::Y, INTEL_PAGER_Y + 4),
+            (Prop::Width, 64),
+            (Prop::Height, 24),
+        ],
+    );
+    INTEL_PREV_BTN.label("◀ 上页");
+    INTEL_PREV_BTN.button(false, false);
+
+    INTEL_PAGE_LBL.create(
         NodeKind::Text,
         root,
         &[
             (Prop::Hold, TOP_RIGHT),
-            (Prop::X, TIP_X + 12),
-            (Prop::Y, TIMER_Y + 8),
-            (Prop::Width, 222),
+            (Prop::X, SIDEBAR_OFFSET + 80),
+            (Prop::Y, INTEL_PAGER_Y + 8),
+            (Prop::Width, 88),
             (Prop::Backdrop, 0),
         ],
     );
-    TIMER_LBL.show(false);
+    INTEL_PAGE_LBL.show(false);
 
-    // 5c. Floating Hextech hover tooltip card (304 x 114, aligned cleanly beside HUD;
-    // hides the timer strip while hovered since the tooltip itself shows live cooldowns).
+    INTEL_NEXT_BTN.create(
+        NodeKind::Button,
+        root,
+        &[
+            (Prop::Hold, TOP_RIGHT),
+            (Prop::X, SIDEBAR_OFFSET + 8),
+            (Prop::Y, INTEL_PAGER_Y + 4),
+            (Prop::Width, 64),
+            (Prop::Height, 24),
+        ],
+    );
+    INTEL_NEXT_BTN.label("下页 ▶");
+    INTEL_NEXT_BTN.button(false, false);
+
+    // 5b. Bottom-right native RA2/YR superweapon-style countdown stack (1px black
+    // backdrop, faction-colored text, right-aligned flush against the YR sidebar).
+    for (idx, row) in TIMER_ROWS.iter().enumerate() {
+        row.create(
+            NodeKind::Text,
+            root,
+            &[
+                (Prop::Hold, BOTTOM_RIGHT),
+                (Prop::X, DEFAULT_TIMER_RIGHT_X),
+                (Prop::Y, DEFAULT_TIMER_BOTTOM_Y + (idx as i64) * TIMER_ROW_STEP),
+                (Prop::Backdrop, 1),
+            ],
+        );
+        row.show(false);
+    }
+
+    // 5c. Floating Hextech hover tooltip card (304 x 114, aligned cleanly beside HUD).
+    const TIP_X: i64 = SIDEBAR_OFFSET + 254;
     const TIP_Y: i64 = HUD_TOP + 6;
     TOOLTIP_BG.create(
         NodeKind::Image,
@@ -1148,30 +1258,25 @@ fn render(_dt: f32, _alpha: f32) {
     let rerolls = unpack_rerolls(packed_rerolls);
     let deadline = VAR_OFFER_DEADLINE.get_house(me).unwrap_or(0) as i32;
     let frames_left = (deadline - now).max(0);
-    let secs_left = (frames_left + 14) / 15;
     let fill_pct = ((frames_left * 100) / PICK_WINDOW_FRAMES.max(1)).clamp(0, 100);
     let locked = PENDING_LOCK_ROUND.load(Relaxed) == offer_round;
     let expanded = EXPANDED.load(Relaxed);
 
-    // Minimized top-center badge: ONLY visible while minimized so the expanded view stays clean like LoL!
+    // Minimized top-center badge: ONLY visible while minimized (numeric countdown lives in bottom-right).
     if !expanded {
         let mut badge_text = Line::<160>::new();
         if offer_round > BASE_ROUNDS as i32 {
             badge_text
                 .text("◆ 额外奖励【")
                 .text(tier_name(tier))
-                .text("】海克斯就绪 (")
-                .num(i64::from(secs_left))
-                .text("s) · 展开 [F6]");
+                .text("】海克斯就绪 · 展开 [F6]");
         } else {
             badge_text
                 .text("◆ 第 ")
                 .num(i64::from(offer_round))
                 .text(" 轮【")
                 .text(tier_name(tier))
-                .text("】海克斯就绪 (")
-                .num(i64::from(secs_left))
-                .text("s) · 展开 [F6]");
+                .text("】海克斯就绪 · 展开 [F6]");
         }
         BADGE_BTN.button(true, true);
         BADGE_LBL.label(badge_text.as_str());
@@ -1194,9 +1299,7 @@ fn render(_dt: f32, _alpha: f32) {
             title
                 .text("额外奖励 · 选择一件【")
                 .text(tier_name(tier))
-                .text("】海克斯  (")
-                .num(i64::from(secs_left))
-                .text("s)");
+                .text("】海克斯");
         } else {
             title
                 .text("选择一件【")
@@ -1205,9 +1308,7 @@ fn render(_dt: f32, _alpha: f32) {
                 .num(i64::from(offer_round))
                 .text("/")
                 .num(BASE_ROUNDS as i64)
-                .text(" 轮  (")
-                .num(i64::from(secs_left))
-                .text("s)");
+                .text(" 轮");
         }
         DRAFT_TITLE.label(title.as_str());
         DRAFT_BAR.fill(fill_pct);
@@ -1297,10 +1398,14 @@ fn render_hud(now: i32, me: House, is_spec: bool) {
             line.text("?");
         }
     }
-    if round < BASE_ROUNDS {
-        let next_frame = ROUND_FRAMES[round];
-        let secs = ((next_frame - now).max(0) + 14) / 15;
-        line.text(" · 下轮 ").num(i64::from(secs)).text("s");
+    if round == 0 {
+        line.text(" · 待发");
+    } else if round < BASE_ROUNDS {
+        line.text(" · ")
+            .num(round as i64)
+            .text("/")
+            .num(BASE_ROUNDS as i64)
+            .text("轮");
     } else {
         line.text(" · 三轮已发");
     }
@@ -1378,7 +1483,7 @@ fn render_hud(now: i32, me: House, is_spec: bool) {
         hide_intel_rows();
     }
 
-    render_timers(now, me, is_spec, my_picked);
+    render_timers(now, me, is_spec, plan, round, my_picked);
     render_tooltip(now, me, is_spec, plan, my_picked);
 }
 
@@ -1386,6 +1491,9 @@ fn append_mmss<const N: usize>(line: &mut Line<N>, frames_left: i32) {
     let secs = (frames_left.max(0) + 14) / 15;
     let mins = secs / 60;
     let rem = secs % 60;
+    if mins < 10 {
+        line.text("0");
+    }
     line.num(i64::from(mins)).text(":");
     if rem < 10 {
         line.text("0");
@@ -1397,81 +1505,214 @@ fn has_picked(picked: [u8; MAX_ROUNDS], aug_id: u8) -> bool {
     picked.iter().any(|&p| p == aug_id)
 }
 
-fn render_timers(now: i32, me: House, is_spec: bool, my_picked: [u8; MAX_ROUNDS]) {
-    if is_spec || me.is_none() || HOVERED_TARGET.load(Relaxed) >= 0 {
-        TIMER_BG.show(false);
-        TIMER_LBL.show(false);
-        return;
+#[derive(Clone, Copy)]
+struct SwRef(i64);
+
+impl Ref for SwRef {
+    fn raw(self) -> i64 {
+        self.0
     }
+}
 
-    let iron_rem = if has_picked(my_picked, id::G06_IRON_SUPPORT) {
-        let next = VAR_IRON_NEXT.get_house(me).unwrap_or(0) as i32;
-        if next > 0 { Some(next - now) } else { None }
-    } else {
-        None
-    };
-    let secret_rem = if has_picked(my_picked, id::P14_SECRET_PROTOCOL) {
-        let until = VAR_SECRET_UNTIL.get_house(me).unwrap_or(0) as i32;
-        if until > now { Some(until - now) } else { None }
-    } else {
-        None
-    };
-    let drop_rem = if has_picked(my_picked, id::G08_ELITE_PARADROP) {
-        let next = VAR_PARADROP_NEXT.get_house(me).unwrap_or(0) as i32;
-        if next > 0 { Some(next - now) } else { None }
-    } else {
-        None
-    };
-    let orb_rem = if has_picked(my_picked, id::P04_ORBITAL_STRIKE) {
-        let next = VAR_ORBITAL_NEXT.get_house(me).unwrap_or(0) as i32;
-        if next > 0 { Some(next - now) } else { None }
-    } else {
-        None
-    };
-
-    let active_count = usize::from(iron_rem.is_some())
-        + usize::from(secret_rem.is_some())
-        + usize::from(drop_rem.is_some())
-        + usize::from(orb_rem.is_some());
-
-    if active_count == 0 {
-        TIMER_BG.show(false);
-        TIMER_LBL.show(false);
-        return;
-    }
-
-    // Use compact 1-char labels when 3-4 timed augments are active simultaneously so
-    // the strip always stays comfortably inside its 222px text box (~185px max).
-    let compact = active_count >= 3;
-    let sep = if compact { " " } else { " · " };
-    let mut line = Line::<160>::new();
-    let mut written = 0usize;
-
-    let entries: [(Option<i32>, &str, &str); 4] = [
-        (iron_rem, "铁幕 ", "铁"),
-        (secret_rem, "科技 ", "科"),
-        (drop_rem, "伞兵 ", "伞"),
-        (orb_rem, "天基 ", "击"),
-    ];
-    for (rem_opt, full_lbl, short_lbl) in entries {
-        if let Some(rem) = rem_opt {
-            if written > 0 {
-                line.text(sep);
+fn sw_type_shows_timer(ty: TypeRef) -> bool {
+    let mut empty = None;
+    for i in 0..SW_TIMER_CACHE_CAP {
+        let cached = SW_TIMER_CACHE_TY[i].load(Relaxed);
+        if cached == ty.0 {
+            let flag = SW_TIMER_CACHE_FLAG[i].load(Relaxed);
+            if flag != 0 {
+                return flag == 2;
             }
-            line.text(if compact { short_lbl } else { full_lbl });
+        } else if empty.is_none() && cached == NO_HANDLE {
+            empty = Some(i);
+        }
+    }
+    let mut name_buf = [0u8; 48];
+    let mut val_buf = [0u8; 16];
+    let shows = client::name_of(NameKind::SuperWeapon, ty.id(), &mut name_buf)
+        .ok()
+        .and_then(|name| client::rules_get(name.trim_ascii(), "ShowTimer", &mut val_buf).ok())
+        .map(ini_truthy)
+        .unwrap_or(false);
+    if let Some(i) = empty {
+        SW_TIMER_CACHE_TY[i].store(ty.0, Relaxed);
+        SW_TIMER_CACHE_FLAG[i].store(if shows { 2 } else { 1 }, Relaxed);
+    }
+    shows
+}
+
+/// Counts native bottom-right superweapon timer lines currently visible to this player
+/// so Hextech countdowns stack cleanly right above them without ever overlapping.
+fn count_native_super_timers() -> usize {
+    let mut buf = [0i64; 32];
+    let mut q = Find::super_weapons();
+    let Ok((n, _)) = client::find_page(&mut q, &mut buf, 0) else {
+        return 0;
+    };
+    let mut shown = 0usize;
+    for &raw in &buf[..n] {
+        if let Ok(ty_raw) = client::get(SwRef(raw), Prop::Type) {
+            if sw_type_shows_timer(TypeRef(ty_raw)) {
+                shown += 1;
+            }
+        }
+    }
+    shown.min(8)
+}
+
+/// Resolves the live bottom-right anchor `(right_inset_x, bottom_inset_y)` matching
+/// the native YR sidebar width and optional bottom command bar height.
+fn bottom_right_timer_origin() -> (i64, i64) {
+    let side = ENGINE_SIDE_NODE.get();
+    let right_x = if !side.is_none() && client::get(side, Prop::Visible) != Ok(0) {
+        let w = client::get(side, Prop::Width).unwrap_or(0);
+        if (80..=600).contains(&w) {
+            w + 3
+        } else {
+            DEFAULT_TIMER_RIGHT_X
+        }
+    } else {
+        DEFAULT_TIMER_RIGHT_X
+    };
+
+    let bar = ENGINE_BAR_NODE.get();
+    let bottom_y = if !bar.is_none() {
+        if client::get(bar, Prop::Visible) != Ok(0) {
+            let h = client::get(bar, Prop::Height).unwrap_or(32).clamp(0, 120);
+            h + 4
+        } else {
+            4
+        }
+    } else {
+        DEFAULT_TIMER_BOTTOM_Y
+    };
+
+    (right_x, bottom_y)
+}
+
+/// Renders ALL Hextech countdowns in the bottom-right corner using the exact same
+/// style as native RA2/YR superweapon timers (`标签  MM:SS`, 1px black backdrop,
+/// faction-colored text, stacked upward cleanly above native superweapon timers).
+fn render_timers(
+    now: i32,
+    me: House,
+    is_spec: bool,
+    plan: i64,
+    round: usize,
+    my_picked: [u8; MAX_ROUNDS],
+) {
+    let (right_x, bottom_base) = bottom_right_timer_origin();
+    let native_rows = count_native_super_timers();
+    let start_y = bottom_base
+        + if native_rows > 0 {
+            (native_rows as i64) * TIMER_ROW_STEP + 4
+        } else {
+            0
+        };
+
+    let mut row_idx = 0usize;
+    let mut push_row = |text: &str| {
+        if row_idx < MAX_TIMER_ROWS {
+            let item = &TIMER_ROWS[row_idx];
+            item.pos(right_x, start_y + (row_idx as i64) * TIMER_ROW_STEP);
+            item.label(text);
+            item.show(true);
+            row_idx += 1;
+        }
+    };
+
+    // 1. Next Hextech round countdown (visible to both players & spectators).
+    if round < BASE_ROUNDS {
+        let rem = ROUND_FRAMES[round] - now;
+        if rem > 0 {
+            let mut line = Line::<64>::new();
+            line.text("第 ").num((round + 1) as i64).text(" 轮");
+            if let Some(t) = unpack_plan_tier(plan, round) {
+                line.text(tier_name(t));
+            } else {
+                line.text("海克斯");
+            }
+            line.text("  ");
             append_mmss(&mut line, rem);
-            written += 1;
+            push_row(line.as_str());
         }
     }
 
-    TIMER_BG.show(true);
-    TIMER_LBL.label(line.as_str());
-    TIMER_LBL.show(true);
+    if !is_spec && !me.is_none() {
+        // 2. Active draft pick window countdown.
+        let offer_round = VAR_OFFER_ROUND.get_house(me).unwrap_or(0) as i32;
+        if offer_round > 0 {
+            let deadline = VAR_OFFER_DEADLINE.get_house(me).unwrap_or(0) as i32;
+            let rem = deadline - now;
+            if rem > 0 {
+                let mut line = Line::<64>::new();
+                if offer_round > BASE_ROUNDS as i32 {
+                    line.text("额外海克斯选卡  ");
+                } else {
+                    line.text("海克斯选卡  ");
+                }
+                append_mmss(&mut line, rem);
+                push_row(line.as_str());
+            }
+        }
+
+        // 3. G06 Iron Support — ONLY counts down once the granted Iron Curtain is used!
+        if has_picked(my_picked, id::G06_IRON_SUPPORT) {
+            let next = VAR_IRON_NEXT.get_house(me).unwrap_or(0) as i32;
+            if next > now {
+                let mut line = Line::<64>::new();
+                line.text("紧急铁幕支援  ");
+                append_mmss(&mut line, next - now);
+                push_row(line.as_str());
+            }
+        }
+
+        // 4. P14 Secret Protocol remaining free-tech window.
+        if has_picked(my_picked, id::P14_SECRET_PROTOCOL) {
+            let until = VAR_SECRET_UNTIL.get_house(me).unwrap_or(0) as i32;
+            if until > now {
+                let mut line = Line::<64>::new();
+                line.text("秘密科技协议  ");
+                append_mmss(&mut line, until - now);
+                push_row(line.as_str());
+            }
+        }
+
+        // 5. G08 Elite Paradrop next drop countdown.
+        if has_picked(my_picked, id::G08_ELITE_PARADROP) {
+            let next = VAR_PARADROP_NEXT.get_house(me).unwrap_or(0) as i32;
+            if next > now {
+                let mut line = Line::<64>::new();
+                line.text("精英伞兵营  ");
+                append_mmss(&mut line, next - now);
+                push_row(line.as_str());
+            }
+        }
+
+        // 6. P04 Orbital Strike next strike countdown.
+        if has_picked(my_picked, id::P04_ORBITAL_STRIKE) {
+            let next = VAR_ORBITAL_NEXT.get_house(me).unwrap_or(0) as i32;
+            if next > now {
+                let mut line = Line::<64>::new();
+                line.text("天基打击  ");
+                append_mmss(&mut line, next - now);
+                push_row(line.as_str());
+            }
+        }
+    }
+
+    for item in &TIMER_ROWS[row_idx..] {
+        item.show(false);
+    }
 }
 
 fn hide_intel_rows() {
     INTEL_EMPTY_BG.show(false);
     INTEL_EMPTY_TXT.show(false);
+    INTEL_PAGER_BG.show(false);
+    INTEL_PREV_BTN.button(false, false);
+    INTEL_PAGE_LBL.show(false);
+    INTEL_NEXT_BTN.button(false, false);
     for row in &INTEL_ROWS {
         row.hide();
     }
@@ -1515,9 +1756,11 @@ fn render_tooltip(now: i32, me: House, is_spec: bool, plan: i64, my_picked: [u8;
             match def.id {
                 id::G06_IRON_SUPPORT => {
                     let next = VAR_IRON_NEXT.get_house(me).unwrap_or(0) as i32;
-                    if next > 0 {
-                        tag.text(" · 下次 ");
+                    if next > now {
+                        tag.text(" · 充能 ");
                         append_mmss(&mut tag, next - now);
+                    } else {
+                        tag.text(" · 已就绪");
                     }
                 }
                 id::G08_ELITE_PARADROP => {
@@ -1742,6 +1985,19 @@ fn country_code_from_name(name: &str) -> u32 {
 }
 
 fn inspect_house_country(h: House) -> (u32, bool, bool) {
+    let mut empty_slot = None;
+    for i in 0..ALL_HOUSES_CAP {
+        let cached_h = COUNTRY_CACHE_HANDLE[i].load(Relaxed);
+        if cached_h == h.0 {
+            let data = COUNTRY_CACHE_DATA[i].load(Relaxed);
+            if (data & (1 << 16)) != 0 {
+                return (data & 0xFF, (data & (1 << 8)) != 0, (data & (1 << 9)) != 0);
+            }
+        } else if empty_slot.is_none() && cached_h == NO_HANDLE {
+            empty_slot = Some(i);
+        }
+    }
+
     let Ok(raw) = client::get(h, Prop::Country) else {
         return (0, false, false);
     };
@@ -1750,35 +2006,45 @@ fn inspect_house_country(h: House) -> (u32, bool, bool) {
         return (0, false, false);
     };
     let cname = cname.trim_ascii();
-    if cname.eq_ignore_ascii_case("Neutral")
+    let res = if cname.eq_ignore_ascii_case("Neutral")
         || cname.eq_ignore_ascii_case("Special")
         || cname.eq_ignore_ascii_case("Civilian")
     {
-        return (0, false, true);
-    }
+        (0, false, true)
+    } else {
+        let mut val_buf = [0u8; 32];
+        let is_passive = client::rules_get(cname, "MultiplayPassive", &mut val_buf)
+            .map(ini_truthy)
+            .unwrap_or(false);
+        let is_multiplay = client::rules_get(cname, "Multiplay", &mut val_buf)
+            .map(ini_truthy)
+            .unwrap_or(false);
 
-    let mut val_buf = [0u8; 32];
-    let is_passive = client::rules_get(cname, "MultiplayPassive", &mut val_buf)
-        .map(ini_truthy)
-        .unwrap_or(false);
-    let is_multiplay = client::rules_get(cname, "Multiplay", &mut val_buf)
-        .map(ini_truthy)
-        .unwrap_or(false);
-
-    let mut code = country_code_from_name(cname);
-    if code == 0 {
-        if let Ok(side) = client::rules_get(cname, "Side", &mut val_buf) {
-            let side = side.trim_ascii();
-            if side.eq_ignore_ascii_case("GDI") {
-                code = 11;
-            } else if side.eq_ignore_ascii_case("Nod") {
-                code = 12;
-            } else if side.eq_ignore_ascii_case("ThirdSide") {
-                code = 10;
+        let mut code = country_code_from_name(cname);
+        if code == 0 {
+            if let Ok(side) = client::rules_get(cname, "Side", &mut val_buf) {
+                let side = side.trim_ascii();
+                if side.eq_ignore_ascii_case("GDI") {
+                    code = 11;
+                } else if side.eq_ignore_ascii_case("Nod") {
+                    code = 12;
+                } else if side.eq_ignore_ascii_case("ThirdSide") {
+                    code = 10;
+                }
             }
         }
+        (code, is_multiplay, is_passive)
+    };
+
+    if let Some(i) = empty_slot {
+        let packed = (res.0 & 0xFF)
+            | (u32::from(res.1) << 8)
+            | (u32::from(res.2) << 9)
+            | (1u32 << 16);
+        COUNTRY_CACHE_HANDLE[i].store(h.0, Relaxed);
+        COUNTRY_CACHE_DATA[i].store(packed, Relaxed);
     }
-    (code, is_multiplay, is_passive)
+    res
 }
 
 fn append_intel_owner<const N: usize>(
@@ -1824,12 +2090,55 @@ fn intel_row_bg_art(rel_flags: u32) -> &'static str {
     }
 }
 
-fn refresh_intel_rows(me: House, is_spec: bool) {
-    let mut houses = [0i64; MAX_HOUSES];
+/// Fetches every house in the match across all `find_page` pages (handles 32-player
+/// maps where Neutral/Special/Observer push combatant count past a single 32-slot page).
+fn collect_all_houses(out: &mut [i64; ALL_HOUSES_CAP]) -> usize {
     let mut q = Find::houses();
-    let Ok((count, _)) = client::find_page(&mut q, &mut houses, 0) else {
-        return;
+    let mut count = 0usize;
+    let mut after = 0i64;
+    for _ in 0..8 {
+        if count >= out.len() {
+            break;
+        }
+        let Ok((n, next)) = client::find_page(&mut q, &mut out[count..], after) else {
+            break;
+        };
+        count += n;
+        if next == 0 || n == 0 {
+            break;
+        }
+        after = next;
+    }
+    count
+}
+
+#[derive(Clone, Copy)]
+struct EligibleHouse {
+    house: House,
+    packed: i64,
+    is_human: bool,
+    is_self: bool,
+    country_code: u32,
+    relation: Option<i64>,
+}
+
+impl EligibleHouse {
+    const EMPTY: Self = Self {
+        house: House(NO_HANDLE),
+        packed: 0,
+        is_human: false,
+        is_self: false,
+        country_code: 0,
+        relation: None,
     };
+}
+
+fn refresh_intel_rows(me: House, is_spec: bool) {
+    let mut houses = [0i64; ALL_HOUSES_CAP];
+    let count = collect_all_houses(&mut houses);
+    if count == 0 {
+        return;
+    }
 
     // Match the exact row ordering of the in-game Diplomacy / Kills dialog
     // (`diplomacy.rs::house_for_row`): row 0 is always the local player,
@@ -1842,9 +2151,10 @@ fn refresh_intel_rows(me: House, is_spec: bool) {
         }
     }
 
-    let mut row_idx = 0usize;
+    let mut eligible = [EligibleHouse::EMPTY; MAX_HOUSES];
+    let mut total = 0usize;
     for &raw in &houses[..count] {
-        if row_idx >= MAX_INTEL_ROWS {
+        if total >= MAX_HOUSES {
             break;
         }
         let h = House(raw);
@@ -1855,37 +2165,72 @@ fn refresh_intel_rows(me: House, is_spec: bool) {
         let (country_code, is_multiplay, is_passive) = inspect_house_country(h);
         let relation = client::get(h, Prop::Relation).ok();
 
-        if !is_self && (is_passive || relation == Some(Relation::Neutral as i64)) && packed == 0 && offer_r == 0 {
+        if !is_self
+            && (is_passive || relation == Some(Relation::Neutral as i64))
+            && packed == 0
+            && offer_r == 0
+        {
             continue;
         }
         if !is_multiplay && packed == 0 && offer_r == 0 && !is_human {
             continue;
         }
 
+        eligible[total] = EligibleHouse {
+            house: h,
+            packed,
+            is_human,
+            is_self,
+            country_code,
+            relation,
+        };
+        total += 1;
+    }
+
+    let total_pages = total.div_ceil(MAX_INTEL_ROWS).max(1);
+    INTEL_TOTAL_PAGES.store(total_pages as u32, Relaxed);
+    let mut page = INTEL_PAGE.load(Relaxed) as usize;
+    if page >= total_pages {
+        page = total_pages - 1;
+        INTEL_PAGE.store(page as u32, Relaxed);
+    }
+
+    let start = page * MAX_INTEL_ROWS;
+    let end = (start + MAX_INTEL_ROWS).min(total);
+    let shown = end.saturating_sub(start);
+
+    for (row_idx, entry) in eligible[start..end].iter().enumerate() {
+        let h = entry.house;
         let is_defeated = client::get(h, Prop::IsDefeated) == Ok(1);
-        let rel_kind = if is_self {
+        let rel_kind = if entry.is_self {
             ROW_REL_SELF
-        } else if relation == Some(Relation::Ally as i64) {
+        } else if entry.relation == Some(Relation::Ally as i64) {
             ROW_REL_ALLY
         } else {
             ROW_REL_ENEMY
         };
         let rel_flags = rel_kind | if is_defeated { ROW_FLAG_DEFEATED } else { 0 };
-        let disp_num = (row_idx + 1) as u32;
+        let disp_num = (start + row_idx + 1) as u32;
 
-        let picked = unpack_picked(packed);
+        let picked = unpack_picked(entry.packed);
         let qprog = VAR_QUEST_PROG.get_house(h).unwrap_or(0);
         let row = &INTEL_ROWS[row_idx];
         row.display_num.store(disp_num, Relaxed);
-        row.is_human.store(is_human, Relaxed);
-        row.country_code.store(country_code, Relaxed);
+        row.is_human.store(entry.is_human, Relaxed);
+        row.country_code.store(entry.country_code, Relaxed);
         row.rel_flags.store(rel_flags, Relaxed);
-        row.picked_packed.store(packed as u32, Relaxed);
+        row.picked_packed.store(entry.packed as u32, Relaxed);
         row.quest_prog.store(qprog, Relaxed);
         row.visible.store(true, Relaxed);
 
         let mut lbl = Line::<40>::new();
-        append_intel_owner(&mut lbl, i64::from(disp_num), is_human, country_code, rel_flags);
+        append_intel_owner(
+            &mut lbl,
+            i64::from(disp_num),
+            entry.is_human,
+            entry.country_code,
+            rel_flags,
+        );
         row.label.label(lbl.as_str());
         row.bg.art(intel_row_bg_art(rel_flags));
         row.bg.show(true);
@@ -1909,16 +2254,35 @@ fn refresh_intel_rows(me: House, is_spec: bool) {
                 row.icons[s].show(false);
             }
         }
-        row_idx += 1;
     }
 
-    for r in row_idx..MAX_INTEL_ROWS {
+    for r in shown..MAX_INTEL_ROWS {
         INTEL_ROWS[r].hide();
     }
 
-    let empty = row_idx == 0;
+    let empty = total == 0;
     INTEL_EMPTY_BG.show(empty);
     INTEL_EMPTY_TXT.show(empty);
+
+    if total_pages > 1 {
+        let mut pg = Line::<32>::new();
+        pg.num((page + 1) as i64)
+            .text("/")
+            .num(total_pages as i64)
+            .text(" · ")
+            .num(total as i64)
+            .text("家");
+        INTEL_PAGER_BG.show(true);
+        INTEL_PREV_BTN.button(true, true);
+        INTEL_NEXT_BTN.button(true, true);
+        INTEL_PAGE_LBL.label(pg.as_str());
+        INTEL_PAGE_LBL.show(true);
+    } else {
+        INTEL_PAGER_BG.show(false);
+        INTEL_PREV_BTN.button(false, false);
+        INTEL_NEXT_BTN.button(false, false);
+        INTEL_PAGE_LBL.show(false);
+    }
 }
 
 fn hide_debug_picker() {
@@ -1942,11 +2306,11 @@ fn is_single_player_client(me: House, is_spec: bool) -> bool {
     if is_spec || me.is_none() {
         return false;
     }
-    let mut houses = [0i64; MAX_HOUSES];
-    let mut q = Find::houses();
-    let Ok((count, _)) = client::find_page(&mut q, &mut houses, 0) else {
+    let mut houses = [0i64; ALL_HOUSES_CAP];
+    let count = collect_all_houses(&mut houses);
+    if count == 0 {
         return false;
-    };
+    }
     let mut humans = 0usize;
     for &raw in &houses[..count] {
         if client::get(House(raw), Prop::IsHuman) == Ok(1) {
@@ -1956,12 +2320,12 @@ fn is_single_player_client(me: House, is_spec: bool) -> bool {
     humans == 1
 }
 
-fn collect_debug_targets(me: House, out: &mut [House; MAX_INTEL_ROWS]) -> usize {
-    let mut houses = [0i64; MAX_HOUSES];
-    let mut q = Find::houses();
-    let Ok((count, _)) = client::find_page(&mut q, &mut houses, 0) else {
+fn collect_debug_targets(me: House, out: &mut [House; MAX_HOUSES]) -> usize {
+    let mut houses = [0i64; ALL_HOUSES_CAP];
+    let count = collect_all_houses(&mut houses);
+    if count == 0 {
         return 0;
-    };
+    }
     if let Some(pos) = houses[..count].iter().position(|&raw| House(raw) == me) {
         if pos > 0 {
             houses.swap(0, pos);
@@ -1975,7 +2339,7 @@ fn collect_debug_targets(me: House, out: &mut [House; MAX_INTEL_ROWS]) -> usize 
         let h = House(raw);
         let is_self = h == me;
         let is_human = client::get(h, Prop::IsHuman) == Ok(1);
-        let ( _, is_multiplay, is_passive) = inspect_house_country(h);
+        let (_, is_multiplay, is_passive) = inspect_house_country(h);
         let relation = client::get(h, Prop::Relation).ok();
         if !is_self && (is_passive || relation == Some(Relation::Neutral as i64)) {
             continue;
@@ -2003,7 +2367,7 @@ fn render_debug_picker(me: House, is_spec: bool) {
         return;
     }
 
-    let mut targets = [House(NO_HANDLE); MAX_INTEL_ROWS];
+    let mut targets = [House(NO_HANDLE); MAX_HOUSES];
     let tcount = collect_debug_targets(me, &mut targets);
     if tcount == 0 {
         hide_debug_picker();
@@ -2204,6 +2568,26 @@ fn on_click(e: &ClientEventRecord) {
     if INTEL_BTN.is(node) {
         let cur = INTEL_OPEN.load(Relaxed);
         INTEL_OPEN.store(!cur, Relaxed);
+        return;
+    }
+    if INTEL_PREV_BTN.is(node) {
+        let total = INTEL_TOTAL_PAGES.load(Relaxed).max(1);
+        let cur = INTEL_PAGE.load(Relaxed);
+        let next = if cur == 0 { total - 1 } else { cur - 1 };
+        INTEL_PAGE.store(next, Relaxed);
+        if HOVERED_TARGET.load(Relaxed) >= 100 {
+            HOVERED_TARGET.store(-1, Relaxed);
+        }
+        return;
+    }
+    if INTEL_NEXT_BTN.is(node) {
+        let total = INTEL_TOTAL_PAGES.load(Relaxed).max(1);
+        let cur = INTEL_PAGE.load(Relaxed);
+        let next = (cur + 1) % total;
+        INTEL_PAGE.store(next, Relaxed);
+        if HOVERED_TARGET.load(Relaxed) >= 100 {
+            HOVERED_TARGET.store(-1, Relaxed);
+        }
         return;
     }
     for (idx, card) in CARDS.iter().enumerate() {

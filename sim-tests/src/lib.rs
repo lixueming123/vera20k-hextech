@@ -13,6 +13,8 @@ mod tests_silver;
 mod tests_gold;
 #[cfg(test)]
 mod tests_prismatic;
+#[cfg(test)]
+mod tests_stress;
 
 #[cfg(test)]
 #[test]

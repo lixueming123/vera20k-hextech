@@ -52,8 +52,65 @@ pub fn roll_tier_plan() {
     log(line.as_str());
 }
 
-/// Runs once per second (`frame % 15 == 0`) to trigger rounds, bonus encore
-/// drafts (`P15_ENCORE_DRAFT`), AI picks and human timeout fallbacks.
+/// Runs every 5 frames (`now % 5 == 0`) to smoothly stagger AI draft offers and AI picks
+/// across ticks so 32-player matches never spike past the 500K per-frame operation budget.
+pub fn tick_draft_staggered(now: i32) {
+    // 1. Open queued AI offers (up to 4 per 5-frame tick).
+    let mut opened = 0usize;
+    for slot in state::active_slots() {
+        if opened >= 4 || budget_left() < 180_000 {
+            break;
+        }
+        let round_num = slot.pending_offer_round.load(Relaxed);
+        if round_num == 0 {
+            continue;
+        }
+        slot.pending_offer_round.store(0, Relaxed);
+        let tier = Tier::from_u8(slot.pending_offer_tier.load(Relaxed) as u8)
+            .unwrap_or_else(|| state::round_tier(round_num as u8));
+        if get(slot.house(), Prop::IsDefeated) == Ok(1) {
+            continue;
+        }
+        open_offer_for_slot(slot, round_num as u8, tier, now);
+        opened += 1;
+    }
+
+    // 2. Process due AI auto-picks (capped at 2 per 5-frame tick so 30 AI retro-apply
+    // loops never collide in a single frame) and all due human timeout picks.
+    let mut ai_committed = 0usize;
+    for slot in state::active_slots() {
+        let house = slot.house();
+        if get(house, Prop::IsDefeated) == Ok(1) {
+            continue;
+        }
+        let pending_round = OFFER_ROUND.get(house).unwrap_or(0);
+        if pending_round <= 0 {
+            continue;
+        }
+        if !slot.is_human() {
+            let due = slot.ai_pick_frame.load(Relaxed);
+            if due > 0 && now >= due {
+                if ai_committed >= 2 || budget_left() < 200_000 {
+                    continue;
+                }
+                slot.ai_pick_frame.store(0, Relaxed);
+                let (cards, tier_opt) = unpack_offer(OFFER_CARDS.get(house).unwrap_or(0));
+                let offer_tier = tier_opt.unwrap_or_else(|| state::round_tier(pending_round as u8));
+                let ctx = DraftCtx::compute(offer_tier, slot, true);
+                let best_slot = pick_best_for_ai(cards, slot, &ctx);
+                commit_pick(house, pending_round as u8, best_slot, true);
+                ai_committed += 1;
+            }
+        } else {
+            let deadline = OFFER_DEADLINE.get(house).unwrap_or(0) as i32;
+            if deadline > 0 && now >= deadline {
+                commit_pick(house, pending_round as u8, 0, true);
+            }
+        }
+    }
+}
+
+/// Runs once per second (`frame % 15 == 0`) to trigger scheduled rounds and bonus encore drafts.
 pub fn tick_draft(now: i32) {
     // 1. Check whether the next scheduled round (1..=3) should open.
     let started = state::STARTED_ROUND.load(Relaxed) as usize;
@@ -73,32 +130,11 @@ pub fn tick_draft(now: i32) {
         }
         if slot.encore_pending.load(Relaxed) != 0 && OFFER_ROUND.get(house).unwrap_or(0) <= 0 {
             slot.encore_pending.store(0, Relaxed);
-            open_offer_for_slot(slot, 4, Tier::Gold, now);
-        }
-    }
-
-    // 3. Process pending AI auto-picks and human timeout auto-picks.
-    for slot in state::active_slots() {
-        let house = slot.house();
-        if get(house, Prop::IsDefeated) == Ok(1) {
-            continue;
-        }
-        let pending_round = OFFER_ROUND.get(house).unwrap_or(0);
-        if pending_round <= 0 {
-            continue;
-        }
-        if !slot.is_human() {
-            let due = slot.ai_pick_frame.load(Relaxed);
-            if due > 0 && now >= due {
-                slot.ai_pick_frame.store(0, Relaxed);
-                let (cards, _) = unpack_offer(OFFER_CARDS.get(house).unwrap_or(0));
-                let best_slot = pick_best_for_ai(cards, slot);
-                commit_pick(house, pending_round as u8, best_slot, true);
-            }
-        } else {
-            let deadline = OFFER_DEADLINE.get(house).unwrap_or(0) as i32;
-            if deadline > 0 && now >= deadline {
-                commit_pick(house, pending_round as u8, 0, true);
+            if slot.is_human() || budget_left() >= 220_000 {
+                open_offer_for_slot(slot, 4, Tier::Gold, now);
+            } else {
+                slot.pending_offer_tier.store(Tier::Gold as u32, Relaxed);
+                slot.pending_offer_round.store(4, Relaxed);
             }
         }
     }
@@ -146,12 +182,23 @@ fn open_round(round_num: u8, now: i32) {
         .text("】强化已发放！点击卡片选择，点卡下骰子单卡刷新，F6 收起/展开。");
     log(announce.as_str());
 
+    // Open immediately for all human houses; stagger AI houses across 5-frame ticks
+    // so 32-player matches never spike the per-frame operation budget.
+    let mut ai_opened = 0usize;
     for slot in state::active_slots() {
         let house = slot.house();
         if get(house, Prop::IsDefeated) == Ok(1) {
             continue;
         }
-        open_offer_for_slot(slot, round_num, tier, now);
+        if slot.is_human() {
+            open_offer_for_slot(slot, round_num, tier, now);
+        } else if ai_opened < 4 && budget_left() >= 220_000 {
+            open_offer_for_slot(slot, round_num, tier, now);
+            ai_opened += 1;
+        } else {
+            slot.pending_offer_tier.store(tier as u32, Relaxed);
+            slot.pending_offer_round.store(u32::from(round_num), Relaxed);
+        }
     }
 }
 
@@ -199,15 +246,17 @@ pub fn handle_reroll_msg(sender: House, round_num: u8, slot_idx: u8) {
         }
     }
     let old_card = cards[s];
+    let ctx = DraftCtx::compute(tier, slot, false);
     let replacement = weighted_pick(
         tier,
         slot,
+        &ctx,
         taken_mask,
         excluded_bits,
         false,
         [old_card, 0, 0],
     )
-    .or_else(|| weighted_pick(tier, slot, taken_mask, excluded_bits, false, [0, 0, 0]));
+    .or_else(|| weighted_pick(tier, slot, &ctx, taken_mask, excluded_bits, false, [0, 0, 0]));
 
     if let Some(new_id) = replacement {
         cards[s] = new_id;
@@ -235,9 +284,11 @@ fn resolve_alchemy_transmute(slot: &HouseSlot) -> (u8, bool) {
     slot.add_mask_bit(id::G17_ALCHEMY_TRANSMUTE);
     let owned = slot.mask();
     let excluded = excluded_bits_of(owned);
+    let ctx = DraftCtx::compute(Tier::Prismatic, slot, !slot.is_human());
     if let Some(rolled) = weighted_pick(
         Tier::Prismatic,
         slot,
+        &ctx,
         owned,
         excluded,
         !slot.is_human(),
@@ -390,16 +441,39 @@ pub fn handle_debug_trigger_round(sender: House, tier_override: u8) {
     open_offer_for_slot(slot, round_num, tier, frame());
 }
 
+/// Per-house draft context computed ONCE before rolling cards (never inside the
+/// `weighted_pick` inner loop, avoiding O(N^2) host queries on 32-player maps!).
+struct DraftCtx {
+    owns_shipyard: bool,
+    has_yuri_enemy: bool,
+    is_behind_assets: bool,
+}
+
+impl DraftCtx {
+    fn compute(tier: Tier, slot: &HouseSlot, for_ai: bool) -> Self {
+        let is_gold = tier == Tier::Gold;
+        let owns_shipyard = is_gold && effects::house_owns_shipyard(slot.house());
+        let has_yuri_enemy =
+            is_gold && for_ai && slot.side() != Side::Yuri && has_living_yuri_enemy(slot.house());
+        let is_behind_assets = is_gold && for_ai && effects::is_house_behind_fast(slot);
+        Self {
+            owns_shipyard,
+            has_yuri_enemy,
+            is_behind_assets,
+        }
+    }
+}
+
 /// Conditional card eligibility check (`G19_NAVAL_SUPREMACY` requires an owned shipyard).
-fn eligible(def: &AugmentDef, slot: &HouseSlot) -> bool {
+fn eligible(def: &AugmentDef, ctx: &DraftCtx) -> bool {
     match def.id {
-        id::G19_NAVAL_SUPREMACY => effects::house_owns_shipyard(slot.house()),
+        id::G19_NAVAL_SUPREMACY => ctx.owns_shipyard,
         _ => true,
     }
 }
 
 /// Dynamic draft weight supporting context-aware AI choices for `G14` and `G16`.
-fn effective_weight(def: &AugmentDef, slot: &HouseSlot, for_ai: bool) -> u16 {
+fn effective_weight(def: &AugmentDef, slot: &HouseSlot, ctx: &DraftCtx, for_ai: bool) -> u16 {
     if !for_ai {
         return def.weight;
     }
@@ -407,14 +481,14 @@ fn effective_weight(def: &AugmentDef, slot: &HouseSlot, for_ai: bool) -> u16 {
         id::G14_COUNTER_PROTOCOL => {
             if slot.side() == Side::Yuri {
                 50
-            } else if has_living_yuri_enemy(slot.house()) {
+            } else if ctx.has_yuri_enemy {
                 125
             } else {
                 85
             }
         }
         id::G16_LAST_STAND => {
-            if effects::is_house_behind_assets(slot) {
+            if ctx.is_behind_assets {
                 140
             } else {
                 20
@@ -424,30 +498,49 @@ fn effective_weight(def: &AugmentDef, slot: &HouseSlot, for_ai: bool) -> u16 {
     }
 }
 
+/// Single-query check whether any living enemy house of `house` is Yuri.
 fn has_living_yuri_enemy(house: House) -> bool {
+    let mut has_any_yuri = false;
     for other in state::active_slots() {
-        let oh = other.house();
-        if oh == house || other.side() != Side::Yuri || get(oh, Prop::IsDefeated) == Ok(1) {
-            continue;
+        if other.house() != house && other.side() == Side::Yuri {
+            has_any_yuri = true;
+            break;
         }
-        if Find::houses()
+    }
+    if !has_any_yuri {
+        return false;
+    }
+    let mut buf = [NO_HANDLE; hextech_data::MAX_HOUSES];
+    let mut after = 0;
+    for _ in 0..2 {
+        let Ok((n, next)) = Find::houses()
             .seen_by(house)
             .where_prop(Prop::Relation, Op::Eq, Relation::Enemy as i64)
-            .where_prop(Prop::Index, Op::Eq, i64::from(other.house_index.load(Relaxed)))
-            .first()
-            != NO_HANDLE
-        {
-            return true;
+            .page(&mut buf, after)
+        else {
+            break;
+        };
+        for &raw in &buf[..n] {
+            let eh = House(raw);
+            if let Some(eslot) = state::slot_of(eh) {
+                if eslot.side() == Side::Yuri && get(eh, Prop::IsDefeated) != Ok(1) {
+                    return true;
+                }
+            }
         }
+        if next == 0 {
+            break;
+        }
+        after = next;
     }
     false
 }
 
-fn pick_best_for_ai(cards: [u8; 3], slot: &HouseSlot) -> usize {
+fn pick_best_for_ai(cards: [u8; 3], slot: &HouseSlot, ctx: &DraftCtx) -> usize {
     let mut best_slot = 0usize;
     let mut best_score = 0u32;
     for (idx, &cid) in cards.iter().enumerate() {
-        let w = by_id(cid).map_or(1, |d| u32::from(effective_weight(d, slot, true)));
+        let w = by_id(cid).map_or(1, |d| u32::from(effective_weight(d, slot, ctx, true)));
         let score = w.saturating_mul(10) + (random(0, 99) as u32);
         if score > best_score {
             best_score = score;
@@ -473,12 +566,23 @@ fn excluded_bits_of(owned_mask: AugmentMask) -> u16 {
 fn roll_three_cards(tier: Tier, slot: &HouseSlot, for_ai: bool, avoid: [u8; 3]) -> [u8; 3] {
     let owned_mask = slot.mask();
     let excluded_bits = excluded_bits_of(owned_mask);
+    let ctx = DraftCtx::compute(tier, slot, for_ai);
 
     let mut result = [0u8; 3];
     let mut chosen_mask = owned_mask;
     for card in &mut result {
-        let pick = weighted_pick(tier, slot, chosen_mask, excluded_bits, for_ai, avoid)
-            .or_else(|| weighted_pick(tier, slot, chosen_mask, excluded_bits, for_ai, [0, 0, 0]));
+        let pick = weighted_pick(tier, slot, &ctx, chosen_mask, excluded_bits, for_ai, avoid)
+            .or_else(|| {
+                weighted_pick(
+                    tier,
+                    slot,
+                    &ctx,
+                    chosen_mask,
+                    excluded_bits,
+                    for_ai,
+                    [0, 0, 0],
+                )
+            });
         if let Some(aug_id) = pick {
             *card = aug_id;
             chosen_mask = chosen_mask.with(aug_id);
@@ -490,6 +594,7 @@ fn roll_three_cards(tier: Tier, slot: &HouseSlot, for_ai: bool, avoid: [u8; 3]) 
 fn weighted_pick(
     tier: Tier,
     slot: &HouseSlot,
+    ctx: &DraftCtx,
     chosen_mask: AugmentMask,
     excluded_bits: u16,
     for_ai: bool,
@@ -513,10 +618,10 @@ fn weighted_pick(
         if def.id == avoid[0] || def.id == avoid[1] || def.id == avoid[2] {
             continue;
         }
-        if !eligible(def, slot) {
+        if !eligible(def, ctx) {
             continue;
         }
-        total += i32::from(effective_weight(def, slot, for_ai));
+        total += i32::from(effective_weight(def, slot, ctx, for_ai));
     }
     if total <= 0 {
         return None;
@@ -538,10 +643,10 @@ fn weighted_pick(
         if def.id == avoid[0] || def.id == avoid[1] || def.id == avoid[2] {
             continue;
         }
-        if !eligible(def, slot) {
+        if !eligible(def, ctx) {
             continue;
         }
-        let w = i32::from(effective_weight(def, slot, for_ai));
+        let w = i32::from(effective_weight(def, slot, ctx, for_ai));
         if w <= 0 {
             continue;
         }

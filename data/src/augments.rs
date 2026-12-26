@@ -328,7 +328,7 @@ pub const AUGMENTS: [AugmentDef; 61] = [
         faction: Faction::Any,
         name: "紧急铁幕支援",
         desc_line1: "立即获得 1 次免费铁幕装置",
-        desc_line2: "之后每 5 分钟自动补充 1 次",
+        desc_line2: "使用后每 5 分钟自动补充 1 次",
         tag: "超武",
         weight: 95,
         ai_weight: 60,

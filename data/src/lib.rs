@@ -33,10 +33,10 @@ pub const DICE_MANIAC_BONUS_REROLLS: u8 = 2;
 pub const S17_QUEST_TARGET: u16 = 320;
 pub const G18_QUEST_TARGET: u16 = 40;
 
-/// Maximum combatant houses tracked in module memory.
-pub const MAX_HOUSES: usize = 32;
+/// Maximum combatant houses tracked in module memory (32 players + headroom).
+pub const MAX_HOUSES: usize = 36;
 
-/// Maximum player rows displayed in the client All-Players Intel overlay.
+/// Maximum player rows displayed per page in the client All-Players Intel overlay.
 pub const MAX_INTEL_ROWS: usize = 8;
 
 /// Client -> Sim message opcodes (kept to 3 bytes).

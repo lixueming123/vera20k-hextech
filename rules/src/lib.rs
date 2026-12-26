@@ -495,6 +495,7 @@ fn tick() {
     let now = frame();
     if now % 5 == 0 {
         effects::poll_limbo_births();
+        draft::tick_draft_staggered(now);
     }
     if now % 15 != 0 {
         return;

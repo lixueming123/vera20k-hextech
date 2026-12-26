@@ -46,6 +46,9 @@ pub struct HouseSlot {
     pub picked_packed: AtomicU32,
     /// Scheduled logic frame for AI auto-pick (`0` = none).
     pub ai_pick_frame: AtomicI32,
+    /// Queued staggered AI draft offer (`round_num`, `tier as u8`; `0` = none).
+    pub pending_offer_round: AtomicU32,
+    pub pending_offer_tier: AtomicU32,
     /// Periodic effect timers (last triggered frame).
     pub last_subsidy: AtomicI32,
     pub last_building_heal: AtomicI32,
@@ -54,6 +57,8 @@ pub struct HouseSlot {
     pub last_paradrop: AtomicI32,
     pub last_orbital: AtomicI32,
     pub last_iron_tide_heal: AtomicI32,
+    pub last_p09_catchup: AtomicI32,
+    pub last_p22_reset: AtomicI32,
     /// Frame at which `P14_SECRET_PROTOCOL` temporary `IgnorePrerequisites` expires (`0` = inactive).
     pub ignore_prereq_until: AtomicI32,
     /// Bitmask of the 6 shell-disableable superweapons currently granted by the P14 fallback.
@@ -100,6 +105,8 @@ impl HouseSlot {
         mask_words: [const { AtomicU64::new(0) }; 2],
         picked_packed: AtomicU32::new(0),
         ai_pick_frame: AtomicI32::new(0),
+        pending_offer_round: AtomicU32::new(0),
+        pending_offer_tier: AtomicU32::new(0),
         last_subsidy: AtomicI32::new(0),
         last_building_heal: AtomicI32::new(0),
         last_vehicle_heal: AtomicI32::new(0),
@@ -107,6 +114,8 @@ impl HouseSlot {
         last_paradrop: AtomicI32::new(0),
         last_orbital: AtomicI32::new(0),
         last_iron_tide_heal: AtomicI32::new(0),
+        last_p09_catchup: AtomicI32::new(0),
+        last_p22_reset: AtomicI32::new(0),
         ignore_prereq_until: AtomicI32::new(0),
         p14_sw_granted_mask: AtomicU32::new(0),
         encore_pending: AtomicU32::new(0),
@@ -213,10 +222,13 @@ pub static TRIG_CRUSHED: AtomicI64 = AtomicI64::new(NO_HANDLE);
 pub static TRIG_MIND_TRANSFER: AtomicI64 = AtomicI64::new(NO_HANDLE);
 pub static TRIG_ON_HIT_DMG: AtomicI64 = AtomicI64::new(NO_HANDLE);
 
-/// Round-robin house indices for staggered periodic scans (`G13`, `G16`, `P21`).
+/// Round-robin house indices for staggered periodic scans (`G13`, `G16`, `P21`, general ticks).
 pub static G13_HOUSE_IDX: AtomicU32 = AtomicU32::new(0);
 pub static P21_HOUSE_IDX: AtomicU32 = AtomicU32::new(0);
 pub static G16_LAST_EVAL: AtomicI32 = AtomicI32::new(0);
+pub static G16_ASSET_CURSOR: AtomicU32 = AtomicU32::new(0);
+pub static PERIODIC_HOUSE_IDX: AtomicU32 = AtomicU32::new(0);
+pub static PERIODIC_B2_HOUSE_IDX: AtomicU32 = AtomicU32::new(0);
 
 /// Resolved superweapon warhead IDs for `G14` / `P18` (loaded from Rules at start).
 const SW_WH_CAP: usize = 8;
@@ -503,7 +515,7 @@ pub fn drain_due_mc_releases(now: i32, mut on_due: impl FnMut(Techno)) {
 
 /// `S12_VEIN_RESONANCE` / `S17_QUEST_TYCOON`: per-harvester & per-slave `Storage`
 /// tracker to detect positive unload deltas safely across ticks.
-const MINER_CAP: usize = 160;
+const MINER_CAP: usize = 256;
 static MINER_HANDLE: [AtomicI64; MINER_CAP] = [const { AtomicI64::new(NO_HANDLE) }; MINER_CAP];
 static MINER_STORAGE: [AtomicI32; MINER_CAP] = [const { AtomicI32::new(0) }; MINER_CAP];
 static MINER_SEEN_FRAME: [AtomicI32; MINER_CAP] = [const { AtomicI32::new(0) }; MINER_CAP];
@@ -550,7 +562,7 @@ static BERSERK_LEN: AtomicU32 = AtomicU32::new(0);
 
 /// Queue of newly created in-limbo factory objects (`OnMap == 0` at `Event::BIRTH`)
 /// waiting to exit onto the map (`OnMap == 1`) before finalizing hooks.
-const LIMBO_CAP: usize = 128;
+const LIMBO_CAP: usize = 256;
 static LIMBO_UNITS: [AtomicI64; LIMBO_CAP] = [const { AtomicI64::new(NO_HANDLE) }; LIMBO_CAP];
 static LIMBO_LEN: AtomicU32 = AtomicU32::new(0);
 

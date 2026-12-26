@@ -136,7 +136,67 @@ fn g05_swarm_doctrine_g06_iron_support_g08_elite_paradrop_g09_air_supremacy() {
         m.has_superweapon(m.human, "IronCurtainSpecial"),
         "G06 grants IronCurtainSpecial"
     );
-    assert!(m.house_var(m.human_idx, "HexIronNext") > 0, "G06 schedules next iron curtain");
+    assert_eq!(
+        m.house_var(m.human_idx, "HexIronNext"),
+        0,
+        "G06 recharge countdown must stay paused (0) while Iron Curtain is unused"
+    );
+    // Advance 120 frames (8 game sec) without using Iron Curtain: timer MUST stay 0!
+    m.tick_n(120);
+    assert_eq!(
+        m.house_var(m.human_idx, "HexIronNext"),
+        0,
+        "G06 recharge countdown must NEVER tick while Iron Curtain remains ready/unused"
+    );
+
+    // Fire the gifted Iron Curtain onto a friendly vehicle so it is consumed!
+    let target_cell = m.base_cell(m.human);
+    let sw_id = m
+        .scene
+        .sim()
+        .interner()
+        .get("IronCurtainSpecial")
+        .expect("IronCurtainSpecial interned");
+    let tick_now = m.scene.sim().session().tick();
+    m.scene
+        .runtime
+        .simulation
+        .queue_command(CommandEnvelope::new(
+            m.human,
+            tick_now,
+            Command::LaunchSuperWeapon {
+                sw_type_id: sw_id,
+                target_rx: target_cell.0,
+                target_ry: target_cell.1,
+            },
+        ));
+    m.tick_n(20);
+    assert!(
+        !m.has_superweapon(m.human, "IronCurtainSpecial"),
+        "one-time IronCurtainSpecial consumed on launch"
+    );
+    let iron_next = m.house_var(m.human_idx, "HexIronNext");
+    let now_frame = m.scene.sim().session().binary_frame() as i64;
+    assert!(
+        iron_next > now_frame + 4000,
+        "G06 starts 5-minute (4500-frame) recharge ONLY after Iron Curtain is used (now={now_frame}, next={iron_next})"
+    );
+    // Jump past recharge deadline -> re-grants ready Iron Curtain and pauses countdown again!
+    m.scene
+        .runtime
+        .simulation
+        .session_mut_for_test()
+        .set_binary_frame_for_test(iron_next as u32);
+    m.tick_n(20);
+    assert!(
+        m.has_superweapon(m.human, "IronCurtainSpecial"),
+        "G06 re-grants ready IronCurtainSpecial after 5-minute recharge"
+    );
+    assert_eq!(
+        m.house_var(m.human_idx, "HexIronNext"),
+        0,
+        "G06 pauses recharge timer again once next Iron Curtain is ready"
+    );
 
     m.grant_human(id::G08_ELITE_PARADROP);
     assert_eq!(

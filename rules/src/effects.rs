@@ -15,7 +15,7 @@ use vera20k_sdk::prelude::*;
 use vera20k_sdk::{NO_HANDLE, PromotedEvent, get, lookup, set};
 
 use crate::effects_b2;
-pub use crate::effects_b2::{house_owns_shipyard, is_house_behind_assets};
+pub use crate::effects_b2::{house_owns_shipyard, is_house_behind_fast};
 use crate::rules_patch::{
     HEX_CHAIN_WH, HEX_ORBITAL_WH, HEX_RAD_DEATH_WH, HEX_REFLECT_WH, MIND2_TYPE, YAPSYT2_TYPE,
     YURI2_TYPE, YURIPR2_TYPE,
@@ -183,8 +183,10 @@ pub fn on_augment_picked(slot: &HouseSlot, aug_id: u8) {
         }
         id::G06_IRON_SUPPORT => {
             grant_super_weapon_any(house, &["IronCurtainSpecial", "ForceShieldSpecial"]);
-            slot.last_iron.store(now, Relaxed);
-            let _ = IRON_NEXT.set(house, i64::from(now + IRON_INTERVAL_FRAMES));
+            // Keep recharge countdown paused (`0`) until the player actually uses the
+            // granted Iron Curtain; `tick_periodic` starts the 5-min timer once consumed.
+            slot.last_iron.store(0, Relaxed);
+            let _ = IRON_NEXT.set(house, 0);
         }
         id::G08_ELITE_PARADROP => {
             spawn_elite_paradrop(slot);
@@ -295,18 +297,29 @@ pub fn on_augment_picked(slot: &HouseSlot, aug_id: u8) {
     }
 
     // 2. Retro-apply passive modifiers + brief visual flash to all existing house objects.
+    // On large (>8 house) maps, skip purely cosmetic pick-flash tints on AI units to save
+    // frame budget and stay well below the 4096-modifier global cap.
+    let do_flash = slot.is_human() || state::active_slots().len() <= 8;
     let mut page_buf = [0i64; 64];
     let mut after = 0;
     let mut pages = 0usize;
     while pages < 12 {
+        if budget_left() < 100_000 {
+            break;
+        }
         let Ok((n, next)) = Find::objects().owned_by(house).page(&mut page_buf, after) else {
             break;
         };
         for &raw in &page_buf[..n] {
+            if budget_left() < 90_000 {
+                return;
+            }
             let obj = Techno(raw);
             if let Some(cat) = object_category(obj) {
                 apply_passive_modifiers(obj, cat, mask);
-                if matches!(cat, Category::Infantry | Category::Vehicle | Category::Aircraft) {
+                if do_flash
+                    && matches!(cat, Category::Infantry | Category::Vehicle | Category::Aircraft)
+                {
                     let _ = Modifier::new(
                         obj,
                         Prop::TintColor,
@@ -1458,99 +1471,126 @@ pub fn tick_periodic(now: i32) {
     // Apply normal 4..5-captive overload damage to non-P09 stock `MIND` units.
     tick_stock_mind_overload(now);
 
-    for slot in state::active_slots() {
-        let house = slot.house();
-        let mask = slot.mask();
-        if mask.is_empty() || get(house, Prop::IsDefeated) == Ok(1) {
-            continue;
-        }
-
-        // P09: Catch any straggler YURI / YURIPR / MIND / YAPSYT (e.g. Cloning Vat
-        // clones or units just unloaded from transports / bridges) and keep YURIPR
-        // BuildLimit=1 synced while `YURIPR2` is alive.
-        if has(mask, id::P09_PSYCHIC_OVERCLOCK) {
-            upgrade_existing_psychic_assets(house, mask);
-        }
-
-        // S01: +$300 every 60 game sec (900 frames; 15s @ 60 TPS).
-        if has(mask, id::S01_WAR_BONDS)
-            && now - slot.last_subsidy.load(Relaxed) >= SUBSIDY_INTERVAL_FRAMES
-        {
-            slot.last_subsidy.store(now, Relaxed);
-            let _ = Action::add_money(house, 300);
-        }
-
-        // S04: Heal buildings 3% every 8 game sec (120 frames; 2s @ 60 TPS).
-        if has(mask, id::S04_IRON_BASTION)
-            && now - slot.last_building_heal.load(Relaxed) >= REGEN_INTERVAL_FRAMES
-        {
-            slot.last_building_heal.store(now, Relaxed);
-            heal_buildings(house);
-        }
-
-        // S11: Field Repair — heal damaged vehicles 3% every 8 game sec (120 frames; 2s @ 60 TPS).
-        if has(mask, id::S11_FIELD_REPAIR)
-            && now - slot.last_vehicle_heal.load(Relaxed) >= REGEN_INTERVAL_FRAMES
-        {
-            slot.last_vehicle_heal.store(now, Relaxed);
-            heal_vehicles(house);
-        }
-
-        // P14: Secret Protocol — expire temporary IgnorePrerequisites after 8 min (7200 frames).
-        let until = slot.ignore_prereq_until.load(Relaxed);
-        if until > 0 && now >= until {
-            expire_secret_protocol_window(slot);
-        }
-
-        // P14: Keep superweapon buildings built via Secret Protocol functional with full
-        // countdown timers even in matches where the lobby "Super Weapons" option is OFF.
-        if has(mask, id::P14_SECRET_PROTOCOL) {
-            sync_p14_superweapons(slot);
-        }
-
-        // G06: Recharge free Iron Curtain every 5 game min (4500 frames; 75s @ 60 TPS, matches stock).
-        if has(mask, id::G06_IRON_SUPPORT)
-            && now - slot.last_iron.load(Relaxed) >= IRON_INTERVAL_FRAMES
-        {
-            slot.last_iron.store(now, Relaxed);
-            let _ = IRON_NEXT.set(house, i64::from(now + IRON_INTERVAL_FRAMES));
-            grant_super_weapon_any(house, &["IronCurtainSpecial", "ForceShieldSpecial"]);
-            if slot.is_human() {
-                let payload = [id::G06_IRON_SUPPORT, 1, 0, 0, 0, 0];
-                let _ = HEX_SPAWN.send(house, &payload);
+    let slots = state::active_slots();
+    if !slots.is_empty() {
+        let start = (state::PERIODIC_HOUSE_IDX.fetch_add(1, Relaxed) as usize) % slots.len();
+        for offset in 0..slots.len() {
+            if budget_left() < 120_000 {
+                break;
             }
-        }
-
-        // G08: Elite 5-man infantry drop every 4 game min (3600 frames; 60s @ 60 TPS, matches stock Paradrop).
-        if has(mask, id::G08_ELITE_PARADROP)
-            && now - slot.last_paradrop.load(Relaxed) >= PARADROP_INTERVAL_FRAMES
-        {
-            slot.last_paradrop.store(now, Relaxed);
-            let _ = PARADROP_NEXT.set(house, i64::from(now + PARADROP_INTERVAL_FRAMES));
-            spawn_elite_paradrop(slot);
-        }
-
-        // P04: Precision orbital strike on visible enemy mobile units every 3 game min (2700 frames; 45s @ 60 TPS).
-        if has(mask, id::P04_ORBITAL_STRIKE)
-            && now - slot.last_orbital.load(Relaxed) >= ORBITAL_INTERVAL_FRAMES
-        {
-            if run_orbital_strike(slot) {
-                slot.last_orbital.store(now, Relaxed);
-                let _ = ORBITAL_NEXT.set(house, i64::from(now + ORBITAL_INTERVAL_FRAMES));
-            } else {
-                // Retry in 20 game sec (300 frames; 5s @ 60 TPS) once enemy mobile units enter vision.
-                slot.last_orbital
-                    .store(now - (ORBITAL_INTERVAL_FRAMES - ORBITAL_RETRY_FRAMES), Relaxed);
-                let _ = ORBITAL_NEXT.set(house, i64::from(now + ORBITAL_RETRY_FRAMES));
+            let slot = &slots[(start + offset) % slots.len()];
+            let house = slot.house();
+            let mask = slot.mask();
+            if mask.is_empty() || get(house, Prop::IsDefeated) == Ok(1) {
+                continue;
             }
-        }
 
-        // P10: Iron Tide — Soviet heavy armor regenerates 5% HP every 8 game sec (120 frames; 2s @ 60 TPS).
-        if has(mask, id::P10_IRON_TIDE)
-            && now - slot.last_iron_tide_heal.load(Relaxed) >= IRON_TIDE_HEAL_INTERVAL_FRAMES
-        {
-            slot.last_iron_tide_heal.store(now, Relaxed);
-            heal_soviet_heavy(house);
+            // P09: Catch any straggler YURI / YURIPR / MIND / YAPSYT every 60 frames
+            // (new builds are already upgraded on Event::BIRTH) and keep YURIPR BuildLimit synced.
+            if has(mask, id::P09_PSYCHIC_OVERCLOCK)
+                && now - slot.last_p09_catchup.load(Relaxed) >= 60
+            {
+                slot.last_p09_catchup.store(now, Relaxed);
+                upgrade_existing_psychic_assets(house, mask);
+            }
+
+            // S01: +$300 every 60 game sec (900 frames; 15s @ 60 TPS).
+            if has(mask, id::S01_WAR_BONDS)
+                && now - slot.last_subsidy.load(Relaxed) >= SUBSIDY_INTERVAL_FRAMES
+            {
+                slot.last_subsidy.store(now, Relaxed);
+                let _ = Action::add_money(house, 300);
+            }
+
+            // S04: Heal buildings 3% every 8 game sec (120 frames; 2s @ 60 TPS).
+            if has(mask, id::S04_IRON_BASTION)
+                && now - slot.last_building_heal.load(Relaxed) >= REGEN_INTERVAL_FRAMES
+            {
+                slot.last_building_heal.store(now, Relaxed);
+                heal_buildings(house);
+            }
+
+            // S11: Field Repair — heal damaged vehicles 3% every 8 game sec (120 frames; 2s @ 60 TPS).
+            if has(mask, id::S11_FIELD_REPAIR)
+                && now - slot.last_vehicle_heal.load(Relaxed) >= REGEN_INTERVAL_FRAMES
+            {
+                slot.last_vehicle_heal.store(now, Relaxed);
+                heal_vehicles(house);
+            }
+
+            // P14: Secret Protocol — expire temporary IgnorePrerequisites after 8 min (7200 frames).
+            let until = slot.ignore_prereq_until.load(Relaxed);
+            if until > 0 && now >= until {
+                expire_secret_protocol_window(slot);
+            }
+
+            // P14: Keep superweapon buildings built via Secret Protocol functional with full
+            // countdown timers even in matches where the lobby "Super Weapons" option is OFF.
+            if has(mask, id::P14_SECRET_PROTOCOL) {
+                sync_p14_superweapons(slot);
+            }
+
+            // G06: Pause 5-min recharge timer while the granted Iron Curtain is still
+            // unused/ready. Once fired/consumed, start a 5 game min (4500 frames) timer
+            // and re-grant a ready Iron Curtain when it finishes.
+            if has(mask, id::G06_IRON_SUPPORT) {
+                if has_ready_iron_curtain(house) {
+                    if slot.last_iron.load(Relaxed) != 0 {
+                        slot.last_iron.store(0, Relaxed);
+                        let _ = IRON_NEXT.set(house, 0);
+                    }
+                } else {
+                    let due = slot.last_iron.load(Relaxed);
+                    if due <= 0 {
+                        let next_due = now + IRON_INTERVAL_FRAMES;
+                        slot.last_iron.store(next_due, Relaxed);
+                        let _ = IRON_NEXT.set(house, i64::from(next_due));
+                    } else if now >= due {
+                        slot.last_iron.store(0, Relaxed);
+                        let _ = IRON_NEXT.set(house, 0);
+                        grant_super_weapon_any(
+                            house,
+                            &["IronCurtainSpecial", "ForceShieldSpecial"],
+                        );
+                        if slot.is_human() {
+                            let payload = [id::G06_IRON_SUPPORT, 1, 0, 0, 0, 0];
+                            let _ = HEX_SPAWN.send(house, &payload);
+                        }
+                    }
+                }
+            }
+
+            // G08: Elite 5-man infantry drop every 4 game min (3600 frames; 60s @ 60 TPS, matches stock Paradrop).
+            if has(mask, id::G08_ELITE_PARADROP)
+                && now - slot.last_paradrop.load(Relaxed) >= PARADROP_INTERVAL_FRAMES
+            {
+                slot.last_paradrop.store(now, Relaxed);
+                let _ = PARADROP_NEXT.set(house, i64::from(now + PARADROP_INTERVAL_FRAMES));
+                spawn_elite_paradrop(slot);
+            }
+
+            // P04: Precision orbital strike on visible enemy mobile units every 3 game min (2700 frames; 45s @ 60 TPS).
+            if has(mask, id::P04_ORBITAL_STRIKE)
+                && now - slot.last_orbital.load(Relaxed) >= ORBITAL_INTERVAL_FRAMES
+            {
+                if run_orbital_strike(slot) {
+                    slot.last_orbital.store(now, Relaxed);
+                    let _ = ORBITAL_NEXT.set(house, i64::from(now + ORBITAL_INTERVAL_FRAMES));
+                } else {
+                    // Retry in 20 game sec (300 frames; 5s @ 60 TPS) once enemy mobile units enter vision.
+                    slot.last_orbital
+                        .store(now - (ORBITAL_INTERVAL_FRAMES - ORBITAL_RETRY_FRAMES), Relaxed);
+                    let _ = ORBITAL_NEXT.set(house, i64::from(now + ORBITAL_RETRY_FRAMES));
+                }
+            }
+
+            // P10: Iron Tide — Soviet heavy armor regenerates 5% HP every 8 game sec (120 frames; 2s @ 60 TPS).
+            if has(mask, id::P10_IRON_TIDE)
+                && now - slot.last_iron_tide_heal.load(Relaxed) >= IRON_TIDE_HEAL_INTERVAL_FRAMES
+            {
+                slot.last_iron_tide_heal.store(now, Relaxed);
+                heal_soviet_heavy(house);
+            }
         }
     }
 
@@ -1880,6 +1920,9 @@ fn heal_soviet_heavy(house: House) {
     let mut buf = [0i64; 64];
     let mut after = 0;
     for _ in 0..6 {
+        if budget_left() < 100_000 {
+            break;
+        }
         let Ok((n, next)) = Find::objects()
             .owned_by(house)
             .where_prop(Prop::OnMap, Op::Eq, 1)
@@ -2073,6 +2116,9 @@ fn heal_vehicles(house: House) {
     let mut buf = [0i64; 64];
     let mut after = 0;
     for _ in 0..4 {
+        if budget_left() < 100_000 {
+            break;
+        }
         let Ok((n, next)) = Find::objects()
             .owned_by(house)
             .where_prop(Prop::Category, Op::Eq, Category::Vehicle as i64)
@@ -2283,6 +2329,9 @@ fn sync_p14_superweapons(slot: &HouseSlot) {
     let mut granted = slot.p14_sw_granted_mask.load(Relaxed);
     let mut changed = false;
     for (idx, &(bldg_name, sw_name)) in P14_SUPERWEAPON_BUILDINGS.iter().enumerate() {
+        if budget_left() < 100_000 {
+            break;
+        }
         let bit = 1u32 << idx;
         let (Ok(bldg_ty), Ok(sw_ty)) = (
             TypeRef::techno_type(bldg_name),
@@ -2328,6 +2377,9 @@ fn heal_buildings(house: House) {
     let mut buf = [0i64; 64];
     let mut after = 0;
     for _ in 0..4 {
+        if budget_left() < 100_000 {
+            break;
+        }
         let Ok((n, next)) = Find::objects()
             .owned_by(house)
             .where_prop(Prop::Category, Op::Eq, Category::Building as i64)
@@ -2781,6 +2833,36 @@ pub(crate) fn spawn_near_compact(center: Cell, kind: TypeRef, house: House, max_
 /// Local fallback spawn around a unit's cell (used by P09 in-place upgrades).
 fn spawn_near(center: Cell, kind: TypeRef, house: House) -> Option<Techno> {
     spawn_near_wide(center, kind, house).map(|(u, _)| u)
+}
+
+#[derive(Clone, Copy)]
+struct SwRef(i64);
+
+impl Ref for SwRef {
+    fn raw(self) -> i64 {
+        self.0
+    }
+}
+
+fn iron_support_sw_type() -> Option<TypeRef> {
+    TypeRef::super_weapon("IronCurtainSpecial")
+        .ok()
+        .or_else(|| TypeRef::super_weapon("ForceShieldSpecial").ok())
+}
+
+fn has_ready_iron_curtain(house: House) -> bool {
+    let Some(sw_ty) = iron_support_sw_type() else {
+        return false;
+    };
+    let sw = Find::super_weapons()
+        .owned_by(house)
+        .of_type(sw_ty)
+        .first();
+    if sw == NO_HANDLE {
+        return false;
+    }
+    let handle = SwRef(sw);
+    get(handle, Prop::Ready) == Ok(1) || get(handle, Prop::ChargePercent).unwrap_or(0) >= 100
 }
 
 fn grant_super_weapon_any(house: House, names: &[&str]) {
