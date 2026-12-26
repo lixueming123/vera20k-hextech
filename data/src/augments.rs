@@ -718,7 +718,7 @@ pub const AUGMENTS: [AugmentDef; 61] = [
         tier: Tier::Gold,
         faction: Faction::Any,
         name: "反制协议",
-        desc_line1: "免辐射毒气，重型免心控/轻中5秒挣脱",
+        desc_line1: "免辐射毒气，重型免心控/轻中20秒挣脱",
         desc_line2: "受到超级武器伤害 -50%",
         tag: "反制",
         weight: 95,

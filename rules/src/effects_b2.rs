@@ -71,7 +71,7 @@ const LAST_STAND_SUBSIDY_FRAMES: i32 = 450;       // G16: 30 game sec
 const TESLA_STUN_FRAMES: i32 = 45;                // G20: 3 game sec
 const TESLA_IMMUNE_FRAMES: i32 = 180;             // G20: 12 game sec
 const IRON_HIVE_INTERVAL_FRAMES: i32 = 1350;      // P20: 90 game sec
-const MC_BREAK_FREE_FRAMES: i32 = 300;            // G14: 5 real sec @ 60 TPS
+const MC_BREAK_FREE_FRAMES: i32 = 300;            // G14: 20 game sec (5s @ 60 TPS)
 const MISS_POPUP_CD_FRAMES: i32 = 15;             // P18: per-unit 1 game sec throttle
 const CHAIN_CD_FRAMES: i32 = 5;                   // P19: per-attacker 5-frame throttle
 
@@ -891,7 +891,7 @@ pub fn on_crushed(event: CrushedEvent) {
     );
 }
 
-/// G14 Counter Protocol — light/medium units mind-controlled from a G14 house break free after 5s @ 60 TPS (300 frames).
+/// G14 Counter Protocol — light/medium units mind-controlled from a G14 house break free after 20s (300 frames / 5s @ 60 TPS).
 pub fn on_mind_transfer(event: HouseTransferredEvent) {
     if event.mind_control() == 0 {
         return;
