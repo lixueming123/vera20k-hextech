@@ -67,6 +67,7 @@ const GRP_P12_TINT: i32 = 319;
 const GRP_P03_UNKILLABLE: i32 = 320;
 const GRP_SALVO_FAST: i32 = 321;
 const GRP_SALVO_RELOAD: i32 = 322;
+const GRP_P12_FIRE: i32 = 323;
 pub(crate) const GRP_PICK_FLASH: i32 = 400;
 
 /// Bitmask for `ImmunityFlags` (appendix 7.2):
@@ -113,7 +114,7 @@ const PARADROP_INTERVAL_FRAMES: i32 = 3600;       // G08: 4 game min (60s @ 60 T
 const VETERAN_FURY_DURATION_FRAMES: i32 = 360;    // G11: 24 game sec (6s @ 60 TPS)
 const SECOND_WIND_DURATION_FRAMES: i32 = 300;     // P03: 20 game sec (5s @ 60 TPS)
 const SECOND_WIND_COOLDOWN_FRAMES: i32 = 3600;    // P03: 240 game sec / 4 min (60s @ 60 TPS)
-const ORBITAL_INTERVAL_FRAMES: i32 = 2700;        // P04: 3 game min (45s @ 60 TPS)
+const ORBITAL_INTERVAL_FRAMES: i32 = 1800;        // P04: 2 game min (30s @ 60 TPS)
 const ORBITAL_RETRY_FRAMES: i32 = 300;            // P04: 20 game sec (5s @ 60 TPS) when no visible enemies
 const IRON_TIDE_HEAL_INTERVAL_FRAMES: i32 = 120;  // P10: 8 game sec (2s @ 60 TPS)
 
@@ -887,7 +888,7 @@ fn handle_killed(event: KilledEvent, kind: KillKind) {
                 .page(&mut near_buf, 0)
             {
                 for &raw in &near_buf[..n] {
-                    let _ = Action::damage(Techno(raw), 180, wh);
+                    let _ = Action::damage(Techno(raw), 220, wh);
                 }
             }
         }
@@ -946,6 +947,7 @@ fn handle_killed(event: KilledEvent, kind: KillKind) {
         if next > cur && FRENZY_STACKS.set(killer, next).is_ok() {
             const ROF_TABLE: [f64; 6] = [1.0, 0.90, 0.83, 0.76, 0.71, 0.66];
             const SPD_TABLE: [f64; 6] = [1.0, 1.06, 1.12, 1.18, 1.24, 1.30];
+            const FIRE_TABLE: [f64; 6] = [1.0, 1.05, 1.10, 1.15, 1.20, 1.25];
             let idx = next as usize;
             let _ = Modifier::new(
                 killer,
@@ -965,6 +967,15 @@ fn handle_killed(event: KilledEvent, kind: KillKind) {
                 0,
                 GRP_P12_SPEED,
             );
+            let _ = Modifier::new(
+                killer,
+                Prop::FirepowerMultiplier,
+                ModifierOp::Multiply,
+                fixed(FIRE_TABLE[idx]),
+                -1,
+                0,
+                GRP_P12_FIRE,
+            );
             if next >= 5 {
                 let _ = Modifier::new(
                     killer,
@@ -981,7 +992,7 @@ fn handle_killed(event: KilledEvent, kind: KillKind) {
     if victim_is_vehicle
         && !victim_is_naval
         && has(killer_mask, id::P06_DRONE_INFECTION)
-        && random(0, 1) == 1
+        && random(0, 99) < 65
     {
         if let Ok(drone_ty) = TypeRef::techno_type("DRON") {
             if let Some(drone) = spawn_near_compact(cell, drone_ty, killer_house, 4) {
@@ -1187,17 +1198,17 @@ pub fn decide_take_damage(mut d: TakeDamageDecision) {
             if att_house != victim_house {
                 let att_mask = state::house_mask(att_house);
                 if !att_mask.is_empty() {
-                    // G10: Giant Slayer — infantry & light vehicles (<450 HP) deal +35% vs heavy units (>=450 HP).
+                    // G10: Giant Slayer — infantry & light vehicles (<400 HP) deal +40% vs heavy units (>=400 HP).
                     if has(att_mask, id::G10_GIANT_SLAYER)
                         && victim_cat != Some(Category::Building)
-                        && victim_strength >= 450
+                        && victim_strength >= 400
                     {
                         let att_cat = object_category(attacker);
                         let att_str = get(attacker, Prop::Strength).unwrap_or(999);
                         if matches!(att_cat, Some(Category::Infantry))
-                            || (att_cat == Some(Category::Vehicle) && att_str < 450)
+                            || (att_cat == Some(Category::Vehicle) && att_str < 400)
                         {
-                            dmg = (dmg * 135 + 50) / 100;
+                            dmg = (dmg * 140 + 50) / 100;
                         }
                     }
 
@@ -2132,7 +2143,7 @@ fn heal_vehicles(house: House) {
         for &raw in &buf[..n] {
             let v = Techno(raw);
             if let Ok(strength) = get(v, Prop::Strength) {
-                let amount = ((strength * 3) / 100).max(10) as i32;
+                let amount = ((strength * 4) / 100).max(12) as i32;
                 let _ = Action::heal(v, amount);
             }
         }
@@ -2576,8 +2587,8 @@ fn run_orbital_strike(slot: &HouseSlot) -> bool {
         return false;
     }
 
-    // Strike up to 3 distinct visible targets without replacement.
-    let strikes = tcount.min(3);
+    // Strike up to 4 distinct visible targets without replacement.
+    let strikes = tcount.min(4);
     let mut last_pick = Cell(NO_HANDLE);
     for _ in 0..strikes {
         let idx = random(0, (tcount - 1) as i32) as usize;
@@ -2593,7 +2604,7 @@ fn run_orbital_strike(slot: &HouseSlot) -> bool {
         if let Some(a) = ring_anim {
             let _ = Action::spawn_anim(pick, a);
         }
-        let _ = Action::detonate_warhead(pick, wh, 150);
+        let _ = Action::detonate_warhead(pick, wh, 260);
         last_pick = pick;
     }
     notify_spawn(slot, id::P04_ORBITAL_STRIKE, strikes as u8, last_pick);

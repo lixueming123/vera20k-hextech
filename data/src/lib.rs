@@ -30,8 +30,8 @@ pub const FREE_REROLLS_PER_SLOT: u8 = 1;
 pub const DICE_MANIAC_BONUS_REROLLS: u8 = 2;
 
 /// Quest targets for `S17` (ore bales unloaded) and `G18` (enemy combat kills).
-pub const S17_QUEST_TARGET: u16 = 320;
-pub const G18_QUEST_TARGET: u16 = 40;
+pub const S17_QUEST_TARGET: u16 = 260;
+pub const G18_QUEST_TARGET: u16 = 35;
 
 /// Maximum combatant houses tracked in module memory (32 players + headroom).
 pub const MAX_HOUSES: usize = 36;
@@ -490,6 +490,7 @@ mod tests {
             assert!(!def.desc_line2.is_empty());
             assert!(!def.tag.is_empty());
             assert!(def.weight > 0);
+            assert!((1..=3).contains(&def.min_round), "invalid min_round on id {}", def.id);
             match def.tier {
                 Tier::Silver => silver += 1,
                 Tier::Gold => gold += 1,
@@ -569,10 +570,10 @@ mod tests {
         assert!(high.has(70));
         assert_eq!(high.0[1], 1u64 << 6);
 
-        let qp = pack_quest_prog(145, false, 40, true);
-        assert_eq!(unpack_quest_prog(qp), (145, false, 40, true));
+        let qp = pack_quest_prog(145, false, G18_QUEST_TARGET, true);
+        assert_eq!(unpack_quest_prog(qp), (145, false, G18_QUEST_TARGET, true));
         assert_eq!(quest_status(id::S17_QUEST_TYCOON, qp), Some((145, S17_QUEST_TARGET, false)));
-        assert_eq!(quest_status(id::G18_QUEST_SLAYER, qp), Some((40, G18_QUEST_TARGET, true)));
+        assert_eq!(quest_status(id::G18_QUEST_SLAYER, qp), Some((G18_QUEST_TARGET, G18_QUEST_TARGET, true)));
         assert_eq!(quest_status(id::S01_WAR_BONDS, qp), None);
 
         let rerolls = [3, 1, 0];

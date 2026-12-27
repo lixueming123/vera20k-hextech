@@ -122,22 +122,25 @@ fn p06_drone_infection_p08_arms_race_p12_kill_frenzy_p13_collector() {
     m.grant_human(id::P12_KILL_FRENZY);
     m.grant_human(id::P13_THE_COLLECTOR);
 
-    // Kill 12 enemy land vehicles -> P06 spawns Terror Drones (~50% each), P12 hits 5 stacks!
+    // Kill 12 enemy land vehicles -> P06 spawns Terror Drones (~65% each, untrainable), P12 hits 5 stacks!
     let drones_before = m.count_type(m.human, "DRON");
-    for i in 0..12 {
-        let v = m.spawn("HTNK", m.enemy, cells[1 + (i % 8)]);
+    for _ in 0..12 {
+        let v = m.spawn_near("HTNK", m.enemy, cells[1]);
         m.deal_damage(v, 50_000, Some(killer), "Super");
         m.tick_n(2);
     }
+    let drones_after = m.entities_of_type(m.human, "DRON");
     assert!(
-        m.count_type(m.human, "DRON") > drones_before,
+        drones_after.len() > drones_before,
         "P06 spawns Terror Drones from killed enemy land vehicles"
     );
+    assert_eq!(m.rank(drones_after[0]), 0, "DRON is Trainable=no and stays rank 0");
     assert_approx(m.stat_f64(killer, Stat::Rof), 0.66, 0.02, "P12 5-stack ROF x0.66");
     assert_approx(m.stat_f64(killer, Stat::Speed), 1.30, 0.02, "P12 5-stack Speed x1.30");
+    assert_approx(m.stat_f64(killer, Stat::Firepower), 1.25, 0.02, "P12 5-stack Firepower x1.25");
 
     // P13 Collector executes an enemy < 15% HP on a tiny 5-damage hit and awards +$150!
-    let wounded = m.spawn("APOC", m.enemy, cells[1]);
+    let wounded = m.spawn_near("APOC", m.enemy, cells[1]);
     m.tick();
     m.set_health(wounded, 100); // 100 / 800 = 12.5% < 15%
     m.set_credits(m.human, 1000);
@@ -191,7 +194,7 @@ fn p09_psychic_overclock_p10_iron_tide_p11_prism_matrix_faction_prismatics() {
         assert!(m.health(apoc).unwrap() > 400, "P10 auto-heals Soviet heavy units");
     }
 
-    // P11 (Allied): spawns Veteran SREF, buffs range +512 / firepower +25% / salvo ROF.
+    // P11 (Allied): spawns Veteran SREF, buffs range +512 / firepower +25% / ROF x0.74.
     {
         let mut m = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, 307);
         let cells = m.find_free_land_cells(m.base_cell(m.human), 4);
@@ -321,7 +324,7 @@ fn p17_colossus_frame_and_p18_micro_dodge_stats_dodge_and_miss_notify() {
 }
 
 #[test]
-fn p19_chain_lightning_arcs_to_up_to_2_nearby_enemies_without_recursing() {
+fn p19_chain_lightning_arcs_to_up_to_3_nearby_enemies_without_recursing() {
     let mut m = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, 312);
     let cells = m.find_free_land_cells(m.base_cell(m.human), 6);
     let c = cells[0];
@@ -329,6 +332,7 @@ fn p19_chain_lightning_arcs_to_up_to_2_nearby_enemies_without_recursing() {
     let target = m.spawn("APOC", m.enemy, c);
     let near1 = m.spawn("APOC", m.enemy, (c.0 + 1, c.1));
     let near2 = m.spawn("APOC", m.enemy, (c.0, c.1 + 1));
+    let near3 = m.spawn("APOC", m.enemy, (c.0 + 2, c.1 + 1));
     let far = m.spawn("APOC", m.enemy, (c.0 + 8, c.1 + 8));
     m.tick();
 
@@ -336,11 +340,13 @@ fn p19_chain_lightning_arcs_to_up_to_2_nearby_enemies_without_recursing() {
 
     let mut chained1 = false;
     let mut chained2 = false;
+    let mut chained3 = false;
     let far_hp_init = m.health(far).unwrap();
     for _ in 0..32 {
         m.set_health(target, 800);
         m.set_health(near1, 800);
         m.set_health(near2, 800);
+        m.set_health(near3, 800);
         m.deal_damage(target, 100, Some(attacker), "AP");
         // Advance 6 frames so 5-frame per-attacker chain CD resets.
         m.tick_n(6);
@@ -350,12 +356,18 @@ fn p19_chain_lightning_arcs_to_up_to_2_nearby_enemies_without_recursing() {
         if m.health(near2).unwrap() < 800 {
             chained2 = true;
         }
-        if chained1 && chained2 {
+        if m.health(near3).unwrap() < 800 {
+            chained3 = true;
+        }
+        if chained1 && chained2 && chained3 {
             break;
         }
     }
-    assert!(chained1 && chained2, "P19 chains damage to 2 enemies within 3 cells");
-    assert_eq!(m.health(far).unwrap(), far_hp_init, "P19 does NOT chain beyond 3 cells");
+    assert!(
+        chained1 && chained2 && chained3,
+        "P19 chains damage to up to 3 enemies within 4 cells"
+    );
+    assert_eq!(m.health(far).unwrap(), far_hp_init, "P19 does NOT chain beyond 4 cells");
 }
 
 #[test]
@@ -402,21 +414,21 @@ fn p21_stasis_field_slows_nearby_enemy_ground_skips_walls_and_far_units() {
 
     assert_approx(
         m.stat_f64(near_enemy, Stat::Speed),
-        0.60,
+        0.55,
         0.02,
-        "P21 slows enemy ground unit within 6 cells (-40% speed)",
+        "P21 slows enemy ground unit within 7 cells (-45% speed)",
     );
     assert_approx(
         m.stat_f64(near_enemy, Stat::Rof),
-        1.33,
+        1.43,
         0.03,
-        "P21 slows enemy ROF within 6 cells (-25% ROF)",
+        "P21 slows enemy ROF within 7 cells (-30% ROF)",
     );
     assert_approx(
         m.stat_f64(far_enemy, Stat::Speed),
         1.00,
         0.02,
-        "P21 does NOT affect enemy > 6 cells away",
+        "P21 does NOT affect enemy > 7 cells away",
     );
 }
 
@@ -492,5 +504,193 @@ fn p22_back_to_basics_buffs_ground_only_forbids_air_and_heroes_and_excludes_pair
             assert_ne!(c, id::G06_IRON_SUPPORT, "P22 excludes G06");
             assert_ne!(c, id::G09_AIR_SUPREMACY, "P22 excludes G09");
         }
+    }
+}
+
+const ROUND3_ONLY: [u8; 3] = [
+    id::P05_CHRONO_VANGUARD,
+    id::P08_ARMS_RACE,
+    id::P14_SECRET_PROTOCOL,
+];
+const ROUND2_PLUS_PRISM: [u8; 3] = [
+    id::P09_PSYCHIC_OVERCLOCK,
+    id::P10_IRON_TIDE,
+    id::P11_PRISM_MATRIX,
+];
+const ROUND2_PLUS_GOLD: [u8; 4] = [
+    id::G06_IRON_SUPPORT,
+    id::G08_ELITE_PARADROP,
+    id::G09_AIR_SUPREMACY,
+    id::G16_LAST_STAND,
+];
+
+#[inline(never)]
+fn check_round1_prismatic_seed(seed: u32) {
+    use hextech_data::msg;
+    let mut m = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, seed);
+    m.trigger_round(Tier::Prismatic as u8);
+    assert_eq!(m.house_var(m.human_idx, "HexOfferRound"), 1, "must be Round 1");
+    let (cards, _) = unpack_offer(m.house_var(m.human_idx, "HexOfferCards"));
+    for c in cards {
+        assert!(!ROUND3_ONLY.contains(&c), "Round 1 Prismatic must NEVER offer {c}");
+        assert!(
+            !ROUND2_PLUS_PRISM.contains(&c),
+            "Round 1 Prismatic must NEVER offer faction prismatic {c}"
+        );
+    }
+    for slot in 0..3u8 {
+        m.send_mod_msg(&[msg::OP_REROLL, 1, slot]);
+    }
+    let (rerolled, _) = unpack_offer(m.house_var(m.human_idx, "HexOfferCards"));
+    for c in rerolled {
+        assert!(!ROUND3_ONLY.contains(&c), "Round 1 reroll must NEVER offer {c}");
+        assert!(
+            !ROUND2_PLUS_PRISM.contains(&c),
+            "Round 1 reroll must NEVER offer faction prismatic {c}"
+        );
+    }
+}
+
+#[inline(never)]
+fn check_round1_gold_seed(seed: u32) {
+    use hextech_data::msg;
+    let mut m = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, seed);
+    m.trigger_round(Tier::Gold as u8);
+    assert_eq!(m.house_var(m.human_idx, "HexOfferRound"), 1, "must be Round 1 Gold");
+    let (gcards, _) = unpack_offer(m.house_var(m.human_idx, "HexOfferCards"));
+    for c in gcards {
+        assert!(!ROUND2_PLUS_GOLD.contains(&c), "Round 1 Gold must NEVER offer {c}");
+    }
+    for slot in 0..3u8 {
+        m.send_mod_msg(&[msg::OP_REROLL, 1, slot]);
+    }
+    let (grerolled, _) = unpack_offer(m.house_var(m.human_idx, "HexOfferCards"));
+    for c in grerolled {
+        assert!(!ROUND2_PLUS_GOLD.contains(&c), "Round 1 Gold reroll must NEVER offer {c}");
+    }
+}
+
+#[inline(never)]
+fn check_round1_g17_seed(seed: u32) {
+    use hextech_data::unpack_picked;
+    let mut m = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, seed);
+    m.grant_human(id::G17_ALCHEMY_TRANSMUTE);
+    let rolled = unpack_picked(m.house_var(m.human_idx, "HexPicked"))[0];
+    assert!(!ROUND3_ONLY.contains(&rolled), "Round 1 G17 must NEVER roll {rolled}");
+    assert!(
+        !ROUND2_PLUS_PRISM.contains(&rolled),
+        "Round 1 G17 must NEVER roll faction prismatic {rolled}"
+    );
+}
+
+#[inline(never)]
+fn check_round2_prismatic_seed(seed: u32) -> bool {
+    use hextech_data::msg;
+    let mut m = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, seed);
+    m.grant_human(id::S10_DICE_MANIAC);
+    m.trigger_round(Tier::Prismatic as u8);
+    assert_eq!(m.house_var(m.human_idx, "HexOfferRound"), 2, "must be Round 2");
+    let mut saw_p11 = false;
+    for pass in 0..4 {
+        let (cards, _) = unpack_offer(m.house_var(m.human_idx, "HexOfferCards"));
+        for c in cards {
+            assert!(
+                !ROUND3_ONLY.contains(&c),
+                "Round 2 Prismatic must NEVER offer Round-3-only card {c}"
+            );
+            if c == id::P11_PRISM_MATRIX {
+                saw_p11 = true;
+            }
+        }
+        if pass < 3 {
+            for slot in 0..3u8 {
+                m.send_mod_msg(&[msg::OP_REROLL, 2, slot]);
+            }
+        }
+    }
+    saw_p11
+}
+
+#[inline(never)]
+fn check_round3_prismatic_seed(seed: u32, saw_r3: &mut [bool; 3]) {
+    use hextech_data::msg;
+    let mut m = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, seed);
+    m.grant_human(id::S10_DICE_MANIAC);
+    m.grant_human(id::G01_BLOOD_BOUNTY);
+    m.trigger_round(Tier::Prismatic as u8);
+    assert_eq!(m.house_var(m.human_idx, "HexOfferRound"), 3, "must be Round 3");
+    for pass in 0..4 {
+        let (cards, _) = unpack_offer(m.house_var(m.human_idx, "HexOfferCards"));
+        for c in cards {
+            for (i, &target) in ROUND3_ONLY.iter().enumerate() {
+                if c == target {
+                    saw_r3[i] = true;
+                }
+            }
+        }
+        if pass < 3 {
+            for slot in 0..3u8 {
+                m.send_mod_msg(&[msg::OP_REROLL, 3, slot]);
+            }
+        }
+    }
+}
+
+#[test]
+fn min_round_round1_blocks_r2_and_r3_across_offers_rerolls_and_g17() {
+    for seed in 316..319u32 {
+        check_round1_prismatic_seed(seed);
+        check_round1_gold_seed(seed + 100);
+        check_round1_g17_seed(seed + 200);
+    }
+}
+
+#[test]
+fn min_round_round2_unlocks_faction_prismatics_and_blocks_p05_p08_p14() {
+    let mut saw_p11 = false;
+    for seed in 340..344u32 {
+        if check_round2_prismatic_seed(seed) {
+            saw_p11 = true;
+        }
+    }
+    assert!(saw_p11, "Round 2 should unlock Allied faction prismatic P11");
+}
+
+#[test]
+fn min_round_round3_unlocks_p05_p08_p14() {
+    let mut saw_r3 = [false; 3];
+    for seed in 350..358u32 {
+        check_round3_prismatic_seed(seed, &mut saw_r3);
+        if saw_r3.iter().all(|&x| x) {
+            break;
+        }
+    }
+    assert!(
+        saw_r3.iter().all(|&x| x),
+        "Round 3 must unlock P05/P08/P14 (seen={saw_r3:?})"
+    );
+}
+
+#[test]
+fn min_round_bonus_round4_inherits_actual_match_stage() {
+    use hextech_data::msg;
+    let mut m = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, 330);
+    m.scene
+        .runtime
+        .simulation
+        .session_mut_for_test()
+        .set_binary_frame_for_test(305);
+    m.tick_n(20); // triggers Round 1 -> STARTED_ROUND == 1
+    assert_eq!(m.global_var("HexRound"), 1);
+    m.send_mod_msg(&[msg::OP_PICK, 1, 0]);
+    m.grant_human(id::P15_ENCORE_DRAFT);
+    m.tick_n(20);
+    assert_eq!(m.house_var(m.human_idx, "HexOfferRound"), 4, "P15 opened Bonus Round 4");
+    let (cards, _) = unpack_offer(m.house_var(m.human_idx, "HexOfferCards"));
+    for c in cards {
+        assert!(
+            !ROUND2_PLUS_GOLD.contains(&c),
+            "Bonus Round 4 during Round 1 stage must NEVER offer Round 2+ Gold {c}"
+        );
     }
 }

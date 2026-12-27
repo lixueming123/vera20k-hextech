@@ -96,7 +96,7 @@ pub fn tick_draft_staggered(now: i32) {
                 slot.ai_pick_frame.store(0, Relaxed);
                 let (cards, tier_opt) = unpack_offer(OFFER_CARDS.get(house).unwrap_or(0));
                 let offer_tier = tier_opt.unwrap_or_else(|| state::round_tier(pending_round as u8));
-                let ctx = DraftCtx::compute(offer_tier, slot, true);
+                let ctx = DraftCtx::compute(offer_tier, pending_round as u8, slot, true);
                 let best_slot = pick_best_for_ai(cards, slot, &ctx);
                 commit_pick(house, pending_round as u8, best_slot, true);
                 ai_committed += 1;
@@ -156,7 +156,7 @@ fn open_offer_for_slot(slot: &HouseSlot, round_num: u8, tier: Tier, now: i32) {
     if prev > 0 {
         commit_pick(house, prev as u8, 0, true);
     }
-    let cards = roll_three_cards(tier, slot, !slot.is_human(), [0, 0, 0]);
+    let cards = roll_three_cards(tier, round_num, slot, !slot.is_human(), [0, 0, 0]);
     let packed = pack_offer(cards, tier);
     let _ = OFFER_CARDS.set(house, packed);
     let _ = OFFER_DEADLINE.set(house, i64::from(deadline));
@@ -246,7 +246,7 @@ pub fn handle_reroll_msg(sender: House, round_num: u8, slot_idx: u8) {
         }
     }
     let old_card = cards[s];
-    let ctx = DraftCtx::compute(tier, slot, false);
+    let ctx = DraftCtx::compute(tier, round_num, slot, false);
     let replacement = weighted_pick(
         tier,
         slot,
@@ -279,12 +279,13 @@ pub fn handle_reroll_msg(sender: House, round_num: u8, slot_idx: u8) {
 
 /// Resolves `G17_ALCHEMY_TRANSMUTE` into a random available Prismatic augment.
 /// Sets BOTH `G17` and the rolled Prismatic in `owned_mask` so `G17` can never
-/// appear again in subsequent Gold rounds or Round 4.
-fn resolve_alchemy_transmute(slot: &HouseSlot) -> (u8, bool) {
+/// appear again in subsequent Gold rounds or Round 4. Respects `min_round` so
+/// early-round transmutation cannot smuggle Round 3 endgame Prismatics.
+fn resolve_alchemy_transmute(slot: &HouseSlot, round_num: u8) -> (u8, bool) {
     slot.add_mask_bit(id::G17_ALCHEMY_TRANSMUTE);
     let owned = slot.mask();
     let excluded = excluded_bits_of(owned);
-    let ctx = DraftCtx::compute(Tier::Prismatic, slot, !slot.is_human());
+    let ctx = DraftCtx::compute(Tier::Prismatic, round_num, slot, !slot.is_human());
     if let Some(rolled) = weighted_pick(
         Tier::Prismatic,
         slot,
@@ -317,7 +318,7 @@ fn commit_pick(house: House, round_num: u8, slot_idx: usize, auto_picked: bool) 
     }
 
     let (aug_id, transmuted) = if picked_id == id::G17_ALCHEMY_TRANSMUTE {
-        resolve_alchemy_transmute(slot)
+        resolve_alchemy_transmute(slot, round_num)
     } else {
         (picked_id, false)
     };
@@ -384,8 +385,14 @@ pub fn handle_debug_grant(sender: House, target_house_idx: u8, requested_id: u8)
         return;
     }
 
+    let existing = target.picked();
+    let slot_idx = existing
+        .iter()
+        .position(|&p| p == 0)
+        .unwrap_or(MAX_ROUNDS - 1);
+
     let (aug_id, transmuted) = if requested_id == id::G17_ALCHEMY_TRANSMUTE {
-        resolve_alchemy_transmute(target)
+        resolve_alchemy_transmute(target, (slot_idx + 1) as u8)
     } else {
         (requested_id, false)
     };
@@ -393,11 +400,6 @@ pub fn handle_debug_grant(sender: House, target_house_idx: u8, requested_id: u8)
         return;
     };
 
-    let existing = target.picked();
-    let slot_idx = existing
-        .iter()
-        .position(|&p| p == 0)
-        .unwrap_or(MAX_ROUNDS - 1);
     let packed = target.record_pick(slot_idx, aug_id);
     let _ = PICKED.set(target_house, packed);
     state::enable_lazy_trigger_for(aug_id);
@@ -441,22 +443,37 @@ pub fn handle_debug_trigger_round(sender: House, tier_override: u8) {
     open_offer_for_slot(slot, round_num, tier, frame());
 }
 
+/// Resolves the effective scheduled round (`1..=3`) for `min_round` gating.
+/// Bonus Round 4 (from `P15_ENCORE_DRAFT`) inherits the actual match stage
+/// (`STARTED_ROUND`) so picking `P15` in Round 1/2 -> `G17` cannot smuggle
+/// Round 3 endgame Prismatics early.
+fn effective_round(round_num: u8) -> u8 {
+    let started = state::STARTED_ROUND.load(Relaxed) as u8;
+    if round_num > BASE_ROUNDS as u8 {
+        started.max(1)
+    } else {
+        round_num.max(started).max(1)
+    }
+}
+
 /// Per-house draft context computed ONCE before rolling cards (never inside the
 /// `weighted_pick` inner loop, avoiding O(N^2) host queries on 32-player maps!).
 struct DraftCtx {
+    round: u8,
     owns_shipyard: bool,
     has_yuri_enemy: bool,
     is_behind_assets: bool,
 }
 
 impl DraftCtx {
-    fn compute(tier: Tier, slot: &HouseSlot, for_ai: bool) -> Self {
+    fn compute(tier: Tier, round_num: u8, slot: &HouseSlot, for_ai: bool) -> Self {
         let is_gold = tier == Tier::Gold;
         let owns_shipyard = is_gold && effects::house_owns_shipyard(slot.house());
         let has_yuri_enemy =
             is_gold && for_ai && slot.side() != Side::Yuri && has_living_yuri_enemy(slot.house());
         let is_behind_assets = is_gold && for_ai && effects::is_house_behind_fast(slot);
         Self {
+            round: effective_round(round_num),
             owns_shipyard,
             has_yuri_enemy,
             is_behind_assets,
@@ -464,8 +481,11 @@ impl DraftCtx {
     }
 }
 
-/// Conditional card eligibility check (`G19_NAVAL_SUPREMACY` requires an owned shipyard).
+/// Round-gate and conditional eligibility check (`min_round` + `G19` shipyard).
 fn eligible(def: &AugmentDef, ctx: &DraftCtx) -> bool {
+    if ctx.round < def.min_round {
+        return false;
+    }
     match def.id {
         id::G19_NAVAL_SUPREMACY => ctx.owns_shipyard,
         _ => true,
@@ -498,16 +518,19 @@ fn effective_weight(def: &AugmentDef, slot: &HouseSlot, ctx: &DraftCtx, for_ai: 
     }
 }
 
-/// Single-query check whether any living enemy house of `house` is Yuri.
+/// Single-query check whether any living enemy house of `house` is Yuri
+/// or owns `G03_GHOST_ARMOR` (both strongly countered by `G14_COUNTER_PROTOCOL`).
 fn has_living_yuri_enemy(house: House) -> bool {
-    let mut has_any_yuri = false;
+    let mut has_any_target = false;
     for other in state::active_slots() {
-        if other.house() != house && other.side() == Side::Yuri {
-            has_any_yuri = true;
+        if other.house() != house
+            && (other.side() == Side::Yuri || other.mask().has(id::G03_GHOST_ARMOR))
+        {
+            has_any_target = true;
             break;
         }
     }
-    if !has_any_yuri {
+    if !has_any_target {
         return false;
     }
     let mut buf = [NO_HANDLE; hextech_data::MAX_HOUSES];
@@ -523,7 +546,9 @@ fn has_living_yuri_enemy(house: House) -> bool {
         for &raw in &buf[..n] {
             let eh = House(raw);
             if let Some(eslot) = state::slot_of(eh) {
-                if eslot.side() == Side::Yuri && get(eh, Prop::IsDefeated) != Ok(1) {
+                if (eslot.side() == Side::Yuri || eslot.mask().has(id::G03_GHOST_ARMOR))
+                    && get(eh, Prop::IsDefeated) != Ok(1)
+                {
                     return true;
                 }
             }
@@ -563,10 +588,16 @@ fn excluded_bits_of(owned_mask: AugmentMask) -> u16 {
 
 /// Rolls 3 distinct augments of `tier` matching `slot`'s faction & eligibility,
 /// avoiding already-picked cards, bitwise exclusion conflicts, and (when possible) `avoid`.
-fn roll_three_cards(tier: Tier, slot: &HouseSlot, for_ai: bool, avoid: [u8; 3]) -> [u8; 3] {
+fn roll_three_cards(
+    tier: Tier,
+    round_num: u8,
+    slot: &HouseSlot,
+    for_ai: bool,
+    avoid: [u8; 3],
+) -> [u8; 3] {
     let owned_mask = slot.mask();
     let excluded_bits = excluded_bits_of(owned_mask);
-    let ctx = DraftCtx::compute(tier, slot, for_ai);
+    let ctx = DraftCtx::compute(tier, round_num, slot, for_ai);
 
     let mut result = [0u8; 3];
     let mut chosen_mask = owned_mask;

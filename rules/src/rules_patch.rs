@@ -275,6 +275,7 @@ const BUILDING_KEYS: &[&str] = &[
     "CanRetaliate",
     "GuardRange",
     "HasStupidGuardMode",
+    "SensorArray",
     "Sensors",
     "SensorsSight",
     "DetectDisguise",
@@ -353,6 +354,10 @@ const WEAPON_KEYS: &[&str] = &[
 ];
 
 pub fn apply_rules_patches() {
+    // Patch land anti-stealth Sensors BEFORE cloning YURI/YURIPR/YAPSYT so
+    // P09 overclocked clones (`YURI2`, `YURIPR2`, `YAPSYT2`) inherit them cleanly.
+    patch_land_anti_stealth();
+
     clone_mind_control_techno(
         "InfantryTypes",
         INFANTRY_KEYS,
@@ -641,6 +646,49 @@ fn format_u32(mut n: u32, buf: &mut [u8; 16]) -> &str {
         }
     }
     core::str::from_utf8(&buf[i..]).unwrap_or("1")
+}
+
+fn patch_land_anti_stealth() {
+    // Mobile land detectors (Foot units natively stamp and refresh SensorsSight circles).
+    for (unit, sight) in [
+        ("ADOG", "6"),
+        ("DOG", "6"),
+        ("YURI", "6"),
+        ("YURIPR", "6"),
+    ] {
+        let _ = Rules::set(unit, "Sensors", "yes");
+        let _ = Rules::set(unit, "SensorsSight", sight);
+    }
+
+    // Static land detector buildings (defenses + faction radars).
+    // `SensorArray=yes` activates native/FixOriginalBugs/Ares building sensor circles,
+    // and `effects_b2::tick_anti_stealth_staggered` mirrors them via `ForceDecloak`
+    // so player-built towers/radars still detect stealth in strict vanilla YR mode.
+    for (bldg, sight) in [
+        ("GAPILL", "6"),
+        ("NALASR", "6"),
+        ("YAGGUN", "6"),
+        ("ATESLA", "7"),
+        ("TESLA", "7"),
+        ("YAPSYT", "7"),
+        ("GAAIRC", "8"),
+        ("AMRADR", "8"),
+        ("NARADR", "8"),
+        ("NAPSIS", "15"),
+    ] {
+        let _ = Rules::set(bldg, "SensorArray", "yes");
+        let _ = Rules::set(bldg, "Sensors", "yes");
+        // Preserve any larger pre-existing SensorsSight (e.g. NAPSIS already has 15).
+        let mut buf = [0u8; 32];
+        let existing = Rules::get(bldg, "SensorsSight", &mut buf)
+            .ok()
+            .and_then(ini::int)
+            .unwrap_or(0);
+        let want = ini::int(sight).unwrap_or(6);
+        if existing < want {
+            let _ = Rules::set(bldg, "SensorsSight", sight);
+        }
+    }
 }
 
 fn patch_mastermind_overload_table() {

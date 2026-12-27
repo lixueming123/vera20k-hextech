@@ -33,7 +33,7 @@ fn s01_war_bonds_and_s02_rapid_engineering_and_s05_recon_command() {
     let mut m = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, 101);
     m.set_credits(m.human, 1000);
 
-    // S01: +$2500 immediate + +$600 after 900 frames.
+    // S01: +$2500 immediate + +$300 after 900 frames.
     m.grant_human(id::S01_WAR_BONDS);
     assert_eq!(m.credits(m.human), 3500, "S01 immediate $2500");
 
@@ -204,7 +204,7 @@ fn s12_vein_resonance_and_s17_quest_tycoon_track_miner_unloads() {
     m.grant_human(id::S17_QUEST_TYCOON);
     assert_approx(m.stat_f64(miner, Stat::Armor), 1.30, 0.02, "S12 CMIN armor +30%");
 
-    // Simulate unloading 20 bales -> S12 gives +$140, S17 records 20/320 bales.
+    // Simulate unloading 20 bales -> S12 gives +$140, S17 records 20/260 bales.
     m.set_credits(m.human, 1000);
     m.set_miner_bales(miner, 20);
     m.tick_n(16); // First poll sees 20 bales.
@@ -215,16 +215,16 @@ fn s12_vein_resonance_and_s17_quest_tycoon_track_miner_unloads() {
     assert_eq!(bales, 20, "S17 tracks unloaded bales");
     assert!(!s17_done);
 
-    // Unload remaining 300 bales in 3 chunks of 100 to finish S17 Quest: Tycoon (320 total).
+    // Unload remaining 240 bales in 3 chunks of 80 to finish S17 Quest: Tycoon (260 total).
     let _ = m.take_notifies();
     for _ in 0..3 {
-        m.set_miner_bales(miner, 100);
+        m.set_miner_bales(miner, 80);
         m.tick_n(16);
         m.set_miner_bales(miner, 0);
         m.tick_n(16);
     }
     let (bales_done, done_flag, _, _) = unpack_quest_prog(m.house_var(m.human_idx, "HexQuestProg"));
-    assert_eq!(bales_done, S17_QUEST_TARGET, "S17 reaches target 320");
+    assert_eq!(bales_done, S17_QUEST_TARGET, "S17 reaches target 260");
     assert!(done_flag, "S17 marks done");
     assert_approx(m.house_build_time(m.human_idx), 0.80, 0.02, "S17 BuildTime x0.80");
 
@@ -482,5 +482,5 @@ fn s16_bulk_order_refunds_20_percent_every_6_factory_built_units() {
 #[test]
 fn g18_quest_target_sanity() {
     // Keeps import exercised while G18 itself is tested thoroughly in tests_gold.rs.
-    assert_eq!(G18_QUEST_TARGET, 40);
+    assert_eq!(G18_QUEST_TARGET, 35);
 }

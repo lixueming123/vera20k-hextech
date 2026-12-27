@@ -222,9 +222,10 @@ pub static TRIG_CRUSHED: AtomicI64 = AtomicI64::new(NO_HANDLE);
 pub static TRIG_MIND_TRANSFER: AtomicI64 = AtomicI64::new(NO_HANDLE);
 pub static TRIG_ON_HIT_DMG: AtomicI64 = AtomicI64::new(NO_HANDLE);
 
-/// Round-robin house indices for staggered periodic scans (`G13`, `G16`, `P21`, general ticks).
+/// Round-robin house indices for staggered periodic scans (`G13`, `G16`, `P21`, anti-stealth, general ticks).
 pub static G13_HOUSE_IDX: AtomicU32 = AtomicU32::new(0);
 pub static P21_HOUSE_IDX: AtomicU32 = AtomicU32::new(0);
+pub static DECLOAK_HOUSE_IDX: AtomicU32 = AtomicU32::new(0);
 pub static G16_LAST_EVAL: AtomicI32 = AtomicI32::new(0);
 pub static G16_ASSET_CURSOR: AtomicU32 = AtomicU32::new(0);
 pub static PERIODIC_HOUSE_IDX: AtomicU32 = AtomicU32::new(0);

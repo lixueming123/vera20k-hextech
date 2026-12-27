@@ -225,34 +225,34 @@ fn g05_swarm_doctrine_g06_iron_support_g08_elite_paradrop_g09_air_supremacy() {
 fn g10_giant_slayer_and_g12_armor_piercer_damage_amplification() {
     let mut m = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, 205);
     let cells = m.find_free_land_cells(m.base_cell(m.human), 6);
-    let light_att = m.spawn("FV", m.human, cells[0]); // Strength 200 < 450
-    let heavy_tgt = m.spawn("APOC", m.enemy, cells[1]); // Strength 800 >= 450
-    let light_tgt = m.spawn("MTNK", m.enemy, cells[2]); // Strength 300 < 450
+    let light_att = m.spawn("FV", m.human, cells[0]); // Strength 200 < 400
+    let heavy_tgt = m.spawn("HTNK", m.enemy, cells[1]); // Strength 400 >= 400 (Rhino!)
+    let light_tgt = m.spawn("MTNK", m.enemy, cells[2]); // Strength 300 < 400
     let bldg_tgt = m.spawn("NAPOWR", m.enemy, cells[3]);
     m.tick();
 
-    // Baseline damage from FV -> APOC and FV -> MTNK.
-    m.set_health(heavy_tgt, 800);
+    // Baseline damage from FV -> HTNK (400 HP) and FV -> MTNK (300 HP).
+    m.set_health(heavy_tgt, 400);
     m.deal_damage(heavy_tgt, 100, Some(light_att), "AP");
-    let base_vs_heavy = 800 - m.health(heavy_tgt).unwrap();
+    let base_vs_heavy = 400 - m.health(heavy_tgt).unwrap();
 
     m.set_health(light_tgt, 300);
     m.deal_damage(light_tgt, 100, Some(light_att), "AP");
     let base_vs_light = 300 - m.health(light_tgt).unwrap();
 
-    // G10: +35% vs heavy, unchanged vs light.
+    // G10: +40% vs heavy (>=400 HP), unchanged vs light (<400 HP).
     m.grant_human(id::G10_GIANT_SLAYER);
-    m.set_health(heavy_tgt, 800);
+    m.set_health(heavy_tgt, 400);
     m.deal_damage(heavy_tgt, 100, Some(light_att), "AP");
-    let g10_vs_heavy = 800 - m.health(heavy_tgt).unwrap();
+    let g10_vs_heavy = 400 - m.health(heavy_tgt).unwrap();
 
     m.set_health(light_tgt, 300);
     m.deal_damage(light_tgt, 100, Some(light_att), "AP");
     let g10_vs_light = 300 - m.health(light_tgt).unwrap();
 
     assert!(
-        g10_vs_heavy > base_vs_heavy + 20,
-        "G10 amplifies light->heavy damage (base={base_vs_heavy}, g10={g10_vs_heavy})"
+        g10_vs_heavy > base_vs_heavy + 25,
+        "G10 amplifies light->heavy (>=400 HP) damage (base={base_vs_heavy}, g10={g10_vs_heavy})"
     );
     assert_eq!(g10_vs_light, base_vs_light, "G10 does NOT amplify vs light targets");
 
@@ -299,9 +299,9 @@ fn g13_wolf_pack_buffs_clustered_same_type_only() {
     m.tick_n(35);
     assert_approx(
         m.stat_f64(t1, Stat::Firepower),
-        1.12,
+        1.15,
         0.02,
-        "G13 gives +12% firepower with 3 nearby same-type allies",
+        "G13 gives +15% firepower with 3 nearby same-type allies (+5% each)",
     );
     assert_approx(
         m.stat_f64(lone, Stat::Firepower),
@@ -513,7 +513,7 @@ fn g18_quest_slayer_counts_40_enemy_kills_skips_slaves_and_unlocks_reward() {
     }
     m.tick_n(4);
     let (_, _, kills_final, done_final) = unpack_quest_prog(m.house_var(m.human_idx, "HexQuestProg"));
-    assert_eq!(kills_final, G18_QUEST_TARGET, "G18 reaches 40 kills");
+    assert_eq!(kills_final, G18_QUEST_TARGET, "G18 reaches 35 kills");
     assert!(done_final, "G18 marks done");
     assert_approx(m.stat_f64(bystander, Stat::Firepower), 1.25, 0.02, "G18 +25% firepower");
     assert_approx(m.stat_f64(bystander, Stat::Rof), 0.87, 0.02, "G18 +15% ROF");
@@ -691,5 +691,111 @@ fn g22_bone_forge_yuri_gold_buffs_brutes_and_rises_from_slain_paid_infantry() {
         m.count_type(m.human, "BRUTE"),
         1,
         "G22 must NEVER spawn Brutes from dying SLAV slaves"
+    );
+}
+
+#[test]
+fn land_anti_stealth_rules_patch_and_g14_force_decloak_counter_g03_ghost_armor() {
+    let mut m = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, 216);
+
+    // 1. Verify on_rules patched land Sensors onto dogs, Yuri, defenses, radars, and P09 clones!
+    {
+        let rules = &m.scene.runtime.resources.rules;
+        for (unit, min_sight) in [
+            ("ADOG", 6u8),
+            ("DOG", 6),
+            ("YURI", 6),
+            ("YURI2", 6),
+            ("YURIPR", 6),
+            ("YURIPR2", 6),
+        ] {
+            let obj = rules.object(unit).unwrap_or_else(|| panic!("missing {unit}"));
+            assert!(obj.sensors, "{unit} must have Sensors=yes");
+            assert!(
+                obj.sensors_sight >= min_sight,
+                "{unit} SensorsSight must be >= {min_sight} (got {})",
+                obj.sensors_sight
+            );
+        }
+        for (bldg, min_sight) in [
+            ("GAPILL", 6u8),
+            ("NALASR", 6),
+            ("YAGGUN", 6),
+            ("ATESLA", 7),
+            ("TESLA", 7),
+            ("YAPSYT", 7),
+            ("YAPSYT2", 7),
+            ("GAAIRC", 8),
+            ("AMRADR", 8),
+            ("NARADR", 8),
+            ("NAPSIS", 15),
+        ] {
+            let obj = rules.object(bldg).unwrap_or_else(|| panic!("missing {bldg}"));
+            assert!(obj.sensor_array && obj.sensors, "{bldg} must have SensorArray=yes & Sensors=yes");
+            assert!(
+                obj.sensors_sight >= min_sight,
+                "{bldg} SensorsSight must be >= {min_sight} (got {})",
+                obj.sensors_sight
+            );
+        }
+    }
+
+    // 2. Verify mobile Allied Attack Dog (`ADOG`) stamps native fog sensor circle at its cell.
+    let cells = m.find_free_land_cells(m.base_cell(m.human), 14);
+    let anchor = cells[0];
+    let dog = m.spawn("ADOG", m.human, anchor);
+    m.tick_n(3);
+    {
+        let sim = m.scene.sim();
+        assert!(
+            sim.fog().has_sensor_for_house(m.human, anchor.0, anchor.1),
+            "ADOG must natively deposit a fog sensor circle at its cell"
+        );
+    }
+    // Remove dog so subsequent tests isolate detector-building and G14 ForceDecloak cleanly.
+    m.scene.runtime.simulation.despawn_entity_for_test(dog);
+
+    // 3. Give enemy G03 Ghost Armor and verify built Allied Pillbox (`GAPILL`) forces near
+    //    enemy stealth tank to decloak (`Stat::ForceDecloak == 1`) while leaving far tank alone.
+    let pillbox = m.spawn("GAPILL", m.human, anchor);
+    let near_stealth = m.spawn_near("APOC", m.enemy, (anchor.0 + 3, anchor.1));
+    let far_stealth = m.spawn_near("APOC", m.enemy, (anchor.0 + 16, anchor.1 + 16));
+    m.tick_n(2);
+    m.grant_enemy(id::G03_GHOST_ARMOR);
+    m.tick_n(35);
+    assert_eq!(m.stat_i64(near_stealth, Stat::Cloakable), 1, "enemy tank has G03 Cloakable");
+    assert_eq!(
+        m.stat_i64(near_stealth, Stat::ForceDecloak),
+        1,
+        "GAPILL detector building forces enemy stealth tank within 6 cells to decloak"
+    );
+    assert_eq!(
+        m.stat_i64(far_stealth, Stat::ForceDecloak),
+        0,
+        "GAPILL must NOT decloak enemy stealth tank > 6 cells away"
+    );
+
+    // 4. Despawn Pillbox and place a regular non-detector tank (`MTNK`) + grant `G14_COUNTER_PROTOCOL`:
+    //    G14's 8-cell aura forces near enemy stealth tank to decloak while leaving far tank alone!
+    m.scene.runtime.simulation.despawn_entity_for_test(pillbox);
+    m.tick_n(50); // let previous 45-frame detector modifier expire
+    assert_eq!(
+        m.stat_i64(near_stealth, Stat::ForceDecloak),
+        0,
+        "ForceDecloak expires cleanly once Pillbox is gone"
+    );
+
+    let _spotter_tank = m.spawn_near("MTNK", m.human, anchor);
+    m.grant_human(id::G14_COUNTER_PROTOCOL);
+    m.tick_n(35);
+    assert_eq!(
+        m.stat_i64(near_stealth, Stat::ForceDecloak),
+        1,
+        "G14 Counter Protocol decloaks enemy stealth tank within 8 cells of any friendly unit"
+    );
+    assert_eq!(
+        m.stat_i64(far_stealth, Stat::ForceDecloak),
+        0,
+        "G14 must NOT decloak enemy stealth tank > 8 cells away"
     );
 }
