@@ -23,7 +23,8 @@ use crate::effects_b2::{
 use crate::rules_patch::{HEX_BURST_WH, HEX_CHAIN_WH, HEX_ORBITAL_WH, HEX_RAD_DEATH_WH, HEX_REFLECT_WH};
 use crate::state::{self, HouseSlot, Side, UnitFatalSample};
 use crate::{
-    CAP_PAID, G23_EXIT_CD, G26_PAID, IRON_PULSE_UNTIL, LEECH_CD, OIL_PAID, SPY_PAID, VENGE_STACKS,
+    BORN_ELITE, CAP_PAID, G23_EXIT_CD, G26_PAID, IRON_PULSE_UNTIL, LEECH_CD, OIL_PAID,
+    P26_COUNTED, P30_CAPTURED, P31_BUFFED, SPY_PAID, SUPPLY_NEXT, VENGE_STACKS,
 };
 
 // Distinct Batch 3 modifier groups (never collide with Batch 1 102..400 or Batch 2 512..551).
@@ -50,12 +51,14 @@ pub const GRP_G29_ALLY_FIRE: i32 = 619;
 pub const GRP_P26_ELITE_FIRE: i32 = 620;
 pub const GRP_P26_ELITE_ARMOR: i32 = 621;
 pub const GRP_P27_PULSE_TINT: i32 = 622;
+pub const GRP_P28_VAULT_FIRE: i32 = 623;
+pub const GRP_P31_SUPPLY_FIRE: i32 = 624;
+pub const GRP_P31_SUPPLY_ARMOR: i32 = 625;
 
 const S18_CAP_ARMOR_FRAMES: i32 = 225;       // 15 game sec
 const S21_HEAL_INTERVAL_FRAMES: i32 = 120;   // 8 game sec
 const S22_FIRST_DUE_FRAMES: i32 = 900;       // 60 game sec
 const S22_INSTALLMENT_FRAMES: i32 = 675;     // 45 game sec
-const S22_INSTALLMENT_AMOUNT: i32 = 500;
 const G23_CARGO_HEAL_FRAMES: i32 = 60;       // 4 game sec
 const G23_EXIT_BUFF_FRAMES: i32 = 150;       // 10 game sec
 const G23_EXIT_CD_FRAMES: i32 = 225;         // 15 game sec
@@ -66,6 +69,9 @@ const P23_REWIND_INTERVAL_FRAMES: i32 = 3150;// 210 game sec (3.5 min)
 const P25_LEECH_CD_FRAMES: i32 = 8;          // 8-frame per-attacker throttle
 const P27_PULSE_INTERVAL_FRAMES: i32 = 900;  // 60 game sec
 const P27_PULSE_RETRY_FRAMES: i32 = 225;     // 15 game sec when no damaged units
+const P28_INTEREST_FRAMES: i32 = 675;        // 45 game sec
+const P28_FIRE_POLL_FRAMES: i32 = 60;        // 4 game sec
+const P31_SUPPLY_INTERVAL_FRAMES: i32 = 900; // 60 game sec
 const P27_PULSE_DURATION_FRAMES: i32 = 210;  // 14 game sec (3.5s @ 60 TPS)
 
 const INFILTRATORS: &[&str] = &["ENGINEER", "SENGINEER", "YENGINEER", "SPY"];
@@ -198,7 +204,7 @@ pub fn on_augment_picked_b3(slot: &HouseSlot, aug_id: u8, now: i32) {
             slot.s21_last_inf_heal.store(now, Relaxed);
         }
         id::S22_WAR_LOAN => {
-            let _ = Action::add_money(house, 3500);
+            let _ = Action::add_money(house, state::scale_cash(3500));
             slot.s22_next_due.store(now + S22_FIRST_DUE_FRAMES, Relaxed);
             slot.s22_billed.store(0, Relaxed);
             slot.s22_debt.store(0, Relaxed);
@@ -221,8 +227,12 @@ pub fn on_augment_picked_b3(slot: &HouseSlot, aug_id: u8, now: i32) {
             // mid-game does not retro-refund buildings finished before the pick.
             mark_existing_defenses_paid(house);
         }
-        id::G27_QUEST_DEMOLITION | id::P26_QUEST_LEGEND_LEGION => {
+        id::G27_QUEST_DEMOLITION => {
             sync_quest_var(slot);
+        }
+        id::P26_QUEST_LEGEND_LEGION => {
+            // Immediately credit any existing combat-earned (non-born-elite) 3-star units!
+            seed_p26_existing_elites(slot);
         }
         id::G29_BROTHERS_IN_ARMS => {
             distribute_g29_ally_funds(house);
@@ -237,6 +247,17 @@ pub fn on_augment_picked_b3(slot: &HouseSlot, aug_id: u8, now: i32) {
             } else {
                 slot.p27_next_pulse.store(now + P27_PULSE_RETRY_FRAMES, Relaxed);
             }
+        }
+        id::P28_COMPOUND_VAULT => {
+            slot.p28_last_interest.store(now, Relaxed);
+            slot.p28_last_fire_poll.store(now, Relaxed);
+            refresh_p28_vault_fire(slot, true);
+        }
+        id::P31_ORBITAL_SUPPLY => {
+            run_p31_orbital_supply(slot);
+            let next = now + P31_SUPPLY_INTERVAL_FRAMES;
+            slot.p31_next_supply.store(next, Relaxed);
+            let _ = SUPPLY_NEXT.set(house, i64::from(next));
         }
         _ => {}
     }
@@ -441,6 +462,23 @@ pub fn apply_passive_modifiers_b3(
         && get(obj, Prop::Rank) == Ok(2)
     {
         apply_p26_elite_buff(obj);
+    }
+
+    // P28: Compound Vault — cash firepower tier (+3% per $2000 held, cap +24%).
+    if is_mobile && has(mask, id::P28_COMPOUND_VAULT) {
+        let tier = slot.p28_fire_tier.load(Relaxed).min(8);
+        if tier > 0 {
+            let mult = 1.0 + 0.03 * (tier as f64);
+            let _ = Modifier::new(
+                obj,
+                Prop::FirepowerMultiplier,
+                ModifierOp::Multiply,
+                fixed(mult),
+                -1,
+                0,
+                GRP_P28_VAULT_FIRE,
+            );
+        }
     }
 }
 
@@ -704,7 +742,7 @@ pub fn on_fatal_building_b3(
     };
     let k_wants = cost > 150
         && !is_wall_building(victim)
-        && (has(k_mask, id::G27_QUEST_DEMOLITION) || has(k_mask, id::P28_PLUNDER_PROTOCOL));
+        && has(k_mask, id::G27_QUEST_DEMOLITION);
 
     if v_wants || k_wants {
         state::queue_b3_bldg_fatal(victim_house, killer_house, cost, is_slave_miner);
@@ -842,17 +880,17 @@ pub fn on_building_house_transferred(event: HouseTransferredEvent) {
         );
         if is_tech_building(bldg) && CAP_PAID.get(bldg).unwrap_or(0) == 0 {
             let _ = CAP_PAID.set(bldg, 1);
-            let _ = Action::add_money(new_house, 500);
+            let _ = Action::add_money(new_house, state::scale_cash(500));
         }
     }
 
-    // S19: +$750 on first capture of each tech building (1x per building).
+    // S19: scaled bonus on first capture of each tech building (1x per building).
     if has(mask, id::S19_OIL_TYCOON)
         && is_tech_building(bldg)
         && OIL_PAID.get(bldg).unwrap_or(0) == 0
     {
         let _ = OIL_PAID.set(bldg, 1);
-        let _ = Action::add_money(new_house, 750);
+        let _ = Action::add_money(new_house, state::scale_cash(750));
     }
 }
 
@@ -873,7 +911,7 @@ pub fn on_building_spied(event: StockEvent) {
     // 1x per building bounty prevents zero-cost infinite spy cycling into cheap structures.
     if SPY_PAID.get(bldg).unwrap_or(0) == 0 {
         let _ = SPY_PAID.set(bldg, 1);
-        let _ = Action::add_money(spy_house, 500);
+        let _ = Action::add_money(spy_house, state::scale_cash(500));
     }
 }
 
@@ -920,7 +958,7 @@ pub fn on_superweapon_launched(event: SuperWeaponLaunchedEvent) {
     if !has(slot.mask(), id::G24_SUPERWEAPON_OVERLOAD) {
         return;
     }
-    let _ = Action::add_money(house, 800);
+    let _ = Action::add_money(house, state::scale_cash(800));
 
     // Clear the boosted bit for the launched superweapon so the new recharge cycle gets 26%.
     let sw_id = event.super_weapon();
@@ -939,12 +977,12 @@ pub fn on_superweapon_launched(event: SuperWeaponLaunchedEvent) {
     }
 }
 
-/// Called from `effects_b2::on_hit_damage` for `P25_LIFE_LEECH` and `P28_PLUNDER_PROTOCOL`.
+/// Called from `effects_b2::on_hit_damage` for `P25_LIFE_LEECH`.
 /// Exempt Hextech warheads have already been filtered out by the caller.
 pub fn on_hit_damage_b3(
     _event: &TakeDamageEvent,
     attacker: Techno,
-    att_house: House,
+    _att_house: House,
     att_mask: AugmentMask,
     victim: Techno,
     dmg: i64,
@@ -978,26 +1016,6 @@ pub fn on_hit_damage_b3(
             }
         }
     }
-
-    // P28: Plunder Protocol — $0.4 generated per 1 damage to enemy buildings (non-zero-sum),
-    // capped at $25/game-sec per building, with fractional tenths accumulator.
-    if has(att_mask, id::P28_PLUNDER_PROTOCOL)
-        && object_category(victim) == Some(Category::Building)
-    {
-        if let Some(slot) = state::slot_of(att_house) {
-            // 1 damage -> $0.4 = 4 tenths of $1.
-            let want_tenths = (dmg.min(1000) as i32) * 4;
-            let allowed = state::consume_p28_building_cap(victim, now, want_tenths);
-            if allowed > 0 {
-                let total = slot.p28_tenths.load(Relaxed) + allowed;
-                let whole = total / 10;
-                slot.p28_tenths.store(total % 10, Relaxed);
-                if whole > 0 {
-                    let _ = Action::add_money(att_house, whole);
-                }
-            }
-        }
-    }
 }
 
 /// Called from `effects_b2::tick_miner_unloads` when a Yuri `SLAV` unloads `delta` bales.
@@ -1007,21 +1025,73 @@ pub fn on_slave_unloaded(slot: &HouseSlot, delta: i32) {
     }
 }
 
-/// Called from `effects::on_promoted` so newly promoted 3-star units immediately receive
-/// completed `P26_QUEST_LEGEND_LEGION` +20%/+20% buffs.
+/// Called from `effects::on_promoted` so newly promoted 3-star units count cumulatively
+/// toward `P26_QUEST_LEGEND_LEGION` (excluding born-3-star airdrop units `HexBornElite == 1`
+/// and slaves, but INCLUDING combat-promoted hive/clone units!) and immediately receive
+/// completed `P26` +20%/+20% buffs.
 pub fn on_unit_promoted_b3(unit: Techno, slot: &HouseSlot, mask: AugmentMask) {
-    if has(mask, id::P26_QUEST_LEGEND_LEGION)
-        && slot.p26_done.load(Relaxed) != 0
-        && get(unit, Prop::Rank) == Ok(2)
-    {
+    if !has(mask, id::P26_QUEST_LEGEND_LEGION) || get(unit, Prop::Rank) != Ok(2) {
+        return;
+    }
+    if slot.p26_done.load(Relaxed) != 0 {
         apply_p26_elite_buff(unit);
+        return;
+    }
+    if !matches!(
+        object_category(unit),
+        Some(Category::Infantry | Category::Vehicle | Category::Aircraft)
+    ) {
+        return;
+    }
+    if BORN_ELITE.get(unit) == Ok(1) || is_free_slave_unit(unit) || P26_COUNTED.get(unit) == Ok(1) {
+        return;
+    }
+    let _ = P26_COUNTED.set(unit, 1);
+    let next = (slot.p26_peak.load(Relaxed) + 1).min(u32::from(P26_QUEST_TARGET));
+    slot.p26_peak.store(next, Relaxed);
+    if next >= u32::from(P26_QUEST_TARGET) {
+        complete_p26_legend_legion(slot);
+    } else {
+        sync_quest_var(slot);
     }
 }
 
 // ------------------------------------------------------------ Same-frame flush
 
 pub fn flush_same_frame_b3(now: i32) {
-    // 1. Drain building fatalities (`S25 YAREFN` refund, `G27` quest + bounty, `P28` bounty).
+    // 0. Drain P30 Force Requisition captures (spared enemy vehicles defect at 50% HP!).
+    state::drain_p30_requisitions(|victim, new_owner| {
+        if get(victim, Prop::OnMap) != Ok(1) || P30_CAPTURED.get(victim) == Ok(1) {
+            return;
+        }
+        let Some(nslot) = state::slot_of(new_owner) else {
+            return;
+        };
+        let _ = P30_CAPTURED.set(victim, 1);
+        mark_free_unit(victim);
+        let _ = set(victim, Prop::Owner, new_owner.0);
+        if let Ok(strength) = get(victim, Prop::Strength) {
+            if strength > 0 {
+                let _ = set(victim, Prop::Health, (strength / 2).max(1));
+            }
+        }
+        let _ = set(victim, Prop::Mission, Mission::Guard as i64);
+        apply_passive_modifiers(victim, Category::Vehicle, nslot.mask());
+        let _ = Modifier::new(
+            victim,
+            Prop::TintColor,
+            ModifierOp::Override,
+            0x40F8FF,
+            60,
+            0,
+            GRP_PICK_FLASH,
+        );
+        if let Some(anim) = first_anim(&["CHRONOTG", "WARPAWAY", "TWLT036"]) {
+            let _ = Action::spawn_anim(victim, anim);
+        }
+    });
+
+    // 1. Drain building fatalities (`S25 YAREFN` refund, `G27` quest + bounty).
     state::drain_b3_bldg_fatals(|victim_house, killer_house, cost, is_slave_miner| {
         if is_slave_miner && has(state::house_mask(victim_house), id::S25_SLAVE_CONTRACT) {
             let refund = (cost / 2).max(250);
@@ -1035,7 +1105,6 @@ pub fn flush_same_frame_b3(now: i32) {
             return;
         };
         let kmask = kslot.mask();
-        let mut total_bounty = 0i32;
 
         if has(kmask, id::G27_QUEST_DEMOLITION) {
             if kslot.g27_done.load(Relaxed) == 0 {
@@ -1049,19 +1118,11 @@ pub fn flush_same_frame_b3(now: i32) {
                     sync_quest_var(kslot);
                 }
             } else {
-                total_bounty += ((cost * 25) / 100).clamp(50, 1000);
+                let payout = ((cost * 25) / 100).clamp(50, 1000);
+                if payout > 0 {
+                    let _ = Action::add_money(killer_house, payout);
+                }
             }
-        }
-
-        if has(kmask, id::P28_PLUNDER_PROTOCOL) {
-            total_bounty += ((cost * 40) / 100).clamp(100, 2000);
-        }
-
-        // Combined G27 + P28 building bounty is capped at 50% of building cost.
-        let cap = (cost / 2).max(50);
-        let payout = total_bounty.min(cap);
-        if payout > 0 {
-            let _ = Action::add_money(killer_house, payout);
         }
     });
 
@@ -1354,12 +1415,13 @@ pub fn tick_periodic_b3(now: i32) {
             run_p23_time_rewind(slot);
         }
 
-        // P26: Poll simultaneous non-free 3-star combat units every 30 frames (2 game sec).
+        // P26: Lightweight 30-frame catch-up for any uncounted 3-star unit (complements instant
+        // `on_unit_promoted_b3` on `Event::PROMOTED`, deduplicated via `HexP26Cnt`).
         if has(mask, id::P26_QUEST_LEGEND_LEGION)
             && slot.p26_done.load(Relaxed) == 0
             && now % 30 == 0
         {
-            poll_p26_legend_legion(slot);
+            seed_p26_existing_elites(slot);
         }
 
         // P27: Iron Pulse — 14s damage immunity on 6 lowest-HP% mobile combat units every 60s.
@@ -1371,6 +1433,35 @@ pub fn tick_periodic_b3(now: i32) {
                 } else {
                     slot.p27_next_pulse.store(now + P27_PULSE_RETRY_FRAMES, Relaxed);
                 }
+            }
+        }
+
+        // P28: Compound Vault — 10% interest (cap $3000) every 45s + cash firepower tier every 4s.
+        if has(mask, id::P28_COMPOUND_VAULT) {
+            let mut paid_interest = false;
+            if now - slot.p28_last_interest.load(Relaxed) >= P28_INTEREST_FRAMES {
+                slot.p28_last_interest.store(now, Relaxed);
+                let cash = get(house, Prop::Money).unwrap_or(0).max(0) as i32;
+                let interest = (cash / 10).min(3000);
+                if interest > 0 {
+                    let _ = Action::add_money(house, interest);
+                    paid_interest = true;
+                }
+            }
+            if paid_interest || now - slot.p28_last_fire_poll.load(Relaxed) >= P28_FIRE_POLL_FRAMES {
+                slot.p28_last_fire_poll.store(now, Relaxed);
+                refresh_p28_vault_fire(slot, false);
+            }
+        }
+
+        // P31: Orbital Supply — classic RA2 crate drop every 60 game sec.
+        if has(mask, id::P31_ORBITAL_SUPPLY) {
+            let next = slot.p31_next_supply.load(Relaxed);
+            if next > 0 && now >= next {
+                run_p31_orbital_supply(slot);
+                let following = now + P31_SUPPLY_INTERVAL_FRAMES;
+                slot.p31_next_supply.store(following, Relaxed);
+                let _ = SUPPLY_NEXT.set(house, i64::from(following));
             }
         }
     }
@@ -1461,6 +1552,7 @@ fn heal_infantry_s21(house: House) {
 
 fn tick_s22_war_loan(slot: &HouseSlot, now: i32) {
     let house = slot.house();
+    let installment = state::scale_cash(500).max(50);
     let mut billed = slot.s22_billed.load(Relaxed);
     let mut debt = slot.s22_debt.load(Relaxed);
 
@@ -1470,7 +1562,7 @@ fn tick_s22_war_loan(slot: &HouseSlot, now: i32) {
             billed += 1;
             slot.s22_billed.store(billed, Relaxed);
             slot.s22_next_due.store(now + S22_INSTALLMENT_FRAMES, Relaxed);
-            debt += S22_INSTALLMENT_AMOUNT;
+            debt += installment;
         }
     }
 
@@ -1484,7 +1576,7 @@ fn tick_s22_war_loan(slot: &HouseSlot, now: i32) {
         slot.s22_debt.store(debt, Relaxed);
     }
 
-    let unpaid_installments = (debt + S22_INSTALLMENT_AMOUNT - 1) / S22_INSTALLMENT_AMOUNT;
+    let unpaid_installments = (debt + installment - 1) / installment;
     let paid_count = billed.saturating_sub(unpaid_installments.max(0) as u32);
     if paid_count != slot.s22_paid_count.load(Relaxed) {
         slot.s22_paid_count.store(paid_count, Relaxed);
@@ -1751,7 +1843,9 @@ fn distribute_g29_ally_funds(house: House) {
     if count == 0 {
         return;
     }
-    let each = (1500 / (count as i32)).min(1000);
+    let pool = state::scale_cash(1500);
+    let cap = state::scale_cash(1000);
+    let each = (pool / (count as i32)).min(cap);
     for &ah in &allies[..count] {
         let _ = Action::add_money(ah, each);
     }
@@ -2016,9 +2110,11 @@ fn type_is_naval(ty: TypeRef) -> bool {
 
 // ------------------------------------------------------------ P26 Quest: Legend Legion
 
-fn poll_p26_legend_legion(slot: &HouseSlot) {
+/// Credits any existing combat-earned 3-star mobile units when `P26` is picked,
+/// excluding born-3-star airdrop units (`HexBornElite == 1`) and slaves.
+fn seed_p26_existing_elites(slot: &HouseSlot) {
     let house = slot.house();
-    let mut elite_count = 0u32;
+    let mut added = 0u32;
     let mut buf = [0i64; 64];
     let mut after = 0;
     for _ in 0..8 {
@@ -2038,10 +2134,12 @@ fn poll_p26_legend_legion(slot: &HouseSlot) {
                 continue;
             };
             if matches!(cat, Category::Infantry | Category::Vehicle | Category::Aircraft)
-                && !is_free_unit(u)
+                && BORN_ELITE.get(u) != Ok(1)
                 && !is_free_slave_unit(u)
+                && P26_COUNTED.get(u) != Ok(1)
             {
-                elite_count += 1;
+                let _ = P26_COUNTED.set(u, 1);
+                added += 1;
             }
         }
         if next == 0 {
@@ -2050,15 +2148,227 @@ fn poll_p26_legend_legion(slot: &HouseSlot) {
         after = next;
     }
 
-    let capped = elite_count.min(u32::from(P26_QUEST_TARGET));
-    let prev = slot.p26_peak.load(Relaxed);
-    if capped > prev {
-        slot.p26_peak.store(capped, Relaxed);
-        if capped >= u32::from(P26_QUEST_TARGET) {
-            complete_p26_legend_legion(slot);
-        } else {
-            sync_quest_var(slot);
+    let next_count = (slot.p26_peak.load(Relaxed) + added).min(u32::from(P26_QUEST_TARGET));
+    slot.p26_peak.store(next_count, Relaxed);
+    if next_count >= u32::from(P26_QUEST_TARGET) {
+        complete_p26_legend_legion(slot);
+    } else {
+        sync_quest_var(slot);
+    }
+}
+
+// ------------------------------------------------------------ P28 Compound Vault
+
+fn refresh_p28_vault_fire(slot: &HouseSlot, force: bool) {
+    let house = slot.house();
+    let cash = get(house, Prop::Money).unwrap_or(0).max(0) as i32;
+    let tier = ((cash / 2000).clamp(0, 8)) as u32;
+    let prev = slot.p28_fire_tier.load(Relaxed);
+    if !force && tier == prev {
+        return;
+    }
+    slot.p28_fire_tier.store(tier, Relaxed);
+
+    let mult = 1.0 + 0.03 * (tier as f64);
+    let mut buf = [0i64; 64];
+    let mut after = 0;
+    for _ in 0..8 {
+        if budget_left() < 100_000 {
+            break;
         }
+        let Ok((n, next)) = Find::objects().owned_by(house).page(&mut buf, after) else {
+            break;
+        };
+        for &raw in &buf[..n] {
+            let u = Techno(raw);
+            if !matches!(
+                object_category(u),
+                Some(Category::Infantry | Category::Vehicle | Category::Aircraft)
+            ) {
+                continue;
+            }
+            if tier == 0 {
+                let _ = Action::remove_modifiers(u, GRP_P28_VAULT_FIRE, None);
+            } else {
+                let _ = Modifier::new(
+                    u,
+                    Prop::FirepowerMultiplier,
+                    ModifierOp::Multiply,
+                    fixed(mult),
+                    -1,
+                    0,
+                    GRP_P28_VAULT_FIRE,
+                );
+            }
+        }
+        if next == 0 {
+            break;
+        }
+        after = next;
+    }
+}
+
+// ------------------------------------------------------------ P31 Orbital Supply
+
+/// Drops 1 classic RA2-flavored orbital supply crate every 60 game sec:
+/// - Outcome 0 (Veteran crate): up to 3 nearby combat units +1 rank directly (0->1 or 1->2)
+/// - Outcome 1 (Permanent Armor/Firepower + Heal crate): up to 6 combat units full heal +
+///   permanent non-stacking +25% Firepower & +25% Armor
+/// - Outcome 2 (Retail Money crate): $2000..=$2900 credits (unscaled, matching retail YR)
+fn run_p31_orbital_supply(slot: &HouseSlot) {
+    let house = slot.house();
+    let mut mobile = [Techno(NO_HANDLE); 64];
+    let mut mcount = 0usize;
+    let mut buf = [0i64; 64];
+    let mut after = 0;
+    for _ in 0..4 {
+        if mcount >= 64 || budget_left() < 100_000 {
+            break;
+        }
+        let Ok((n, next)) = Find::objects()
+            .owned_by(house)
+            .where_prop(Prop::OnMap, Op::Eq, 1)
+            .page(&mut buf, after)
+        else {
+            break;
+        };
+        for &raw in &buf[..n] {
+            if mcount >= 64 {
+                break;
+            }
+            let u = Techno(raw);
+            let Some(cat) = object_category(u) else {
+                continue;
+            };
+            if matches!(cat, Category::Infantry | Category::Vehicle | Category::Aircraft)
+                && !is_non_combat_utility_vehicle(u)
+                && !is_free_slave_unit(u)
+            {
+                mobile[mcount] = u;
+                mcount += 1;
+            }
+        }
+        if next == 0 {
+            break;
+        }
+        after = next;
+    }
+
+    let roll = if mcount == 0 { 2 } else { random(0, 2) };
+
+    if roll == 0 {
+        // Veteran crate: up to 3 trainable units with Rank < 2 directly gain +1 rank.
+        let mut promoted = 0u8;
+        let mut last_cell = Cell(NO_HANDLE);
+        for &u in &mobile[..mcount] {
+            if promoted >= 3 {
+                break;
+            }
+            if !is_trainable(u) {
+                continue;
+            }
+            let cur_rank = get(u, Prop::Rank).unwrap_or(2);
+            if cur_rank >= 2 {
+                continue;
+            }
+            let _ = set(u, Prop::Rank, cur_rank + 1);
+            let _ = Modifier::new(
+                u,
+                Prop::TintColor,
+                ModifierOp::Override,
+                0xFFD840,
+                60,
+                0,
+                GRP_PICK_FLASH,
+            );
+            if let Some(anim) = first_anim(&["LEVELUP", "TWLT036"]) {
+                let _ = Action::spawn_anim(u, anim);
+            }
+            if let Ok(c) = get(u, Prop::Cell) {
+                last_cell = Cell(c);
+            }
+            promoted += 1;
+        }
+        if promoted > 0 {
+            notify_spawn(slot, id::P31_ORBITAL_SUPPLY, 1, last_cell);
+            return;
+        }
+    } else if roll == 1 {
+        // Permanent Armor/Firepower + Full Heal crate: up to 6 units (prioritizing unbuffed).
+        let mut affected = 0u8;
+        let mut last_cell = Cell(NO_HANDLE);
+        for pass in 0..2 {
+            for &u in &mobile[..mcount] {
+                if affected >= 6 {
+                    break;
+                }
+                let already = P31_BUFFED.get(u) == Ok(1);
+                if (pass == 0 && already) || (pass == 1 && !already) {
+                    continue;
+                }
+                if let Ok(strength) = get(u, Prop::Strength) {
+                    if strength > 0 {
+                        let _ = set(u, Prop::Health, strength);
+                    }
+                }
+                if !already {
+                    let _ = P31_BUFFED.set(u, 1);
+                    let _ = Modifier::new(
+                        u,
+                        Prop::FirepowerMultiplier,
+                        ModifierOp::Multiply,
+                        fixed(1.25),
+                        -1,
+                        0,
+                        GRP_P31_SUPPLY_FIRE,
+                    );
+                    let _ = Modifier::new(
+                        u,
+                        Prop::ArmorMultiplier,
+                        ModifierOp::Multiply,
+                        fixed(1.25),
+                        -1,
+                        0,
+                        GRP_P31_SUPPLY_ARMOR,
+                    );
+                }
+                let _ = Modifier::new(
+                    u,
+                    Prop::TintColor,
+                    ModifierOp::Override,
+                    0x60FF90,
+                    60,
+                    0,
+                    GRP_PICK_FLASH,
+                );
+                if let Some(anim) = first_anim(&["ARMOR", "FIREPOWR", "TWLT036"]) {
+                    let _ = Action::spawn_anim(u, anim);
+                }
+                if let Ok(c) = get(u, Prop::Cell) {
+                    last_cell = Cell(c);
+                }
+                affected += 1;
+            }
+        }
+        if affected > 0 {
+            notify_spawn(slot, id::P31_ORBITAL_SUPPLY, 2, last_cell);
+            return;
+        }
+    }
+
+    // Retail Money crate ($2000..=$2900, unscaled) — also used as fallback when no unit eligible.
+    let amount = random(2000, 2900);
+    let _ = Action::add_money(house, amount);
+    if mcount > 0 {
+        if let Some(anim) = first_anim(&["MONEY", "TWLT036"]) {
+            let _ = Action::spawn_anim(mobile[0], anim);
+        }
+    }
+    // Encode money amount in the cell_x u16 slot of HEX_SPAWN when count == 3.
+    if slot.is_human() {
+        let amt = (amount.clamp(0, u16::MAX as i32) as u16).to_le_bytes();
+        let payload = [id::P31_ORBITAL_SUPPLY, 3, amt[0], amt[1], 0, 0];
+        let _ = crate::HEX_SPAWN.send(house, &payload);
     }
 }
 

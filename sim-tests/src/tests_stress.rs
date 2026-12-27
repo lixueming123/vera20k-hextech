@@ -406,7 +406,7 @@ impl MockClientHost {
                 country_name: cname,
                 is_human: i == 0,
                 relation: if i == 0 { 0 } else { 2 },
-                picked: pack_picked([id::S01_WAR_BONDS, id::G06_IRON_SUPPORT, 0, 0]),
+                picked: pack_picked([id::S01_WAR_BONDS, id::G06_IRON_SUPPORT, 0, 0, 0, 0]),
             });
         }
         self.viewer = KIND_HOUSE | 3;
@@ -590,7 +590,7 @@ impl ClientHost for MockClientHost {
     fn var_get(&mut self, scope: i64, var: i32) -> Result<(i64, Status), Invalid> {
         if var == self.vars["HexTierPlan"] {
             return Ok((
-                pack_tier_plan([Tier::Silver, Tier::Gold, Tier::Prismatic]),
+                pack_tier_plan([Tier::Silver, Tier::Gold, Tier::Prismatic, Tier::Prismatic]),
                 Status::Ok,
             ));
         }
@@ -836,9 +836,9 @@ fn ui_wasm_32_player_intel_pagination_and_8_player_auto_hide() {
     // ---- Top-right HUD round countdown + bottom-right augment timer checks ----
     // 1. Next round countdown lives cleanly inside the top-right HUD (`Hold == 2`), NOT bottom-right!
     assert!(
-        host.nodes
-            .values()
-            .any(|n| n.visible && n.hold == 2 && n.label.starts_with("白银→黄金→棱彩 · 第 2 轮 ")),
+        host.nodes.values().any(|n| n.visible
+            && n.hold == 2
+            && n.label.starts_with("白银→黄金→棱彩→棱彩 · 第 2 轮 ")),
         "next round countdown must live in top-right HUD, got {:?}",
         host.visible_labels()
     );
@@ -912,6 +912,8 @@ fn ui_wasm_click_enemy_pops_hex_icons_and_hover_shows_details() {
         id::G04_REACTIVE_ARMOR,
         id::P10_IRON_TIDE,
         0,
+        id::P24_CHAIN_DETONATION,
+        0,
     ]);
 
     module.init(&mut host).expect("client_init");
@@ -959,12 +961,19 @@ fn ui_wasm_click_enemy_pops_hex_icons_and_hover_shows_details() {
     );
     assert!(labels.iter().any(|l| l == "悬停图标查看海克斯详情"));
 
-    // Locate the 2nd Target Inspector medallion (`Hold == 7`, `x == -29`, Gold frame for G04).
+    // Locate the 2nd Target Inspector medallion (`Hold == 7`, `x == -84`, Gold frame for G04)
+    // and verify the 5th medallion (`x == 84`, Prismatic frame for P24) is also visible.
+    assert!(
+        host.nodes
+            .values()
+            .any(|n| n.visible && n.hold == 7 && n.x == 84 && n.art == "hex_slot_prism.png"),
+        "Target Inspector 5th medallion (slot 4) must be visible in 6-slot layout"
+    );
     let slot1_node = host
         .nodes
         .iter()
         .find(|(_, n)| {
-            n.visible && n.hold == 7 && n.x == -29 && n.art == "hex_slot_gold.png"
+            n.visible && n.hold == 7 && n.x == -84 && n.art == "hex_slot_gold.png"
         })
         .map(|(&h, _)| h)
         .expect("Target Inspector slot 1 Gold medallion must be visible");

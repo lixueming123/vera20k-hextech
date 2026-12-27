@@ -7,19 +7,18 @@
 //!   with circular glowing emblems, filigree dividers and soft translucent lower glass
 //! - Per-card independent Hextech Dice reroll buttons directly beneath each card
 //!   (`Shift+1/2/3`, 1 free reroll per card per round, +2 with `S10_DICE_MANIAC`)
-//! - Top-right 4-slot pointy-top hexagonal HUD + paginated All-Players Intel (up to 36 players, 8/page)
+//! - Top-right 6-slot pointy-top hexagonal HUD + paginated All-Players Intel (up to 36 players, 8/page)
 //! - Bottom-center click-to-inspect Opponent Hextech Popup (click any enemy/ally unit to view
-//!   its 4 hex medallions and hover any icon for full details)
+//!   its 6 hex medallions and hover any icon for full details)
 #![no_std]
 
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use hextech_data::{
     AUGMENTS, BASE_ROUNDS, Faction, Line, MAX_HOUSES, MAX_INTEL_ROWS, MAX_ROUNDS,
     PICK_WINDOW_FRAMES, ROUND_FRAMES, Tier, augment_icon, augment_micro_icon, augment_mini_icon,
-    by_id, id, mask_from_picked, msg, notify, quest_status, tier_name, unpack_fate_sub,
-    unpack_offer, unpack_picked,
-    unpack_plan_tier, unpack_rerolls, var,
+    by_id, format_desc_line1, format_desc_line2, id, mask_from_picked, msg, notify, quest_status,
+    tier_name, unpack_offer, unpack_picked, unpack_plan_tier, unpack_rerolls, var,
 };
 use vera20k_sdk::client::{self, prelude::*};
 use vera20k_sdk::{Find, Op, Relation};
@@ -32,9 +31,9 @@ const MIDDLE: i64 = 4;
 const BOTTOM: i64 = 7;
 const BOTTOM_RIGHT: i64 = 8;
 
-/// Horizontal centers of the 4 `50 x 50` hex medallions inside the bottom-center
-/// Target Hextech Inspector (`246 x 118`, exact `11px` outer symmetry with `8px` gaps).
-const TGT_SLOT_XS: [i64; MAX_ROUNDS] = [-87, -29, 29, 87];
+/// Horizontal centers of the 6 `50 x 50` hex medallions inside the bottom-center
+/// Target Hextech Inspector (`352 x 118`, exact `11px` outer symmetry with `6px` gaps).
+const TGT_SLOT_XS: [i64; MAX_ROUNDS] = [-140, -84, -28, 28, 84, 140];
 
 /// Leaves room for the right-hand YR sidebar (`TopRight` X is inset inward from right edge).
 const SIDEBAR_OFFSET: i64 = 180;
@@ -218,15 +217,13 @@ static CARDS: [OfferCard; 3] = [const { OfferCard::NEW }; 3];
 static MINIMIZE_BTN: Item = Item::NEW;
 static MINIMIZE_LBL: Item = Item::NEW;
 
-// Top-right compact 4-slot hexagonal HUD (246 x 126 beside sidebar)
+// Top-right compact 6-slot hexagonal HUD (352 x 126 beside sidebar)
 static HUD_BG: Item = Item::NEW;
 static HUD_PLAN: Item = Item::NEW;
 static HUD_SLOT_FRAMES: [Item; MAX_ROUNDS] = [const { Item::NEW }; MAX_ROUNDS];
 static HUD_SLOT_ICONS: [Item; MAX_ROUNDS] = [const { Item::NEW }; MAX_ROUNDS];
 static HUD_SLOT_QBARS: [Item; MAX_ROUNDS] = [const { Item::NEW }; MAX_ROUNDS];
 static HUD_SLOT_QLBLS: [Item; MAX_ROUNDS] = [const { Item::NEW }; MAX_ROUNDS];
-static HUD_SLOT_FATE_SUBS: [[Item; 2]; MAX_ROUNDS] =
-    [const { [const { Item::NEW }; 2] }; MAX_ROUNDS];
 static INTEL_BTN: Item = Item::NEW;
 static INTEL_LBL: Item = Item::NEW;
 
@@ -254,9 +251,8 @@ struct IntelRow {
     is_human: AtomicBool,
     country_code: AtomicU32,
     rel_flags: AtomicU32,
-    picked_packed: AtomicU32,
+    picked_packed: AtomicU64,
     quest_prog: AtomicI64,
-    fate_sub: AtomicU32,
     visible: AtomicBool,
 }
 
@@ -270,9 +266,8 @@ impl IntelRow {
         is_human: AtomicBool::new(false),
         country_code: AtomicU32::new(0),
         rel_flags: AtomicU32::new(0),
-        picked_packed: AtomicU32::new(0),
+        picked_packed: AtomicU64::new(0),
         quest_prog: AtomicI64::new(0),
-        fate_sub: AtomicU32::new(0),
         visible: AtomicBool::new(false),
     };
 
@@ -418,8 +413,14 @@ static VAR_ORBITAL_NEXT: ClientVar = ClientVar::new(var::ORBITAL_NEXT);
 static VAR_SECRET_UNTIL: ClientVar = ClientVar::new(var::SECRET_UNTIL);
 static VAR_QUEST_PROG: ClientVar = ClientVar::new(var::QUEST_PROG);
 static VAR_LAST_STAND: ClientVar = ClientVar::new(var::LAST_STAND_ON);
-static VAR_FATE_SUB: ClientVar = ClientVar::new(var::FATE_SUB);
 static VAR_NATIVE_SW_TIMERS: ClientVar = ClientVar::new(var::NATIVE_SW_TIMERS);
+static VAR_ECON_SCALE: ClientVar = ClientVar::new(var::ECON_SCALE);
+static VAR_SUPPLY_NEXT: ClientVar = ClientVar::new(var::SUPPLY_NEXT);
+
+fn econ_scale() -> i32 {
+    let v = VAR_ECON_SCALE.get().unwrap_or(100) as i32;
+    if v >= 60 { v } else { 100 }
+}
 
 static NOTIFY_OFFER: NotifyName = NotifyName::new(notify::OFFER);
 static NOTIFY_PICKED: NotifyName = NotifyName::new(notify::PICKED);
@@ -427,33 +428,6 @@ static NOTIFY_REROLLED: NotifyName = NotifyName::new(notify::REROLLED);
 static NOTIFY_SPAWN: NotifyName = NotifyName::new(notify::SPAWN);
 static NOTIFY_QUEST_DONE: NotifyName = NotifyName::new(notify::QUEST_DONE);
 static NOTIFY_MISS: NotifyName = NotifyName::new(notify::MISS);
-
-fn sub_badge_art(tier: Tier) -> &'static str {
-    match tier {
-        Tier::Silver => "hex_sub_silver.png",
-        Tier::Gold => "hex_sub_gold.png",
-        Tier::Prismatic => "hex_sub_prism.png",
-    }
-}
-
-fn format_fate_sub_line(subs: [u8; 2]) -> Line<96> {
-    let mut line = Line::<96>::new();
-    line.text("命运之轮→");
-    let mut any = false;
-    for &sid in &subs {
-        if let Some(d) = by_id(sid) {
-            if any {
-                line.text(" / ");
-            }
-            line.text("[").text(tier_name(d.tier)).text("]").text(d.name);
-            any = true;
-        }
-    }
-    if !any {
-        line.text("已激活 2 张随机强化");
-    }
-    line
-}
 
 fn card_frame_art(tier: Tier) -> &'static str {
     match tier {
@@ -730,7 +704,7 @@ fn start() {
     MINIMIZE_LBL.label("隐藏界面 [F6]");
     MINIMIZE_LBL.show(false);
 
-    // 5. Top-right compact 4-slot hexagonal Hextech HUD (`246 x 126` beside sidebar)
+    // 5. Top-right compact 6-slot hexagonal Hextech HUD (`352 x 126` beside sidebar)
     HUD_BG.create(
         NodeKind::Image,
         root,
@@ -738,7 +712,7 @@ fn start() {
             (Prop::Hold, TOP_RIGHT),
             (Prop::X, SIDEBAR_OFFSET),
             (Prop::Y, HUD_TOP),
-            (Prop::Width, 246),
+            (Prop::Width, 352),
             (Prop::Height, 126),
         ],
     );
@@ -751,15 +725,15 @@ fn start() {
             (Prop::Hold, TOP_RIGHT),
             (Prop::X, SIDEBAR_OFFSET + 12),
             (Prop::Y, HUD_TOP + 10),
-            (Prop::Width, 222),
+            (Prop::Width, 328),
             (Prop::Backdrop, 0),
         ],
     );
 
-    // 4 horizontal 50x50 pointy-top LoL hex rune slots (index 0 leftmost -> index 3 rightmost)
-    // Math: 11 + 4*50 + 3*8 + 11 = 246px (exact symmetry).
+    // 6 horizontal 50x50 pointy-top LoL hex rune slots (index 0 leftmost -> index 5 rightmost)
+    // Math: 11 + 6*50 + 5*6 + 11 = 352px (exact symmetry).
     const SLOT_W: i64 = 50;
-    const SLOT_GAP: i64 = 8;
+    const SLOT_GAP: i64 = 6;
     const SLOT_RIGHT_INSET: i64 = SIDEBAR_OFFSET + 11;
     const SLOT_Y: i64 = HUD_TOP + 34;
     for i in 0..MAX_ROUNDS {
@@ -819,23 +793,6 @@ fn start() {
             ],
         );
         HUD_SLOT_QLBLS[i].show(false);
-
-        // Two tier-colored 16x16 micro-hex corner badges for `P29_WHEEL_OF_FATE`.
-        for k in 0..2 {
-            let bx = sx + if k == 0 { 18 } else { 2 };
-            HUD_SLOT_FATE_SUBS[i][k].create(
-                NodeKind::Image,
-                root,
-                &[
-                    (Prop::Hold, TOP_RIGHT),
-                    (Prop::X, bx),
-                    (Prop::Y, SLOT_Y + 34),
-                    (Prop::Width, 16),
-                    (Prop::Height, 16),
-                ],
-            );
-            HUD_SLOT_FATE_SUBS[i][k].show(false);
-        }
     }
 
     // Pooled world-space `"MISS"` decorations for `P18_MICRO_DODGE`.
@@ -859,7 +816,7 @@ fn start() {
             (Prop::Hold, TOP_RIGHT),
             (Prop::X, SIDEBAR_OFFSET + 12),
             (Prop::Y, HUD_TOP + 94),
-            (Prop::Width, 222),
+            (Prop::Width, 328),
             (Prop::Height, 22),
         ],
     );
@@ -871,18 +828,18 @@ fn start() {
         root,
         &[
             (Prop::Hold, TOP_RIGHT),
-            (Prop::X, SIDEBAR_OFFSET + 81),
+            (Prop::X, SIDEBAR_OFFSET + 134),
             (Prop::Y, HUD_TOP + 98),
             (Prop::Backdrop, 0),
         ],
     );
     INTEL_LBL.label("查看全员海克斯");
 
-    // 5a. All-Players Hextech Intel icon rows (up to 8 players, each 246 x 36 with 4 hex slots)
+    // 5a. All-Players Hextech Intel icon rows (up to 8 players, each 352 x 36 with 6 hex slots)
     const INTEL_TOP: i64 = HUD_TOP + 132;
     const INTEL_ROW_STEP: i64 = 38;
     const INTEL_SLOT_W: i64 = 28;
-    const INTEL_SLOT_GAP: i64 = 6;
+    const INTEL_SLOT_GAP: i64 = 5;
     const INTEL_RIGHT_INSET: i64 = SIDEBAR_OFFSET + 10;
     for (r, row) in INTEL_ROWS.iter().enumerate() {
         let ry = INTEL_TOP + (r as i64) * INTEL_ROW_STEP;
@@ -893,7 +850,7 @@ fn start() {
                 (Prop::Hold, TOP_RIGHT),
                 (Prop::X, SIDEBAR_OFFSET),
                 (Prop::Y, ry),
-                (Prop::Width, 246),
+                (Prop::Width, 352),
                 (Prop::Height, 36),
             ],
         );
@@ -907,10 +864,13 @@ fn start() {
                 (Prop::Hold, TOP_RIGHT),
                 (
                     Prop::X,
-                    INTEL_RIGHT_INSET + 4 * INTEL_SLOT_W + 3 * INTEL_SLOT_GAP + 6,
+                    INTEL_RIGHT_INSET
+                        + (MAX_ROUNDS as i64) * INTEL_SLOT_W
+                        + ((MAX_ROUNDS - 1) as i64) * INTEL_SLOT_GAP
+                        + 8,
                 ),
                 (Prop::Y, ry + 10),
-                (Prop::Width, 90),
+                (Prop::Width, 130),
                 (Prop::Backdrop, 0),
             ],
         );
@@ -956,7 +916,7 @@ fn start() {
             (Prop::Hold, TOP_RIGHT),
             (Prop::X, SIDEBAR_OFFSET),
             (Prop::Y, INTEL_TOP),
-            (Prop::Width, 246),
+            (Prop::Width, 352),
             (Prop::Height, 36),
         ],
     );
@@ -970,7 +930,7 @@ fn start() {
             (Prop::Hold, TOP_RIGHT),
             (Prop::X, SIDEBAR_OFFSET + 14),
             (Prop::Y, INTEL_TOP + 10),
-            (Prop::Width, 218),
+            (Prop::Width, 324),
             (Prop::Backdrop, 0),
         ],
     );
@@ -987,7 +947,7 @@ fn start() {
             (Prop::Hold, TOP_RIGHT),
             (Prop::X, SIDEBAR_OFFSET),
             (Prop::Y, INTEL_PAGER_Y),
-            (Prop::Width, 246),
+            (Prop::Width, 352),
             (Prop::Height, 32),
         ],
     );
@@ -999,7 +959,7 @@ fn start() {
         root,
         &[
             (Prop::Hold, TOP_RIGHT),
-            (Prop::X, SIDEBAR_OFFSET + 174),
+            (Prop::X, SIDEBAR_OFFSET + 280),
             (Prop::Y, INTEL_PAGER_Y + 4),
             (Prop::Width, 64),
             (Prop::Height, 24),
@@ -1013,7 +973,7 @@ fn start() {
         root,
         &[
             (Prop::Hold, TOP_RIGHT),
-            (Prop::X, SIDEBAR_OFFSET + 80),
+            (Prop::X, SIDEBAR_OFFSET + 132),
             (Prop::Y, INTEL_PAGER_Y + 8),
             (Prop::Width, 88),
             (Prop::Backdrop, 0),
@@ -1051,8 +1011,8 @@ fn start() {
         row.show(false);
     }
 
-    // 5c. Floating Hextech hover tooltip card (304 x 114, aligned cleanly beside HUD).
-    const TIP_X: i64 = SIDEBAR_OFFSET + 254;
+    // 5c. Floating Hextech hover tooltip card (304 x 114, aligned cleanly beside 352px HUD).
+    const TIP_X: i64 = SIDEBAR_OFFSET + 360;
     const TIP_Y: i64 = HUD_TOP + 6;
     TOOLTIP_BG.create(
         NodeKind::Image,
@@ -1120,9 +1080,9 @@ fn start() {
     );
     TOOLTIP_DESC2.show(false);
 
-    // 5c-bis. Bottom-center Selected-Target Hextech Inspector (`246 x 118` + `304 x 114` tooltip)
+    // 5c-bis. Bottom-center Selected-Target Hextech Inspector (`352 x 118` + `304 x 114` tooltip)
     // Pops up whenever the player clicks an opponent/ally unit on the battlefield (or any unit
-    // while spectating), displaying their 4 hex medallions with hoverable detail tooltips.
+    // while spectating), displaying their 6 hex medallions with hoverable detail tooltips.
     const TGT_INIT_Y: i64 = DEFAULT_TIMER_BOTTOM_Y + 4;
     TGT_BG.create(
         NodeKind::Image,
@@ -1131,7 +1091,7 @@ fn start() {
             (Prop::Hold, BOTTOM),
             (Prop::X, 0),
             (Prop::Y, TGT_INIT_Y),
-            (Prop::Width, 246),
+            (Prop::Width, 352),
             (Prop::Height, 118),
         ],
     );
@@ -1145,7 +1105,7 @@ fn start() {
             (Prop::Hold, BOTTOM),
             (Prop::X, 0),
             (Prop::Y, TGT_INIT_Y + 92),
-            (Prop::Width, 222),
+            (Prop::Width, 328),
             (Prop::Backdrop, 0),
         ],
     );
@@ -1215,7 +1175,7 @@ fn start() {
             (Prop::Hold, BOTTOM),
             (Prop::X, 0),
             (Prop::Y, TGT_INIT_Y + 10),
-            (Prop::Width, 222),
+            (Prop::Width, 328),
             (Prop::Backdrop, 0),
         ],
     );
@@ -1313,7 +1273,7 @@ fn start() {
             (Prop::Backdrop, 0),
         ],
     );
-    DBG_TITLE.label("海克斯测试选卡器 v2.0 (82卡)  [Shift+F8 开关 · 仅单人局生效]");
+    DBG_TITLE.label("海克斯测试选卡器 v2.0 (83卡)  [Shift+F8 开关 · 仅单人局生效]");
     DBG_TITLE.show(false);
 
     DBG_TAB_SILVER.create(
@@ -1639,8 +1599,11 @@ fn render(_dt: f32, _alpha: f32) {
                 .text(" ◆");
             card.tag.label(tag.as_str());
 
-            card.desc1.label(def.desc_line1);
-            card.desc2.label(def.desc_line2);
+            let scale = econ_scale();
+            let d1 = format_desc_line1(def, scale);
+            let d2 = format_desc_line2(def, scale);
+            card.desc1.label(d1.as_str());
+            card.desc2.label(d2.as_str());
 
             let mut hint = Line::<48>::new();
             hint.text("点击选择 [Alt+").num((idx + 1) as i64).text("]");
@@ -1705,7 +1668,7 @@ fn render_hud(now: i32, me: House, is_spec: bool) {
             .text(" 轮 ");
         append_mmss(&mut line, rem);
     } else {
-        line.text(" · 三轮已发");
+        line.text(" · 四轮已发");
     }
     HUD_PLAN.label(line.as_str());
 
@@ -1713,11 +1676,6 @@ fn render_hud(now: i32, me: House, is_spec: bool) {
         VAR_QUEST_PROG.get_house(me).unwrap_or(0)
     } else {
         0
-    };
-    let my_fate_subs = if !is_spec {
-        unpack_fate_sub(VAR_FATE_SUB.get_house(me).unwrap_or(0))
-    } else {
-        [0, 0]
     };
     let my_picked = if !is_spec {
         let picked = unpack_picked(VAR_PICKED.get_house(me).unwrap_or(0));
@@ -1760,27 +1718,11 @@ fn render_hud(now: i32, me: House, is_spec: bool) {
                     HUD_SLOT_QBARS[i].show(false);
                     HUD_SLOT_QLBLS[i].show(false);
                 }
-
-                if aug_id == id::P29_WHEEL_OF_FATE {
-                    for k in 0..2 {
-                        if let Some(sub_def) = by_id(my_fate_subs[k]) {
-                            HUD_SLOT_FATE_SUBS[i][k].art(sub_badge_art(sub_def.tier));
-                            HUD_SLOT_FATE_SUBS[i][k].show(true);
-                        } else {
-                            HUD_SLOT_FATE_SUBS[i][k].show(false);
-                        }
-                    }
-                } else {
-                    HUD_SLOT_FATE_SUBS[i][0].show(false);
-                    HUD_SLOT_FATE_SUBS[i][1].show(false);
-                }
             } else {
                 HUD_SLOT_FRAMES[i].art(slot_frame_art(None));
                 HUD_SLOT_ICONS[i].show(false);
                 HUD_SLOT_QBARS[i].show(false);
                 HUD_SLOT_QLBLS[i].show(false);
-                HUD_SLOT_FATE_SUBS[i][0].show(false);
-                HUD_SLOT_FATE_SUBS[i][1].show(false);
             }
         }
         picked
@@ -1790,8 +1732,6 @@ fn render_hud(now: i32, me: House, is_spec: bool) {
             HUD_SLOT_ICONS[i].show(false);
             HUD_SLOT_QBARS[i].show(false);
             HUD_SLOT_QLBLS[i].show(false);
-            HUD_SLOT_FATE_SUBS[i][0].show(false);
-            HUD_SLOT_FATE_SUBS[i][1].show(false);
         }
         [0; MAX_ROUNDS]
     };
@@ -2004,6 +1944,17 @@ fn render_timers(now: i32, me: House, is_spec: bool, my_picked: [u8; MAX_ROUNDS]
         if next > now {
             let mut line = Line::<64>::new();
             line.text("天基打击  ");
+            append_mmss(&mut line, next - now);
+            push_row(line.as_str());
+        }
+    }
+
+    // 6. P31 Orbital Supply next crate drop countdown.
+    if has_picked(my_picked, id::P31_ORBITAL_SUPPLY) {
+        let next = VAR_SUPPLY_NEXT.get_house(me).unwrap_or(0) as i32;
+        if next > now {
+            let mut line = Line::<64>::new();
+            line.text("轨道补给  ");
             append_mmss(&mut line, next - now);
             push_row(line.as_str());
         }
@@ -2297,14 +2248,11 @@ fn render_target_inspector(now: i32, me: House, is_spec: bool) {
         }
         tag.text(" ◆");
         TGT_TIP_TAG.label(tag.as_str());
-        TGT_TIP_DESC1.label(def.desc_line1);
-        if def.id == id::P29_WHEEL_OF_FATE {
-            let subs = unpack_fate_sub(VAR_FATE_SUB.get_house(target_house).unwrap_or(0));
-            let line = format_fate_sub_line(subs);
-            TGT_TIP_DESC2.label(line.as_str());
-        } else {
-            TGT_TIP_DESC2.label(def.desc_line2);
-        }
+        let scale = econ_scale();
+        let d1 = format_desc_line1(def, scale);
+        let d2 = format_desc_line2(def, scale);
+        TGT_TIP_DESC1.label(d1.as_str());
+        TGT_TIP_DESC2.label(d2.as_str());
     } else {
         let planned_tier = unpack_plan_tier(plan, s);
         TGT_TIP_BG.art(tooltip_bg_art(planned_tier));
@@ -2312,10 +2260,10 @@ fn render_target_inspector(now: i32, me: House, is_spec: bool) {
         let mut t = Line::<64>::new();
         append_intel_owner(&mut t, disp_num, is_human, ccode, rel_flags);
         if s >= BASE_ROUNDS {
-            t.text(" · 额外槽位");
+            t.text(" · 扩展槽位 ").num((s + 1) as i64);
             TGT_TIP_TITLE.label(t.as_str());
-            TGT_TIP_TAG.label("◆ 未解锁 ◆");
-            TGT_TIP_DESC1.label("需选择【再接再厉】解锁此槽");
+            TGT_TIP_TAG.label("◆ 扩展槽位 ◆");
+            TGT_TIP_DESC1.label("用于承载【命运之轮】额外强化等");
             TGT_TIP_DESC2.label("激活后悬停此处即可查看强化详情");
         } else {
             t.text(" · 第 ").num((s + 1) as i64).text(" 轮");
@@ -2430,33 +2378,39 @@ fn render_tooltip(now: i32, me: House, is_spec: bool, plan: i64, my_picked: [u8;
                         tag.text(" · 待触发");
                     }
                 }
+                id::P31_ORBITAL_SUPPLY => {
+                    let next = VAR_SUPPLY_NEXT.get_house(me).unwrap_or(0) as i32;
+                    if next > now {
+                        tag.text(" · 下次 ");
+                        append_mmss(&mut tag, next - now);
+                    }
+                }
                 _ => {}
             }
             tag.text(" ◆");
             TOOLTIP_TAG.label(tag.as_str());
-            TOOLTIP_DESC1.label(def.desc_line1);
-            if def.id == id::P29_WHEEL_OF_FATE {
-                let subs = unpack_fate_sub(VAR_FATE_SUB.get_house(me).unwrap_or(0));
-                let line = format_fate_sub_line(subs);
-                TOOLTIP_DESC2.label(line.as_str());
-            } else {
-                TOOLTIP_DESC2.label(def.desc_line2);
-            }
+            let scale = econ_scale();
+            let d1 = format_desc_line1(def, scale);
+            let d2 = format_desc_line2(def, scale);
+            TOOLTIP_DESC1.label(d1.as_str());
+            TOOLTIP_DESC2.label(d2.as_str());
         } else {
             let planned_tier = unpack_plan_tier(plan, i);
             TOOLTIP_BG.art(tooltip_bg_art(planned_tier));
 
             let offer_round = VAR_OFFER_ROUND.get_house(me).unwrap_or(0) as usize;
             if i >= BASE_ROUNDS {
-                TOOLTIP_TITLE.label("额外槽位 · 黄金海克斯");
+                let mut title = Line::<64>::new();
+                title.text("扩展槽位 · 第 ").num((i + 1) as i64).text(" 槽");
+                TOOLTIP_TITLE.label(title.as_str());
                 if offer_round == i + 1 {
-                    TOOLTIP_TAG.label("◆ 额外奖励可选 ◆");
+                    TOOLTIP_TAG.label("◆ 当前可选 ◆");
                     TOOLTIP_DESC1.label("按 F6 或点击顶部金色横幅");
-                    TOOLTIP_DESC2.label("立即打开额外黄金海克斯三选一");
+                    TOOLTIP_DESC2.label("立即打开海克斯三选一界面");
                 } else {
-                    TOOLTIP_TAG.label("◆ 特殊槽位 ◆");
-                    TOOLTIP_DESC1.label("选择棱彩海克斯【再接再厉】");
-                    TOOLTIP_DESC2.label("即可解锁第 4 枚额外黄金强化");
+                    TOOLTIP_TAG.label("◆ 扩展槽位 ◆");
+                    TOOLTIP_DESC1.label("用于【命运之轮】额外强化或测试注入");
+                    TOOLTIP_DESC2.label("激活后悬停此图标即可查看详情");
                 }
             } else {
                 let mut title = Line::<64>::new();
@@ -2498,7 +2452,7 @@ fn render_tooltip(now: i32, me: House, is_spec: bool, plan: i64, my_picked: [u8;
             return;
         }
         let row = &INTEL_ROWS[r];
-        let picked = unpack_picked(i64::from(row.picked_packed.load(Relaxed)));
+        let picked = unpack_picked(row.picked_packed.load(Relaxed) as i64);
         let aug_id = picked[s];
         let disp_num = i64::from(row.display_num.load(Relaxed));
         let is_human = row.is_human.load(Relaxed);
@@ -2532,14 +2486,11 @@ fn render_tooltip(now: i32, me: House, is_spec: bool, plan: i64, my_picked: [u8;
             }
             tag.text(" ◆");
             TOOLTIP_TAG.label(tag.as_str());
-            TOOLTIP_DESC1.label(def.desc_line1);
-            if def.id == id::P29_WHEEL_OF_FATE {
-                let subs = unpack_fate_sub(i64::from(row.fate_sub.load(Relaxed)));
-                let line = format_fate_sub_line(subs);
-                TOOLTIP_DESC2.label(line.as_str());
-            } else {
-                TOOLTIP_DESC2.label(def.desc_line2);
-            }
+            let scale = econ_scale();
+            let d1 = format_desc_line1(def, scale);
+            let d2 = format_desc_line2(def, scale);
+            TOOLTIP_DESC1.label(d1.as_str());
+            TOOLTIP_DESC2.label(d2.as_str());
         } else {
             let planned_tier = unpack_plan_tier(plan, s);
             TOOLTIP_BG.art(tooltip_bg_art(planned_tier));
@@ -2547,10 +2498,10 @@ fn render_tooltip(now: i32, me: House, is_spec: bool, plan: i64, my_picked: [u8;
             let mut title = Line::<64>::new();
             append_intel_owner(&mut title, disp_num, is_human, ccode, rel_flags);
             if s >= BASE_ROUNDS {
-                title.text(" · 额外槽位");
+                title.text(" · 扩展槽位 ").num((s + 1) as i64);
                 TOOLTIP_TITLE.label(title.as_str());
-                TOOLTIP_TAG.label("◆ 未解锁 ◆");
-                TOOLTIP_DESC1.label("需选择【再接再厉】解锁此槽");
+                TOOLTIP_TAG.label("◆ 扩展槽位 ◆");
+                TOOLTIP_DESC1.label("用于承载【命运之轮】额外强化等");
                 TOOLTIP_DESC2.label("激活后悬停此处即可查看强化详情");
             } else {
                 title.text(" · 第 ").num((s + 1) as i64).text(" 轮");
@@ -2856,15 +2807,13 @@ fn refresh_intel_rows(me: House, is_spec: bool) {
 
         let picked = unpack_picked(entry.packed);
         let qprog = VAR_QUEST_PROG.get_house(h).unwrap_or(0);
-        let fsub = VAR_FATE_SUB.get_house(h).unwrap_or(0) as u32;
         let row = &INTEL_ROWS[row_idx];
         row.display_num.store(disp_num, Relaxed);
         row.is_human.store(entry.is_human, Relaxed);
         row.country_code.store(entry.country_code, Relaxed);
         row.rel_flags.store(rel_flags, Relaxed);
-        row.picked_packed.store(entry.packed as u32, Relaxed);
+        row.picked_packed.store(entry.packed as u64, Relaxed);
         row.quest_prog.store(qprog, Relaxed);
-        row.fate_sub.store(fsub, Relaxed);
         row.visible.store(true, Relaxed);
 
         let mut lbl = Line::<40>::new();
@@ -3055,20 +3004,14 @@ fn render_debug_picker(me: House, is_spec: bool) {
     DBG_TAB_SILVER.button(true, true);
     DBG_TAB_GOLD.label(if sel_tier == Tier::Gold { "▶黄金(28)" } else { "黄金 (28)" });
     DBG_TAB_GOLD.button(true, true);
-    DBG_TAB_PRISM.label(if sel_tier == Tier::Prismatic { "▶棱彩(29)" } else { "棱彩 (29)" });
+    DBG_TAB_PRISM.label(if sel_tier == Tier::Prismatic { "▶棱彩(30)" } else { "棱彩 (30)" });
     DBG_TAB_PRISM.button(true, true);
     DBG_TARGET_BTN.label(tgt_lbl.as_str());
     DBG_TARGET_BTN.button(true, tcount > 1);
     DBG_DRAFT_BTN.button(true, true);
     DBG_CLOSE_BTN.button(true, true);
 
-    let mut owned_mask = mask_from_picked(VAR_PICKED.get_house(target_house).unwrap_or(0));
-    let fsubs = unpack_fate_sub(VAR_FATE_SUB.get_house(target_house).unwrap_or(0));
-    for &sid in &fsubs {
-        if sid != 0 {
-            owned_mask = owned_mask.with(sid);
-        }
-    }
+    let owned_mask = mask_from_picked(VAR_PICKED.get_house(target_house).unwrap_or(0));
 
     let mut tier_total = 0usize;
     for def in &AUGMENTS {
@@ -3148,13 +3091,16 @@ fn render_debug_picker(me: House, is_spec: bool) {
         None
     };
     if let Some(def) = hovered_def {
+        let scale = econ_scale();
+        let line1 = format_desc_line1(def, scale);
+        let line2 = format_desc_line2(def, scale);
         let mut d1 = Line::<128>::new();
         d1.text("【")
             .text(def.name)
             .text("】 ")
-            .text(def.desc_line1);
+            .text(line1.as_str());
         DBG_DESC1.label(d1.as_str());
-        DBG_DESC2.label(def.desc_line2);
+        DBG_DESC2.label(line2.as_str());
     } else {
         DBG_DESC1.label("点击任意海克斯立即生效 · 点「立即三选一」按当前品质直接弹出三选一");
         DBG_DESC2.label("点击「目标」可切换为电脑 AI 注入海克斯 · 多人联机自动禁用");
@@ -3400,7 +3346,35 @@ fn on_notify(e: &ClientEventRecord) {
             PENDING_LOCK_ROUND.store(0, Relaxed);
         }
         let _ = Local::play_speech("EVA_UnitReady");
-        if let Some(def) = by_id(data[1]) {
+        if data[1] == id::P29_WHEEL_OF_FATE && data.len() >= 5 {
+            let sub0 = by_id(data[3]);
+            let sub1 = by_id(data[4]);
+            let mut msg_line = Line::<160>::new();
+            match mode {
+                2 => {
+                    msg_line.text("【测试】命运之轮激活：");
+                }
+                3 => {
+                    msg_line.text("【测试】已为电脑 AI 触发命运之轮：");
+                }
+                _ => {
+                    msg_line.text("命运之轮随机激活：");
+                }
+            }
+            if let Some(d0) = sub0 {
+                msg_line.text("【").text(d0.name).text("】");
+            }
+            if let Some(d1) = sub1 {
+                if sub0.is_some() {
+                    msg_line.text(" + ");
+                }
+                msg_line.text("【").text(d1.name).text("】");
+            }
+            if sub0.is_none() && sub1.is_none() {
+                msg_line.text("卡池耗尽补贴 $4000");
+            }
+            let _ = Local::show_message(msg_line.as_str(), 0);
+        } else if let Some(def) = by_id(data[1]) {
             let mut msg_line = Line::<128>::new();
             match mode {
                 2 => {
@@ -3535,6 +3509,20 @@ fn on_notify(e: &ClientEventRecord) {
                     .num(count)
                     .text(" 辆主战坦克！");
             }
+            id::P31_ORBITAL_SUPPLY => match count {
+                1 => {
+                    msg_line.text("轨道补给：升级箱抵达！前线最多 3 个战斗单位直接升 1 级！");
+                }
+                2 => {
+                    msg_line.text("轨道补给：强化箱抵达！前线最多 6 个战斗单位满血并永久攻防 +25%！");
+                }
+                _ => {
+                    msg_line
+                        .text("轨道补给：原版金钱箱抵达，获得 +$")
+                        .num(i64::from(cx))
+                        .text("！");
+                }
+            },
             _ => return,
         }
         let _ = Local::show_message(msg_line.as_str(), 0);

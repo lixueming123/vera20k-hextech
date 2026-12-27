@@ -7,17 +7,19 @@ pub mod augments;
 pub use augments::{AUGMENTS, AugmentDef, Faction, Tier, by_id, excl, id, tier_name};
 
 /// Number of scheduled augment draft rounds per match.
-pub const BASE_ROUNDS: usize = 3;
+pub const BASE_ROUNDS: usize = 4;
 
-/// Maximum augment slots a house can hold (3 scheduled rounds + 1 bonus from `P15_ENCORE_DRAFT`).
-pub const MAX_ROUNDS: usize = 4;
+/// Maximum augment slots a house can hold (4 scheduled rounds + 2 extra slots for
+/// `P29_WHEEL_OF_FATE` dual rolls or single-player debug injection).
+pub const MAX_ROUNDS: usize = 6;
 
 /// Logic frames at which each scheduled draft round fires (15 frames = 1 game second;
 /// 60 frames = 1 real second at 60 TPS fast speed):
-/// - Round 1: 0:20 (300 frames / ~5s @ 60 TPS) — right after MCV deploys
-/// - Round 2: 4:00 (3600 frames / 60s @ 60 TPS) — right around War Factory completion
-/// - Round 3: 10:00 (9000 frames / 150s @ 60 TPS) — right around Battle Lab + Industrial Plant completion
-pub const ROUND_FRAMES: [i32; BASE_ROUNDS] = [300, 3600, 9000];
+/// - Round 1:  0:20 (  300 frames /   ~5s @ 60 TPS) — right after MCV deploys
+/// - Round 2:  4:00 ( 3600 frames /   60s @ 60 TPS) — right around War Factory completion
+/// - Round 3: 10:00 ( 9000 frames /  150s @ 60 TPS) — right around Battle Lab + Industrial Plant completion
+/// - Round 4: 16:00 (14400 frames /  240s @ 60 TPS) — late-game decisive showdown
+pub const ROUND_FRAMES: [i32; BASE_ROUNDS] = [300, 3600, 9000, 14400];
 
 /// Selection window per round in logic frames.
 /// 1800 frames = ~30s at fast GameSpeed=1 (~60 fps) or 120s at classic 15 fps.
@@ -44,9 +46,9 @@ pub const MAX_INTEL_ROWS: usize = 8;
 
 /// Client -> Sim message opcodes (kept to 3 bytes).
 pub mod msg {
-    /// `[OP_PICK, round (1..=4), slot (0..=2)]`
+    /// `[OP_PICK, round (1..=6), slot (0..=2)]`
     pub const OP_PICK: u8 = 1;
-    /// `[OP_REROLL, round (1..=4), slot (0..=2)]` — rerolls a single card slot (LoL style).
+    /// `[OP_REROLL, round (1..=6), slot (0..=2)]` — rerolls a single card slot (LoL style).
     pub const OP_REROLL: u8 = 2;
     /// `[OP_DEBUG_GRANT, target_house_index, aug_id]` — single-player test grant (ignored in MP).
     pub const OP_DEBUG_GRANT: u8 = 10;
@@ -99,7 +101,7 @@ pub const fn augment_icon_kind(aug_id: u8) -> IconKind {
         | id::S19_OIL_TYCOON
         | id::S22_WAR_LOAN
         | id::S25_SLAVE_CONTRACT
-        | id::P28_PLUNDER_PROTOCOL => IconKind::Econ,
+        | id::P28_COMPOUND_VAULT => IconKind::Econ,
         id::S02_RAPID_ENGINEERING
         | id::S13_OVERLOAD_GRID
         | id::S16_BULK_ORDER
@@ -134,7 +136,8 @@ pub const fn augment_icon_kind(aug_id: u8) -> IconKind {
         | id::G21_IFV_ARMOR
         | id::G23_MOBILE_ASSAULT
         | id::P05_CHRONO_VANGUARD
-        | id::P18_MICRO_DODGE => IconKind::Tactics,
+        | id::P18_MICRO_DODGE
+        | id::P30_FORCE_REQUISITION => IconKind::Tactics,
         id::S07_LONG_BARRELS
         | id::G01_BLOOD_BOUNTY
         | id::G07_OVERCLOCK_LOADER
@@ -149,15 +152,15 @@ pub const fn augment_icon_kind(aug_id: u8) -> IconKind {
         | id::G12_ARMOR_PIERCER
         | id::G25_SHARPSHOOTER
         | id::P13_THE_COLLECTOR => IconKind::Crit,
-        id::S10_DICE_MANIAC
-        | id::G17_ALCHEMY_TRANSMUTE
-        | id::P15_ENCORE_DRAFT
-        | id::P29_WHEEL_OF_FATE => IconKind::Dice,
+        id::S10_DICE_MANIAC | id::G17_ALCHEMY_TRANSMUTE | id::P29_WHEEL_OF_FATE => IconKind::Dice,
         id::G09_AIR_SUPREMACY => IconKind::Air,
         id::P09_PSYCHIC_OVERCLOCK | id::G14_COUNTER_PROTOCOL | id::G22_BONE_FORGE => {
             IconKind::Psychic
         }
-        id::P04_ORBITAL_STRIKE | id::P11_PRISM_MATRIX | id::P19_CHAIN_LIGHTNING => IconKind::Prism,
+        id::P04_ORBITAL_STRIKE
+        | id::P11_PRISM_MATRIX
+        | id::P19_CHAIN_LIGHTNING
+        | id::P31_ORBITAL_SUPPLY => IconKind::Prism,
         id::G19_NAVAL_SUPREMACY => IconKind::Naval,
         id::S17_QUEST_TYCOON
         | id::G18_QUEST_SLAYER
@@ -254,13 +257,13 @@ pub const fn augment_micro_icon(aug_id: u8) -> &'static str {
 
 /// Declared variable names (`vera.vars`).
 pub mod var {
-    /// Global Public: packed 3-round tier plan: `t0 | (t1 << 4) | (t2 << 8)`.
+    /// Global Public: packed 4-round tier plan: `t0 | (t1 << 4) | (t2 << 8) | (t3 << 12)`.
     pub const TIER_PLAN: &str = "HexTierPlan";
-    /// Global Public: current scheduled round started (0..=3).
+    /// Global Public: current scheduled round started (0..=4).
     pub const ROUND: &str = "HexRound";
-    /// House Public: picked augments packed: `p0 | (p1 << 8) | (p2 << 16) | (p3 << 24)`.
+    /// House Public: up to 6 picked augments packed into 48 bits (`p0 | .. | (p5 << 40)`).
     pub const PICKED: &str = "HexPicked";
-    /// House Private: pending offer round (0 = none, 1..=4 = active).
+    /// House Private: pending offer round (0 = none, 1..=6 = active).
     pub const OFFER_ROUND: &str = "HexOfferRound";
     /// House Private: packed 3 offered augment IDs: `c0 | (c1 << 8) | (c2 << 16) | (tier << 24)`.
     pub const OFFER_CARDS: &str = "HexOfferCards";
@@ -280,10 +283,12 @@ pub mod var {
     pub const QUEST_PROG: &str = "HexQuestProg";
     /// House Public: 1 while `G16_LAST_STAND` comeback buff is active.
     pub const LAST_STAND_ON: &str = "HexLastStand";
-    /// House Public: packed `P29_WHEEL_OF_FATE` two rolled sub-augment IDs: `sub0 | (sub1 << 8)`.
-    pub const FATE_SUB: &str = "HexFateSub";
     /// Global Public: total active `ShowTimer=yes` native superweapon timer lines across all houses.
     pub const NATIVE_SW_TIMERS: &str = "HexNativeSw";
+    /// Global Public: damped starting-credits economic scale in percent (`60..=250`, `100` @ $10,000).
+    pub const ECON_SCALE: &str = "HexEconScale";
+    /// House Private: target logic frame for next `P31_ORBITAL_SUPPLY` drop (`0` = inactive).
+    pub const SUPPLY_NEXT: &str = "HexSupNext";
     /// Object Private: 0 = unused; > 0 = expiry frame of P03 Second Wind's unkillable window.
     pub const SECOND_WIND_USED: &str = "HexSWUsed";
     /// Object Private: 1 for free bonus/summoned units (never refunded by S08 Field Salvage).
@@ -296,37 +301,42 @@ pub mod var {
     pub const EMP_CD: &str = "HexEmpCd";
 }
 
-/// Packs 3 scheduled round tiers (each 1..=3) into one `i64`.
+/// Packs 4 scheduled round tiers (each 1..=3) into one `i64`.
 pub const fn pack_tier_plan(tiers: [Tier; BASE_ROUNDS]) -> i64 {
-    (tiers[0] as i64) | ((tiers[1] as i64) << 4) | ((tiers[2] as i64) << 8)
+    (tiers[0] as i64)
+        | ((tiers[1] as i64) << 4)
+        | ((tiers[2] as i64) << 8)
+        | ((tiers[3] as i64) << 12)
 }
 
-/// Unpacks round `round_idx` (0..3) tier from `HexTierPlan`; slot 3 is the bonus Gold round.
+/// Unpacks round `round_idx` (0..4) tier from `HexTierPlan`; slots 4..6 are extra slots (`None`).
 pub const fn unpack_plan_tier(packed: i64, round_idx: usize) -> Option<Tier> {
-    if round_idx == 3 {
-        return Some(Tier::Gold);
-    }
     if round_idx >= BASE_ROUNDS {
         return None;
     }
     Tier::from_u8(((packed >> (round_idx * 4)) & 0xF) as u8)
 }
 
-/// Packs up to 4 picked augment IDs (`0` for empty) into one `i64`.
+/// Packs up to 6 picked augment IDs (`0` for empty) into 48 bits of one `i64`.
 pub const fn pack_picked(picked: [u8; MAX_ROUNDS]) -> i64 {
     (picked[0] as i64)
         | ((picked[1] as i64) << 8)
         | ((picked[2] as i64) << 16)
         | ((picked[3] as i64) << 24)
+        | ((picked[4] as i64) << 32)
+        | ((picked[5] as i64) << 40)
 }
 
-/// Unpacks 4 picked augment IDs from `HexPicked`.
+/// Unpacks 6 picked augment IDs from `HexPicked`.
 pub const fn unpack_picked(packed: i64) -> [u8; MAX_ROUNDS] {
+    let raw = packed as u64;
     [
-        (packed & 0xFF) as u8,
-        ((packed >> 8) & 0xFF) as u8,
-        ((packed >> 16) & 0xFF) as u8,
-        ((packed >> 24) & 0xFF) as u8,
+        (raw & 0xFF) as u8,
+        ((raw >> 8) & 0xFF) as u8,
+        ((raw >> 16) & 0xFF) as u8,
+        ((raw >> 24) & 0xFF) as u8,
+        ((raw >> 32) & 0xFF) as u8,
+        ((raw >> 40) & 0xFF) as u8,
     ]
 }
 
@@ -361,16 +371,6 @@ pub const fn unpack_offer(packed: i64) -> ([u8; 3], Option<Tier>) {
     ];
     let tier = Tier::from_u8(((packed >> 24) & 0xFF) as u8);
     (cards, tier)
-}
-
-/// Packs `P29_WHEEL_OF_FATE` two sub-augment IDs into an `i64`.
-pub const fn pack_fate_sub(sub0: u8, sub1: u8) -> i64 {
-    (sub0 as i64) | ((sub1 as i64) << 8)
-}
-
-/// Unpacks `[sub0, sub1]` from `HexFateSub`.
-pub const fn unpack_fate_sub(packed: i64) -> [u8; 2] {
-    [(packed & 0xFF) as u8, ((packed >> 8) & 0xFF) as u8]
 }
 
 /// Packs `S17` and `G18` quest progress + completion bits into one `i64` (legacy v1.0 helper).
@@ -474,7 +474,13 @@ impl AugmentMask {
 
     pub const fn from_picked(packed: i64) -> Self {
         let p = unpack_picked(packed);
-        Self::EMPTY.with(p[0]).with(p[1]).with(p[2]).with(p[3])
+        Self::EMPTY
+            .with(p[0])
+            .with(p[1])
+            .with(p[2])
+            .with(p[3])
+            .with(p[4])
+            .with(p[5])
     }
 }
 
@@ -550,13 +556,134 @@ impl<const N: usize> Default for Line<N> {
     }
 }
 
+/// Computes the damped starting-credits economy scale percentage (`60..=250`,
+/// where `100` = `1.00×` at standard `$10,000` starting credits):
+/// - `<= $5,000`  -> `60%`  (`0.60×`)
+/// - `$10,000`    -> `100%` (`1.00×`)
+/// - `$20,000`    -> `150%` (`1.50×`)
+/// - `$30,000`    -> `200%` (`2.00×`)
+/// - `>= $50,000` -> `250%` (`2.50×`, capped)
+pub const fn econ_scale_for_credits(start_credits: i32) -> i32 {
+    if start_credits <= 5_000 {
+        60
+    } else if start_credits <= 10_000 {
+        60 + ((start_credits - 5_000) * 40) / 5_000
+    } else if start_credits <= 30_000 {
+        100 + ((start_credits - 10_000) * 100) / 20_000
+    } else if start_credits <= 50_000 {
+        200 + ((start_credits - 30_000) * 50) / 20_000
+    } else {
+        250
+    }
+}
+
+/// Scales a `$10,000`-baseline fixed cash amount by `scale_pct` (`60..=250`),
+/// rounding cleanly to the nearest `$10` for readable UI & crisp payouts.
+pub const fn scale_cash(base: i32, scale_pct: i32) -> i32 {
+    let pct = if scale_pct < 60 {
+        60
+    } else if scale_pct > 250 {
+        250
+    } else {
+        scale_pct
+    };
+    let scaled = ((base as i64) * (pct as i64) + 500) / 1000 * 10;
+    scaled as i32
+}
+
+/// Formats `def.desc_line1` with live scaled `$` amounts for the 12 fixed-cash augments.
+pub fn format_desc_line1(def: &AugmentDef, scale_pct: i32) -> Line<96> {
+    let mut line = Line::<96>::new();
+    match def.id {
+        id::S01_WAR_BONDS => {
+            line.text("立即获得 $")
+                .num(i64::from(scale_cash(2500, scale_pct)))
+                .text(" 资金");
+        }
+        id::S10_DICE_MANIAC => {
+            line.text("立即获得 $")
+                .num(i64::from(scale_cash(1000, scale_pct)))
+                .text(" 军费补助");
+        }
+        id::S22_WAR_LOAN => {
+            line.text("立即借入 $")
+                .num(i64::from(scale_cash(3500, scale_pct)))
+                .text(" 启动资金");
+        }
+        id::G29_BROTHERS_IN_ARMS => {
+            line.text("向存活盟友平分 $")
+                .num(i64::from(scale_cash(1500, scale_pct)))
+                .text(" 军费");
+        }
+        id::P08_ARMS_RACE => {
+            line.text("立即获得 $")
+                .num(i64::from(scale_cash(5000, scale_pct)))
+                .text(" + 建造速度 +60%");
+        }
+        _ => {
+            line.text(def.desc_line1);
+        }
+    }
+    line
+}
+
+/// Formats `def.desc_line2` with live scaled `$` amounts for the 12 fixed-cash augments.
+pub fn format_desc_line2(def: &AugmentDef, scale_pct: i32) -> Line<96> {
+    let mut line = Line::<96>::new();
+    match def.id {
+        id::S01_WAR_BONDS => {
+            line.text("每 60 秒额外补贴 $")
+                .num(i64::from(scale_cash(300, scale_pct)));
+        }
+        id::S05_RECON_COMMAND => {
+            line.text("空降 2 辆快速侦察载具+$")
+                .num(i64::from(scale_cash(800, scale_pct)));
+        }
+        id::S17_QUEST_TYCOON => {
+            line.text("奖励：建造速度+25%、每60秒+$")
+                .num(i64::from(scale_cash(450, scale_pct)));
+        }
+        id::S18_INFILTRATION_EXPERT => {
+            line.text("占领/渗透+$")
+                .num(i64::from(scale_cash(500, scale_pct)))
+                .text("，赠 1 名工程师");
+        }
+        id::S19_OIL_TYCOON => {
+            line.text("首次占领每座科技建筑立即 +$")
+                .num(i64::from(scale_cash(750, scale_pct)));
+        }
+        id::S22_WAR_LOAN => {
+            line.text("60秒后每45秒还款$")
+                .num(i64::from(scale_cash(500, scale_pct)))
+                .text("(共8期)");
+        }
+        id::G16_LAST_STAND => {
+            line.text("火力+35%、造速+35%、每30秒+$")
+                .num(i64::from(scale_cash(400, scale_pct)));
+        }
+        id::G24_SUPERWEAPON_OVERLOAD => {
+            line.text("发射超武 +$")
+                .num(i64::from(scale_cash(800, scale_pct)))
+                .text("，超武建筑护甲 +40%");
+        }
+        id::P13_THE_COLLECTOR => {
+            line.text("直接处决 <15% 血敌军并赏 $")
+                .num(i64::from(scale_cash(150, scale_pct)));
+        }
+        _ => {
+            line.text(def.desc_line2);
+        }
+    }
+    line
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn catalog_ids_and_lookup_are_unique() {
-        assert_eq!(AUGMENTS.len(), 82);
+        assert_eq!(AUGMENTS.len(), 83);
         let mut silver = 0;
         let mut gold = 0;
         let mut prism = 0;
@@ -580,10 +707,35 @@ mod tests {
                 Tier::Prismatic => prism += 1,
             }
         }
-        assert_eq!((silver, gold, prism), (25, 28, 29));
+        assert_eq!((silver, gold, prism), (25, 28, 30));
         assert!(by_id(0).is_none());
         assert!(by_id(11).is_none()); // retired G03
-        assert!(by_id(84).is_none());
+        assert!(by_id(38).is_none()); // retired P15 Encore Draft
+        assert!(by_id(86).is_none());
+    }
+
+    #[test]
+    fn econ_scale_curve_and_dynamic_desc_formatting() {
+        assert_eq!(econ_scale_for_credits(3_000), 60);
+        assert_eq!(econ_scale_for_credits(5_000), 60);
+        assert_eq!(econ_scale_for_credits(10_000), 100);
+        assert_eq!(econ_scale_for_credits(20_000), 150);
+        assert_eq!(econ_scale_for_credits(30_000), 200);
+        assert_eq!(econ_scale_for_credits(50_000), 250);
+        assert_eq!(econ_scale_for_credits(99_999), 250);
+
+        assert_eq!(scale_cash(2500, 60), 1500);
+        assert_eq!(scale_cash(2500, 100), 2500);
+        assert_eq!(scale_cash(2500, 200), 5000);
+        assert_eq!(scale_cash(3500, 200), 7000);
+        assert_eq!(scale_cash(500, 200), 1000);
+
+        let s01 = by_id(id::S01_WAR_BONDS).unwrap();
+        assert_eq!(format_desc_line1(s01, 200).as_str(), "立即获得 $5000 资金");
+        assert_eq!(format_desc_line2(s01, 60).as_str(), "每 60 秒额外补贴 $180");
+        let s22 = by_id(id::S22_WAR_LOAN).unwrap();
+        assert_eq!(format_desc_line1(s22, 60).as_str(), "立即借入 $2100 启动资金");
+        assert_eq!(format_desc_line2(s22, 200).as_str(), "60秒后每45秒还款$1000(共8期)");
     }
 
     #[test]
@@ -642,12 +794,22 @@ mod tests {
     }
 
     #[test]
-    fn pack_unpack_roundtrips_for_4_slots_quests_and_bitset_mask() {
+    fn pack_unpack_roundtrips_for_6_slots_4_rounds_quests_and_bitset_mask() {
+        let plan = pack_tier_plan([Tier::Silver, Tier::Gold, Tier::Prismatic, Tier::Prismatic]);
+        assert_eq!(unpack_plan_tier(plan, 0), Some(Tier::Silver));
+        assert_eq!(unpack_plan_tier(plan, 1), Some(Tier::Gold));
+        assert_eq!(unpack_plan_tier(plan, 2), Some(Tier::Prismatic));
+        assert_eq!(unpack_plan_tier(plan, 3), Some(Tier::Prismatic));
+        assert_eq!(unpack_plan_tier(plan, 4), None);
+        assert_eq!(unpack_plan_tier(plan, 5), None);
+
         let picked = [
             id::S17_QUEST_TYCOON,
             id::G18_QUEST_SLAYER,
-            id::P15_ENCORE_DRAFT,
+            id::P14_SECRET_PROTOCOL,
             id::P29_WHEEL_OF_FATE,
+            id::S18_INFILTRATION_EXPERT,
+            id::P24_CHAIN_DETONATION,
         ];
         let packed = pack_picked(picked);
         assert_eq!(unpack_picked(packed), picked);
@@ -658,7 +820,10 @@ mod tests {
         assert!(!mask.has(id::S01_WAR_BONDS));
         let high = mask.with(id::P29_WHEEL_OF_FATE);
         assert!(high.has(id::P29_WHEEL_OF_FATE));
-        assert_eq!(high.0[1], 1u64 << (id::P29_WHEEL_OF_FATE - 64));
+        assert_eq!(
+            high.0[1],
+            (1u64 << (id::P29_WHEEL_OF_FATE - 64)) | (1u64 << (id::P24_CHAIN_DETONATION - 64))
+        );
 
         let qp = pack_quest_prog_full(145, false, G18_QUEST_TARGET, true, 5, 7, false, 8, true);
         assert_eq!(unpack_quest_prog(qp), (145, false, G18_QUEST_TARGET, true));
@@ -669,9 +834,6 @@ mod tests {
         assert_eq!(quest_status(id::G27_QUEST_DEMOLITION, qp), Some((7, G27_QUEST_TARGET, false)));
         assert_eq!(quest_status(id::P26_QUEST_LEGEND_LEGION, qp), Some((8, P26_QUEST_TARGET, true)));
         assert_eq!(quest_status(id::S01_WAR_BONDS, qp), None);
-
-        let fsub = pack_fate_sub(id::S18_INFILTRATION_EXPERT, id::P24_CHAIN_DETONATION);
-        assert_eq!(unpack_fate_sub(fsub), [id::S18_INFILTRATION_EXPERT, id::P24_CHAIN_DETONATION]);
 
         let rerolls = [3, 1, 0];
         assert_eq!(unpack_rerolls(pack_rerolls(rerolls)), rerolls);

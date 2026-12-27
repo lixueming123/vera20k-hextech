@@ -33,8 +33,9 @@ vera20k_sdk::vars! {
     pub static SECRET_UNTIL: HouseVar = ("HexSecUntil", Private, 0);
     pub static QUEST_PROG: HouseVar = ("HexQuestProg", Public, 0);
     pub static LAST_STAND_ON: HouseVar = ("HexLastStand", Public, 0);
-    pub static FATE_SUB: HouseVar = ("HexFateSub", Public, 0);
     pub static NATIVE_SW_TIMERS: GlobalVar = ("HexNativeSw", Public, 0);
+    pub static ECON_SCALE: GlobalVar = ("HexEconScale", Public, 100);
+    pub static SUPPLY_NEXT: HouseVar = ("HexSupNext", Private, 0);
     pub static SECOND_WIND_USED: ObjectVar = ("HexSWUsed", Private, 0);
     pub static FREE_UNIT: ObjectVar = ("HexFreeUnit", Private, 0);
     pub static BIRTH_DONE: ObjectVar = ("HexBirthDone", Private, 0);
@@ -49,6 +50,10 @@ vera20k_sdk::vars! {
     pub static LEECH_CD: ObjectVar = ("HexLeechCd", Private, 0);
     pub static G23_EXIT_CD: ObjectVar = ("HexG23Cd", Private, 0);
     pub static G26_PAID: ObjectVar = ("HexG26Paid", Private, 0);
+    pub static BORN_ELITE: ObjectVar = ("HexBornElite", Private, 0);
+    pub static P26_COUNTED: ObjectVar = ("HexP26Cnt", Private, 0);
+    pub static P30_CAPTURED: ObjectVar = ("HexP30Cap", Private, 0);
+    pub static P31_BUFFED: ObjectVar = ("HexP31Buf", Private, 0);
 }
 
 vera20k_sdk::notify_names! {
@@ -96,6 +101,7 @@ const DEC_FATAL_UNIT: i32 = 29;
 
 fn start() {
     state::init_houses();
+    state::init_econ_scale();
     init_superweapon_warheads();
     effects_b3::scan_map_tech_buildings();
     draft::roll_tier_plan();

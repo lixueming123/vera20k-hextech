@@ -212,7 +212,7 @@ fn p09_psychic_overclock_p10_iron_tide_p11_prism_matrix_faction_prismatics() {
 }
 
 #[test]
-fn p14_secret_protocol_and_p15_encore_draft() {
+fn p14_secret_protocol_and_round4_scheduled_draft() {
     let mut m = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, 308);
     m.grant_human(id::P14_SECRET_PROTOCOL);
     assert!(
@@ -230,18 +230,27 @@ fn p14_secret_protocol_and_p15_encore_draft() {
     );
     assert!(m.house_var(m.human_idx, "HexSecUntil") > 0, "P14 sets expiry timer");
 
-    // P15 Encore Draft: +$1200 + opens bonus Round 4 Gold offer!
-    let pre = m.credits(m.human);
-    m.grant_human(id::P15_ENCORE_DRAFT);
-    assert_eq!(m.credits(m.human), pre + 1200, "P15 immediate +$1200");
-    m.tick_n(18);
-    assert_eq!(
-        m.house_var(m.human_idx, "HexOfferRound"),
-        4,
-        "P15 opens bonus Round 4 offer"
-    );
-    let (_, tier_opt) = unpack_offer(m.house_var(m.human_idx, "HexOfferCards"));
-    assert_eq!(tier_opt, Some(Tier::Gold), "P15 Round 4 offer is Gold tier");
+    // Advance through all 4 scheduled draft rounds (0:20, 4:00, 10:00, 16:00).
+    for (idx, &target_frame) in hextech_data::ROUND_FRAMES.iter().enumerate() {
+        m.scene
+            .runtime
+            .simulation
+            .session_mut_for_test()
+            .set_binary_frame_for_test(target_frame as u32);
+        m.tick_n(20);
+        let round_num = (idx + 1) as i64;
+        assert_eq!(
+            m.global_var("HexRound"),
+            round_num,
+            "scheduled Round {round_num} opens at frame {target_frame}"
+        );
+        assert_eq!(
+            m.house_var(m.human_idx, "HexOfferRound"),
+            round_num,
+            "human receives scheduled Round {round_num} offer"
+        );
+        m.send_mod_msg(&[hextech_data::msg::OP_PICK, round_num as u8, 0]);
+    }
 }
 
 #[test]
@@ -672,25 +681,20 @@ fn min_round_round3_unlocks_p05_p08_p14() {
 }
 
 #[test]
-fn min_round_bonus_round4_inherits_actual_match_stage() {
-    use hextech_data::msg;
+fn six_augment_slots_persist_in_hex_picked() {
+    use hextech_data::unpack_picked;
     let mut m = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, 330);
-    m.scene
-        .runtime
-        .simulation
-        .session_mut_for_test()
-        .set_binary_frame_for_test(305);
-    m.tick_n(20); // triggers Round 1 -> STARTED_ROUND == 1
-    assert_eq!(m.global_var("HexRound"), 1);
-    m.send_mod_msg(&[msg::OP_PICK, 1, 0]);
-    m.grant_human(id::P15_ENCORE_DRAFT);
-    m.tick_n(20);
-    assert_eq!(m.house_var(m.human_idx, "HexOfferRound"), 4, "P15 opened Bonus Round 4");
-    let (cards, _) = unpack_offer(m.house_var(m.human_idx, "HexOfferCards"));
-    for c in cards {
-        assert!(
-            !ROUND2_PLUS_GOLD.contains(&c),
-            "Bonus Round 4 during Round 1 stage must NEVER offer Round 2+ Gold {c}"
-        );
+    let six = [
+        id::S01_WAR_BONDS,
+        id::S02_RAPID_ENGINEERING,
+        id::S06_BLITZ_MARCH,
+        id::G04_REACTIVE_ARMOR,
+        id::G07_OVERCLOCK_LOADER,
+        id::P12_KILL_FRENZY,
+    ];
+    for &aug in &six {
+        m.grant_human(aug);
     }
+    let picked = unpack_picked(m.house_var(m.human_idx, "HexPicked"));
+    assert_eq!(picked, six, "all 6 augment slots must be stored intact in HexPicked");
 }

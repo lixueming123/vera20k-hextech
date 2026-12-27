@@ -1,56 +1,60 @@
-//! Augment draft scheduler v2.0: tier plan roll, weighted 3-card offers,
+//! Augment draft scheduler v2.0: 4-round tier plan roll, weighted 3-card offers,
 //! conditional eligibility (`S19`/`G19`/`G24`/`G29`), bitwise pairwise mutual exclusion
-//! (`excl_mask`), `G17` Alchemy Transmute, `P29` Wheel of Fate (2 random any-tier sub-augments),
-//! dynamic AI weights (`S20`/`G14`/`G16`/`G24`), per-card independent rerolls, bonus 4th-round
-//! encore, and timeout fallback.
+//! (`excl_mask`), `G17` Alchemy Transmute, `P29` Wheel of Fate (2 random any-tier augments
+//! placed directly into independent slots), dynamic AI weights (`S20`/`G14`/`G16`/`G24`),
+//! per-card independent rerolls, and timeout fallback.
 
 use core::sync::atomic::Ordering::Relaxed;
 
 use hextech_data::{
     AUGMENTS, AugmentDef, AugmentMask, BASE_ROUNDS, DICE_MANIAC_BONUS_REROLLS,
     FREE_REROLLS_PER_SLOT, Faction, Line, MAX_ROUNDS, PICK_WINDOW_FRAMES, ROUND_FRAMES, Tier,
-    by_id, id, pack_fate_sub, pack_offer, pack_rerolls, pack_tier_plan, tier_name, unpack_offer,
-    unpack_rerolls,
+    by_id, id, pack_offer, pack_rerolls, pack_tier_plan, tier_name, unpack_offer, unpack_rerolls,
 };
 use vera20k_sdk::get;
 use vera20k_sdk::prelude::*;
 
 use crate::state::{self, HouseSlot, Side};
 use crate::{
-    FATE_SUB, HEX_OFFER, HEX_PICKED, HEX_REROLLED, OFFER_CARDS, OFFER_DEADLINE, OFFER_ROUND,
-    PICKED, REROLLS, ROUND, TIER_PLAN, effects, effects_b3,
+    HEX_OFFER, HEX_PICKED, HEX_REROLLED, OFFER_CARDS, OFFER_DEADLINE, OFFER_ROUND, PICKED,
+    REROLLS, ROUND, TIER_PLAN, effects, effects_b3,
 };
 
-/// Rolls the 3-round tier plan once at scenario start:
-/// - 25% Silver -> Gold -> Gold
-/// - 35% Silver -> Gold -> Prismatic
-/// - 20% Gold   -> Gold -> Prismatic
-/// - 10% Silver -> Prismatic -> Prismatic
-/// - 10% Prismatic -> Prismatic -> Prismatic
+/// Rolls the 4-round tier plan once at scenario start:
+/// - 20% Silver -> Gold -> Gold -> Gold
+/// - 30% Silver -> Gold -> Gold -> Prismatic
+/// - 20% Silver -> Gold -> Prismatic -> Prismatic
+/// - 15% Gold   -> Gold -> Prismatic -> Prismatic
+/// - 10% Silver -> Prismatic -> Prismatic -> Prismatic
+/// -  5% Prismatic -> Prismatic -> Prismatic -> Prismatic
 pub fn roll_tier_plan() {
     let r = random(0, 99);
-    let plan = if r < 25 {
-        [Tier::Silver, Tier::Gold, Tier::Gold]
-    } else if r < 60 {
-        [Tier::Silver, Tier::Gold, Tier::Prismatic]
-    } else if r < 80 {
-        [Tier::Gold, Tier::Gold, Tier::Prismatic]
-    } else if r < 90 {
-        [Tier::Silver, Tier::Prismatic, Tier::Prismatic]
+    let plan = if r < 20 {
+        [Tier::Silver, Tier::Gold, Tier::Gold, Tier::Gold]
+    } else if r < 50 {
+        [Tier::Silver, Tier::Gold, Tier::Gold, Tier::Prismatic]
+    } else if r < 70 {
+        [Tier::Silver, Tier::Gold, Tier::Prismatic, Tier::Prismatic]
+    } else if r < 85 {
+        [Tier::Gold, Tier::Gold, Tier::Prismatic, Tier::Prismatic]
+    } else if r < 95 {
+        [Tier::Silver, Tier::Prismatic, Tier::Prismatic, Tier::Prismatic]
     } else {
-        [Tier::Prismatic, Tier::Prismatic, Tier::Prismatic]
+        [Tier::Prismatic, Tier::Prismatic, Tier::Prismatic, Tier::Prismatic]
     };
     let packed = pack_tier_plan(plan);
     state::set_plan(packed);
     let _ = TIER_PLAN.set(packed);
 
     let mut line = Line::<160>::new();
-    line.text("【海克斯协议 v2.0】本局三轮品质：")
+    line.text("【海克斯协议 v2.0】本局四轮品质：")
         .text(tier_name(plan[0]))
         .text(" → ")
         .text(tier_name(plan[1]))
         .text(" → ")
-        .text(tier_name(plan[2]));
+        .text(tier_name(plan[2]))
+        .text(" → ")
+        .text(tier_name(plan[3]));
     log(line.as_str());
 }
 
@@ -112,33 +116,14 @@ pub fn tick_draft_staggered(now: i32) {
     }
 }
 
-/// Runs once per second (`frame % 15 == 0`) to trigger scheduled rounds and bonus encore drafts.
+/// Runs once per second (`frame % 15 == 0`) to trigger scheduled rounds (`1..=4`).
 pub fn tick_draft(now: i32) {
-    // 1. Check whether the next scheduled round (1..=3) should open.
     let started = state::STARTED_ROUND.load(Relaxed) as usize;
     if started < BASE_ROUNDS && now >= ROUND_FRAMES[started] {
         let next_round = (started + 1) as u8;
         state::STARTED_ROUND.store(u32::from(next_round), Relaxed);
         let _ = ROUND.set(i64::from(next_round));
         open_round(next_round, now);
-    }
-
-    // 2. Open bonus Round 4 (Gold) for any house that picked `P15_ENCORE_DRAFT`
-    // and currently has no open offer.
-    for slot in state::active_slots() {
-        let house = slot.house();
-        if get(house, Prop::IsDefeated) == Ok(1) {
-            continue;
-        }
-        if slot.encore_pending.load(Relaxed) != 0 && OFFER_ROUND.get(house).unwrap_or(0) <= 0 {
-            slot.encore_pending.store(0, Relaxed);
-            if slot.is_human() || budget_left() >= 220_000 {
-                open_offer_for_slot(slot, 4, Tier::Gold, now);
-            } else {
-                slot.pending_offer_tier.store(Tier::Gold as u32, Relaxed);
-                slot.pending_offer_round.store(4, Relaxed);
-            }
-        }
     }
 }
 
@@ -299,16 +284,27 @@ fn resolve_alchemy_transmute(slot: &HouseSlot, round_num: u8) -> (u8, bool) {
     ) {
         (rolled, true)
     } else {
-        // Pool exhausted fallback: $2500 compensation.
-        let _ = Action::add_money(slot.house(), 2500);
+        // Pool exhausted fallback compensation (scaled).
+        let _ = Action::add_money(slot.house(), state::scale_cash(2500));
         (id::G17_ALCHEMY_TRANSMUTE, false)
     }
 }
 
-/// Resolves `P29_WHEEL_OF_FATE` into 2 random augments of ANY tier (Silver / Gold / Prismatic),
-/// sequentially respecting `min_round`, faction, conditional eligibility, and pairwise `excl_mask`.
-fn resolve_wheel_of_fate(slot: &HouseSlot, round_num: u8) {
+/// Resolves `P29_WHEEL_OF_FATE` into 2 random augments of ANY tier (Silver / Gold / Prismatic)
+/// placed directly into independent slots (replacing `P29` itself, while keeping `P29` marked
+/// in `slot.mask()` so it can never be offered again).
+///
+/// When `prefer_extra_slot` is true (scheduled rounds 1..=4), `sub0` fills `primary_idx`
+/// and `sub1` prefers an extra slot (`BASE_ROUNDS..MAX_ROUNDS`, i.e., slots 5–6) so upcoming
+/// scheduled round previews stay cleanly aligned.
+fn apply_wheel_of_fate(
+    slot: &HouseSlot,
+    primary_idx: usize,
+    round_num: u8,
+    prefer_extra_slot: bool,
+) -> [u8; 2] {
     let house = slot.house();
+    slot.add_mask_bit(id::P29_WHEEL_OF_FATE);
     let for_ai = !slot.is_human();
     let ctx = DraftCtx::compute_all_tiers(round_num, slot, for_ai);
     let mut subs = [0u8; 2];
@@ -320,13 +316,34 @@ fn resolve_wheel_of_fate(slot: &HouseSlot, round_num: u8) {
             *sub = rolled;
             slot.add_mask_bit(rolled);
         } else {
-            let _ = Action::add_money(house, 2000);
+            let _ = Action::add_money(house, state::scale_cash(2000));
         }
     }
 
-    let packed_sub = pack_fate_sub(subs[0], subs[1]);
-    slot.p29_fate_sub.store(packed_sub as u32, Relaxed);
-    let _ = FATE_SUB.set(house, packed_sub);
+    let packed = if subs[0] == 0 && subs[1] == 0 {
+        slot.record_pick(primary_idx, id::P29_WHEEL_OF_FATE)
+    } else {
+        let first = if subs[0] != 0 { subs[0] } else { subs[1] };
+        let second = if subs[0] != 0 { subs[1] } else { 0 };
+        let mut p = slot.record_pick(primary_idx, first);
+        if second != 0 {
+            let existing = slot.picked();
+            let second_idx = if prefer_extra_slot {
+                (BASE_ROUNDS..MAX_ROUNDS)
+                    .find(|&i| existing[i] == 0)
+                    .or_else(|| existing.iter().position(|&id_val| id_val == 0))
+                    .unwrap_or(MAX_ROUNDS - 1)
+            } else {
+                existing
+                    .iter()
+                    .position(|&id_val| id_val == 0)
+                    .unwrap_or(MAX_ROUNDS - 1)
+            };
+            p = slot.record_pick(second_idx, second);
+        }
+        p
+    };
+    let _ = PICKED.set(house, packed);
 
     for &sub_id in &subs {
         if sub_id != 0 {
@@ -361,6 +378,7 @@ fn resolve_wheel_of_fate(slot: &HouseSlot, round_num: u8) {
         line.text("卡池耗尽补贴 $4000");
     }
     log(line.as_str());
+    subs
 }
 
 fn is_excluded_from_wheel_of_fate(aug_id: u8, round: u8) -> bool {
@@ -372,9 +390,8 @@ fn is_excluded_from_wheel_of_fate(aug_id: u8, round: u8) -> bool {
             | id::P26_QUEST_LEGEND_LEGION
             | id::S22_WAR_LOAN
             | id::G17_ALCHEMY_TRANSMUTE
-            | id::P15_ENCORE_DRAFT
             | id::P29_WHEEL_OF_FATE
-    ) || (round >= 3 && aug_id == id::S10_DICE_MANIAC)
+    ) || (round >= BASE_ROUNDS as u8 && aug_id == id::S10_DICE_MANIAC)
 }
 
 fn weighted_pick_any_tier(
@@ -463,16 +480,24 @@ fn commit_pick(house: House, round_num: u8, slot_idx: usize, auto_picked: bool) 
     } else {
         existing.iter().position(|&p| p == 0).unwrap_or(preferred)
     };
-    let packed = slot.record_pick(round_idx, aug_id);
-    let _ = PICKED.set(house, packed);
-    state::enable_lazy_trigger_for(aug_id);
-    effects::on_augment_picked(slot, aug_id);
-    if aug_id == id::P29_WHEEL_OF_FATE {
-        resolve_wheel_of_fate(slot, round_num);
-    }
+    let fate_subs = if aug_id == id::P29_WHEEL_OF_FATE {
+        apply_wheel_of_fate(slot, round_idx, round_num, true)
+    } else {
+        let packed = slot.record_pick(round_idx, aug_id);
+        let _ = PICKED.set(house, packed);
+        state::enable_lazy_trigger_for(aug_id);
+        effects::on_augment_picked(slot, aug_id);
+        [0, 0]
+    };
 
     if slot.is_human() {
-        let payload = [round_num, aug_id, u8::from(auto_picked)];
+        let payload = [
+            round_num,
+            aug_id,
+            u8::from(auto_picked),
+            fate_subs[0],
+            fate_subs[1],
+        ];
         let _ = HEX_PICKED.send(house, &payload);
     }
 
@@ -536,16 +561,24 @@ pub fn handle_debug_grant(sender: House, target_house_idx: u8, requested_id: u8)
         return;
     };
 
-    let packed = target.record_pick(slot_idx, aug_id);
-    let _ = PICKED.set(target_house, packed);
-    state::enable_lazy_trigger_for(aug_id);
-    effects::on_augment_picked(target, aug_id);
-    if aug_id == id::P29_WHEEL_OF_FATE {
-        resolve_wheel_of_fate(target, (slot_idx + 1) as u8);
-    }
+    let fate_subs = if aug_id == id::P29_WHEEL_OF_FATE {
+        apply_wheel_of_fate(target, slot_idx, (slot_idx + 1) as u8, false)
+    } else {
+        let packed = target.record_pick(slot_idx, aug_id);
+        let _ = PICKED.set(target_house, packed);
+        state::enable_lazy_trigger_for(aug_id);
+        effects::on_augment_picked(target, aug_id);
+        [0, 0]
+    };
 
     let mode_tag = if target_house == sender { 2 } else { 3 };
-    let payload = [(slot_idx + 1) as u8, aug_id, mode_tag];
+    let payload = [
+        (slot_idx + 1) as u8,
+        aug_id,
+        mode_tag,
+        fate_subs[0],
+        fate_subs[1],
+    ];
     let _ = HEX_PICKED.send(sender, &payload);
 
     let mut line = Line::<160>::new();
@@ -582,10 +615,8 @@ pub fn handle_debug_trigger_round(sender: House, tier_override: u8) {
     open_offer_for_slot(slot, round_num, tier, frame());
 }
 
-/// Resolves the effective scheduled round (`1..=3`) for `min_round` gating.
-/// Bonus Round 4 (from `P15_ENCORE_DRAFT`) inherits the actual match stage
-/// (`STARTED_ROUND`) so picking `P15` in Round 1/2 -> `G17` cannot smuggle
-/// Round 3 endgame Prismatics early.
+/// Resolves the effective scheduled round (`1..=4`) for `min_round` gating.
+/// Extra debug slots (> `BASE_ROUNDS`) inherit the actual match stage (`STARTED_ROUND`).
 fn effective_round(round_num: u8) -> u8 {
     let started = state::STARTED_ROUND.load(Relaxed) as u8;
     if round_num > BASE_ROUNDS as u8 {

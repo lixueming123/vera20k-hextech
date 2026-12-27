@@ -940,7 +940,6 @@ pub fn on_hit_damage(event: TakeDamageEvent) {
     if !has(att_mask, id::G20_TESLA_PARALYSIS)
         && !has(att_mask, id::P19_CHAIN_LIGHTNING)
         && !has(att_mask, id::P25_LIFE_LEECH)
-        && !has(att_mask, id::P28_PLUNDER_PROTOCOL)
     {
         return;
     }
@@ -1261,13 +1260,13 @@ pub fn tick_periodic_b2(now: i32) {
             tick_miner_unloads(slot, now);
         }
 
-        // S17: Completed Tycoon quest grants +$450 every 60 game sec (900 frames).
+        // S17: Completed Tycoon quest grants scaled subsidy every 60 game sec (900 frames).
         if has(mask, id::S17_QUEST_TYCOON)
             && slot.s17_done.load(Relaxed) != 0
             && now - slot.last_tycoon_subsidy.load(Relaxed) >= TYCOON_SUBSIDY_FRAMES
         {
             slot.last_tycoon_subsidy.store(now, Relaxed);
-            let _ = Action::add_money(house, 450);
+            let _ = Action::add_money(house, state::scale_cash(450));
         }
 
         // S13: Catch up newly finished power plants + poll surplus ROF every 60 frames
@@ -1280,13 +1279,13 @@ pub fn tick_periodic_b2(now: i32) {
             refresh_s13_power_bonus(slot, false);
         }
 
-        // G16: 30s subsidy while Last Stand is active.
+        // G16: 30s scaled subsidy while Last Stand is active.
         if has(mask, id::G16_LAST_STAND)
             && slot.g16_active.load(Relaxed) != 0
             && now - slot.g16_last_subsidy.load(Relaxed) >= LAST_STAND_SUBSIDY_FRAMES
         {
             slot.g16_last_subsidy.store(now, Relaxed);
-            let _ = Action::add_money(house, 400);
+            let _ = Action::add_money(house, state::scale_cash(400));
         }
 
         // P20: Iron Hive — spawn up to 2 war factories' free MBTs every 90 game sec (cap 8).
@@ -1504,7 +1503,13 @@ pub(crate) fn broadcast_quest_done(slot: &HouseSlot, aug_id: u8) {
     }
     line.num(i64::from(hidx + 1));
     if aug_id == id::S17_QUEST_TYCOON {
-        line.text(" 完成了【任务：资本家】！解锁建造速度 +25%、每 60 秒 +$450！");
+        line.text(" 完成了【任务：资本家】！解锁建造速度 +25%、每 60 秒 +$")
+            .num(i64::from(state::scale_cash(450)))
+            .text("！");
+    } else if aug_id == id::G27_QUEST_DEMOLITION {
+        line.text(" 完成了【任务：拆迁大队】！对建筑伤害 +35%、拆建筑赏金 25%！");
+    } else if aug_id == id::P26_QUEST_LEGEND_LEGION {
+        line.text(" 完成了【任务：传奇军团】！新造单位老兵(35%三星)，三星攻防 +20%！");
     } else {
         line.text(" 完成了【任务：百人斩】！全军火力 +25%、射速 +15% 并晋升 1 级！");
     }

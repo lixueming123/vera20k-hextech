@@ -5,8 +5,8 @@ Features:
 - Whole-card clickable 4-state LoL portrait cards (normal / hover / pressed / disabled)
   for Silver, Gold, and Prismatic tiers (translucent glass lower panel, ornate crown & filigree)
 - Per-card Hextech Dice reroll buttons (with drawn isometric Hextech die icon)
-- 12 distinct 2x-supersampled archetype emblems (card / HUD / Intel sizes)
-- Pointy-top hexagonal LoL Hextech rune slots (supporting up to 4 augment slots)
+- 15 distinct 2x-supersampled archetype emblems (card / HUD / Intel sizes)
+- Pointy-top hexagonal LoL Hextech rune slots (supporting up to 6 augment slots)
 - Outputs directly to both `VERA20k/Mods/Hextech/` and repo `mod/`
 """
 
@@ -747,10 +747,10 @@ def build_emblem(name: str, primary: tuple[int, int, int], secondary: tuple[int,
     return save_downsampled(canvas, name)
 
 
-# ------------------------------------------------------------ Compact 4-Slot HUD
+# ------------------------------------------------------------ Compact 6-Slot HUD
 
 def build_hud_panel() -> Image.Image:
-    W, H = 246, 126
+    W, H = 352, 126
     w, h = W * SS, H * SS
     pad = int(s(3))
     cut = s(10)
@@ -893,7 +893,7 @@ def build_intel_row_bg(
     alpha_top: int = 222,
     alpha_bot: int = 234,
 ) -> Image.Image:
-    W, H = 246, 36
+    W, H = 352, 36
     w, h = W * SS, H * SS
     pad = int(s(2))
     cut = s(6)
@@ -959,23 +959,26 @@ def build_preview(
         ("hex_slot_silver.png", "hex_mini_crit.png"),
         ("hex_slot_gold.png", "hex_mini_air.png"),
         ("hex_slot_prism.png", "hex_mini_psychic.png"),
-        ("hex_slot_gold.png", "hex_mini_dice.png"),
+        ("hex_slot_prism.png", "hex_mini_dice.png"),
+        ("hex_slot_gold.png", "hex_mini_ally.png"),
+        ("hex_slot_empty.png", None),
     ]):
-        sx = hud_x + 10 + i * (50 + 8)
+        sx = hud_x + 11 + i * (50 + 6)
         sy = hud_y + 34
         bg.alpha_composite(Image.open(DIST_DIR / slot_f).convert("RGBA"), (sx, sy))
-        bg.alpha_composite(Image.open(DIST_DIR / mini_f).convert("RGBA"), (sx + 8, sy + 8))
+        if mini_f:
+            bg.alpha_composite(Image.open(DIST_DIR / mini_f).convert("RGBA"), (sx + 8, sy + 8))
     bg.alpha_composite(Image.open(DIST_DIR / "hex_btn_hud.png").convert("RGBA"), (hud_x + 12, hud_y + 94))
 
     row_bg = Image.open(DIST_DIR / "hex_intel_row.png").convert("RGBA")
     for r, row_slots in enumerate([
-        [("hex_intel_slot_silver.png", "hex_micro_crit.png"), ("hex_intel_slot_gold.png", "hex_micro_air.png"), ("hex_intel_slot_prism.png", "hex_micro_psychic.png"), ("hex_intel_slot_gold.png", "hex_micro_dice.png")],
-        [("hex_intel_slot_silver.png", "hex_micro_econ.png"), ("hex_intel_slot_gold.png", "hex_micro_defense.png"), ("hex_intel_slot_prism.png", "hex_micro_prism.png"), ("hex_intel_slot_empty.png", None)],
+        [("hex_intel_slot_silver.png", "hex_micro_crit.png"), ("hex_intel_slot_gold.png", "hex_micro_air.png"), ("hex_intel_slot_prism.png", "hex_micro_psychic.png"), ("hex_intel_slot_prism.png", "hex_micro_dice.png"), ("hex_intel_slot_gold.png", "hex_micro_ally.png"), ("hex_intel_slot_empty.png", None)],
+        [("hex_intel_slot_silver.png", "hex_micro_econ.png"), ("hex_intel_slot_gold.png", "hex_micro_defense.png"), ("hex_intel_slot_prism.png", "hex_micro_prism.png"), ("hex_intel_slot_gold.png", "hex_micro_tech.png"), ("hex_intel_slot_empty.png", None), ("hex_intel_slot_empty.png", None)],
     ]):
         ry = hud_y + 132 + r * 38
         bg.alpha_composite(row_bg, (hud_x, ry))
         for s_idx, (sf, mf) in enumerate(row_slots):
-            sx = hud_x + 246 - 10 - 28 - (3 - s_idx) * 34
+            sx = hud_x + 352 - 10 - 28 - (5 - s_idx) * 33
             bg.alpha_composite(Image.open(DIST_DIR / sf).convert("RGBA"), (sx, ry + 4))
             if mf:
                 bg.alpha_composite(Image.open(DIST_DIR / mf).convert("RGBA"), (sx + 4, ry + 8))
@@ -1091,12 +1094,6 @@ def main() -> None:
         ("prism", slot_prism),
     ]:
         save_png(src_slot.resize((28, 28), Image.Resampling.LANCZOS), f"hex_intel_slot_{stem}.png")
-    for stem, src_slot in [
-        ("silver", slot_silver),
-        ("gold", slot_gold),
-        ("prism", slot_prism),
-    ]:
-        save_png(src_slot.resize((16, 16), Image.Resampling.LANCZOS), f"hex_sub_{stem}.png")
     build_intel_row_bg(
         "hex_intel_row.png",
         top_rgb=(13, 21, 36),
@@ -1145,7 +1142,7 @@ def main() -> None:
     )
     btn_ghost = build_button_states("hex_btn_ghost", 180, 30, (34, 42, 58), (16, 22, 34), (206, 172, 102))
     build_button_states("hex_btn_badge", 380, 28, (22, 50, 86), (10, 24, 46), (242, 202, 106), cut_px=6.0)
-    build_button_states("hex_btn_hud", 222, 22, (24, 42, 68), (12, 22, 40), (208, 172, 98), cut_px=5.0)
+    build_button_states("hex_btn_hud", 328, 22, (24, 42, 68), (12, 22, 40), (208, 172, 98), cut_px=5.0)
 
     build_preview(
         header,
@@ -1159,7 +1156,7 @@ def main() -> None:
         btn_ghost[""],
         hud,
     )
-    print("Generated LoL ARAM Mayhem-style Hextech UI assets (whole-card buttons, dice rerolls, 14 emblems, hex slots)!")
+    print("Generated LoL ARAM Mayhem-style Hextech UI assets (whole-card buttons, dice rerolls, 15 emblems, 6-slot hex HUD)!")
 
 
 if __name__ == "__main__":

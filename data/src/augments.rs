@@ -1,4 +1,4 @@
-//! Complete 82-card Hextech Augment catalog v2.0 (25 Silver, 28 Gold, 29 Prismatic).
+//! Complete 83-card Hextech Augment catalog v2.0 (25 Silver, 28 Gold, 30 Prismatic).
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -51,7 +51,7 @@ pub mod excl {
         BASICS_IRON | BASICS_AIR | BASICS_ARMS | BASICS_SECRET | BASICS_SW_OVERLOAD;
 }
 
-/// Stable numeric IDs for all 82 augments (`1..=83`; ID 11 retired).
+/// Stable numeric IDs for all 83 augments (`1..=85`; IDs 11 and 38 retired).
 /// IDs `1..=61` are preserved verbatim for backward compatibility with v1.0 saves.
 pub mod id {
     // Batch 1 Silver (1..=8, 28..=30)
@@ -102,7 +102,7 @@ pub mod id {
     pub const P12_KILL_FRENZY: u8 = 35;
     pub const P13_THE_COLLECTOR: u8 = 36;
     pub const P14_SECRET_PROTOCOL: u8 = 37;
-    pub const P15_ENCORE_DRAFT: u8 = 38;
+    // ID 38 retired (formerly P15 Encore Draft, replaced by 4-round 6-slot system).
 
     // Batch 2 Silver (39..=44)
     pub const S12_VEIN_RESONANCE: u8 = 39;
@@ -156,14 +156,16 @@ pub mod id {
     pub const G28_BLOOD_VENGEANCE: u8 = 75;
     pub const G29_BROTHERS_IN_ARMS: u8 = 76;
 
-    // Batch 3 Prismatic (77..=83)
+    // Batch 3 Prismatic (77..=85)
     pub const P23_TIME_REWIND: u8 = 77;
     pub const P24_CHAIN_DETONATION: u8 = 78;
     pub const P25_LIFE_LEECH: u8 = 79;
     pub const P26_QUEST_LEGEND_LEGION: u8 = 80;
     pub const P27_IRON_PULSE: u8 = 81;
-    pub const P28_PLUNDER_PROTOCOL: u8 = 82;
+    pub const P28_COMPOUND_VAULT: u8 = 82;
     pub const P29_WHEEL_OF_FATE: u8 = 83;
+    pub const P30_FORCE_REQUISITION: u8 = 84;
+    pub const P31_ORBITAL_SUPPLY: u8 = 85;
 }
 
 /// Faction restriction for an augment (`Any` = all factions).
@@ -197,7 +199,7 @@ pub struct AugmentDef {
     pub excl_mask: u16,
 }
 
-pub const AUGMENTS: [AugmentDef; 82] = [
+pub const AUGMENTS: [AugmentDef; 83] = [
     // ======================== SILVER (1..=8) ========================
     AugmentDef {
         id: id::S01_WAR_BONDS,
@@ -672,19 +674,6 @@ pub const AUGMENTS: [AugmentDef; 82] = [
         weight: 95,
         ai_weight: 105,
         excl_mask: excl::BASICS_SECRET,
-    },
-    AugmentDef {
-        id: id::P15_ENCORE_DRAFT,
-        tier: Tier::Prismatic,
-        faction: Faction::Any,
-        min_round: 1,
-        name: "再接再厉",
-        desc_line1: "立即获得 $1200 并额外开启",
-        desc_line2: "1 轮黄金级海克斯三选一(共 4 槽)",
-        tag: "额外强化",
-        weight: 90,
-        ai_weight: 100,
-        excl_mask: excl::NONE,
     },
     // ======================== BATCH 2 SILVER (39..=44) ========================
     AugmentDef {
@@ -1233,8 +1222,8 @@ pub const AUGMENTS: [AugmentDef; 82] = [
         faction: Faction::Any,
         min_round: 1,
         name: "任务：传奇军团",
-        desc_line1: "任务：同时拥有 8 个非免费三星单位",
-        desc_line2: "奖励：新兵老兵且35%三星，三星+20%",
+        desc_line1: "任务：累计 8 个单位战斗晋升至三星",
+        desc_line2: "奖励：新造单位老兵(35%三星)，三星攻防+20%",
         tag: "任务",
         weight: 100,
         ai_weight: 100,
@@ -1254,14 +1243,14 @@ pub const AUGMENTS: [AugmentDef; 82] = [
         excl_mask: excl::NONE,
     },
     AugmentDef {
-        id: id::P28_PLUNDER_PROTOCOL,
+        id: id::P28_COMPOUND_VAULT,
         tier: Tier::Prismatic,
         faction: Faction::Any,
-        min_round: 2,
-        name: "掠夺协议",
-        desc_line1: "攻击敌方建筑时掠夺资金",
-        desc_line2: "摧毁敌方建筑获得造价 40% 赏金",
-        tag: "掠夺",
+        min_round: 1,
+        name: "复利金库",
+        desc_line1: "每 45 秒按存款发 10% 利息(上限 $3000)",
+        desc_line2: "每持有 $2000 现金全军火力 +3%(上限 +24%)",
+        tag: "经济",
         weight: 95,
         ai_weight: 90,
         excl_mask: excl::NONE,
@@ -1273,10 +1262,36 @@ pub const AUGMENTS: [AugmentDef; 82] = [
         min_round: 1,
         name: "命运之轮",
         desc_line1: "立即随机获得 2 张任意品质海克斯",
-        desc_line2: "无品质限制，不占用额外槽位",
+        desc_line2: "白银/黄金/棱彩均可，直接落入独立槽位",
         tag: "赌博",
         weight: 90,
         ai_weight: 80,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::P30_FORCE_REQUISITION,
+        tier: Tier::Prismatic,
+        faction: Faction::Any,
+        min_round: 2,
+        name: "强行征用",
+        desc_line1: "击杀敌方载具时有 20% 概率直接征用",
+        desc_line2: "倒戈归己方并恢复 50% 生命(含重装与基地车)",
+        tag: "征用",
+        weight: 95,
+        ai_weight: 95,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::P31_ORBITAL_SUPPLY,
+        tier: Tier::Prismatic,
+        faction: Faction::Any,
+        min_round: 1,
+        name: "轨道补给",
+        desc_line1: "每 60 秒向前线空投 1 次原版风味补给",
+        desc_line2: "3单位升1级 / 6单位永久攻防+25% / $2000~2900",
+        tag: "补给",
+        weight: 100,
+        ai_weight: 100,
         excl_mask: excl::NONE,
     },
 ];

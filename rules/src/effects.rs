@@ -23,8 +23,8 @@ use crate::rules_patch::{
 };
 use crate::state::{self, HouseSlot, Side};
 use crate::{
-    BIRTH_DONE, FREE_UNIT, FRENZY_STACKS, HEX_SPAWN, IRON_NEXT, NATIVE_SW_TIMERS, ORBITAL_NEXT,
-    PARADROP_NEXT, SALVO_STATE, SECOND_WIND_USED, SECRET_UNTIL,
+    BIRTH_DONE, BORN_ELITE, FREE_UNIT, FRENZY_STACKS, HEX_SPAWN, IRON_NEXT, NATIVE_SW_TIMERS,
+    ORBITAL_NEXT, P30_CAPTURED, PARADROP_NEXT, SALVO_STATE, SECOND_WIND_USED, SECRET_UNTIL,
 };
 
 // Distinct modifier groups so no two augments ever overwrite each other.
@@ -134,7 +134,7 @@ pub fn on_augment_picked(slot: &HouseSlot, aug_id: u8) {
     // 1. Immediate / house-level effects.
     match aug_id {
         id::S01_WAR_BONDS => {
-            let _ = Action::add_money(house, 2500);
+            let _ = Action::add_money(house, state::scale_cash(2500));
             slot.last_subsidy.store(now, Relaxed);
         }
         id::S02_RAPID_ENGINEERING => {
@@ -155,7 +155,7 @@ pub fn on_augment_picked(slot: &HouseSlot, aug_id: u8) {
             slot.last_building_heal.store(now, Relaxed);
         }
         id::S05_RECON_COMMAND => {
-            let _ = Action::add_money(house, 800);
+            let _ = Action::add_money(house, state::scale_cash(800));
             grant_super_weapon_any(house, &["SpyPlaneSpecial", "PsychicRevealSpecial"]);
             if let Some(ty) = faction_scout(slot.side()) {
                 let mut spawned = 0u8;
@@ -174,7 +174,7 @@ pub fn on_augment_picked(slot: &HouseSlot, aug_id: u8) {
             }
         }
         id::S10_DICE_MANIAC => {
-            let _ = Action::add_money(house, 1000);
+            let _ = Action::add_money(house, state::scale_cash(1000));
         }
         id::S11_FIELD_REPAIR => {
             slot.last_vehicle_heal.store(now, Relaxed);
@@ -209,7 +209,7 @@ pub fn on_augment_picked(slot: &HouseSlot, aug_id: u8) {
             spawn_chrono_vanguard(slot);
         }
         id::P08_ARMS_RACE => {
-            let _ = Action::add_money(house, 5000);
+            let _ = Action::add_money(house, state::scale_cash(5000));
             let _ = Modifier::new(
                 house,
                 Prop::BuildTimeMultiplier,
@@ -287,10 +287,6 @@ pub fn on_augment_picked(slot: &HouseSlot, aug_id: u8) {
         id::P14_SECRET_PROTOCOL => {
             spawn_secret_protocol(slot);
             enable_secret_protocol_window(slot, now);
-        }
-        id::P15_ENCORE_DRAFT => {
-            let _ = Action::add_money(house, 1200);
-            slot.encore_pending.store(1, Relaxed);
         }
         _ => {
             effects_b2::on_augment_picked_b2(slot, aug_id, now);
@@ -1305,6 +1301,34 @@ pub fn decide_take_damage(mut d: TakeDamageDecision) {
         }
     }
 
+    // 2b. Attacker-side P30 (Force Requisition): 20% chance when dealing fatal damage
+    // to an enemy vehicle (excluding suicide bomb truck and already-captured vehicles)
+    // to spare it at 1 HP and defect it to the attacker at 50% HP in same-frame flush!
+    if victim_cat == Some(Category::Vehicle)
+        && victim_hp > 0
+        && dmg >= victim_hp
+        && !sw_active
+        && get(victim, Prop::Unkillable).unwrap_or(0) == 0
+    {
+        let attacker = d.attacker();
+        if !attacker.is_none() {
+            if let Ok(att_house) = attacker.owner() {
+                if !att_house.is_none()
+                    && att_house != victim_house
+                    && has(state::house_mask(att_house), id::P30_FORCE_REQUISITION)
+                    && !matches_any_type(victim, &["DTRUCK"])
+                    && P30_CAPTURED.get(victim) != Ok(1)
+                    && !state::is_p30_pending(victim)
+                    && random(0, 99) < 20
+                {
+                    d.set_result((victim_hp - 1).max(0));
+                    state::queue_p30_requisition(victim, att_house);
+                    return;
+                }
+            }
+        }
+    }
+
     // Only grant Collector execute bounty when the hit actually kills (not saved by Second Wind).
     if let Some((att_house, cell)) = collector_exec {
         state::queue_collector_exec(att_house, cell);
@@ -1469,7 +1493,7 @@ pub fn flush_same_frame() {
     });
 
     state::drain_collector_exec(|house, cell| {
-        let _ = Action::add_money(house, 150);
+        let _ = Action::add_money(house, state::scale_cash(150));
         if !cell.is_none() {
             // Use one-shot `WARPAWAY` (LoopCount=1); NEVER use `CHRONOAR` (LoopCount=-1 loops forever!).
             if let Some(anim) = first_anim(&["WARPAWAY", "TWLT070", "S_BANG48"]) {
@@ -1525,12 +1549,12 @@ pub fn tick_periodic(now: i32) {
                 upgrade_existing_psychic_assets(house, mask);
             }
 
-            // S01: +$300 every 60 game sec (900 frames; 15s @ 60 TPS).
+            // S01: periodic subsidy every 60 game sec (900 frames; 15s @ 60 TPS), scaled.
             if has(mask, id::S01_WAR_BONDS)
                 && now - slot.last_subsidy.load(Relaxed) >= SUBSIDY_INTERVAL_FRAMES
             {
                 slot.last_subsidy.store(now, Relaxed);
-                let _ = Action::add_money(house, 300);
+                let _ = Action::add_money(house, state::scale_cash(300));
             }
 
             // S04: Heal buildings 3% every 8 game sec (120 frames; 2s @ 60 TPS).
@@ -2270,6 +2294,7 @@ fn spawn_secret_protocol(slot: &HouseSlot) {
         };
         if let Some((tank, cell)) = spawn_unit_for_house(house, ty, false) {
             mark_free_unit(tank);
+            let _ = BORN_ELITE.set(tank, 1);
             let _ = set(tank, Prop::Rank, 2);
             apply_passive_modifiers(tank, Category::Vehicle, mask);
             let _ = Modifier::new(
@@ -2447,6 +2472,7 @@ fn spawn_elite_paradrop(slot: &HouseSlot) {
     for _ in 0..5 {
         if let Some((unit, cell)) = spawn_unit_for_house(house, inf_ty, false) {
             mark_free_unit(unit);
+            let _ = BORN_ELITE.set(unit, 1);
             let _ = set(unit, Prop::Rank, 2);
             apply_passive_modifiers(unit, Category::Infantry, mask);
             let _ = Modifier::new(
@@ -2480,6 +2506,7 @@ fn spawn_chrono_vanguard(slot: &HouseSlot) {
         };
         if let Some((tank, cell)) = spawn_unit_for_house(house, tank_ty, true) {
             mark_free_unit(tank);
+            let _ = BORN_ELITE.set(tank, 1);
             let _ = set(tank, Prop::Rank, 2);
             apply_passive_modifiers(tank, Category::Vehicle, mask);
             // Bright cyan chrono arrival highlight so the player spots them immediately.
@@ -2513,8 +2540,8 @@ fn spawn_chrono_vanguard(slot: &HouseSlot) {
         notify_spawn(slot, id::P05_CHRONO_VANGUARD, spawned, last_cell);
     } else {
         // Emergency fallback if zero passable land cells exist anywhere around the player.
-        let _ = Action::add_money(house, 3500);
-        log("【海克斯】超时空奇袭：未找到可通行陆地格，已自动折算 $3500 应急资金。");
+        let _ = Action::add_money(house, state::scale_cash(3500));
+        log("【海克斯】超时空奇袭：未找到可通行陆地格，已自动折算应急资金。");
     }
 }
 

@@ -1,7 +1,7 @@
 //! Real-engine integration tests for all 22 Batch 3 augments (`S18`–`S25`, `G23`–`G29`, `P23`–`P29`).
 
 use hextech_data::{
-    by_id, id, unpack_fate_sub, unpack_quest_prog_b3,
+    by_id, id, unpack_picked, unpack_quest_prog_b3,
 };
 use vera20k_sim::sim::ext_state::modifiers::Stat;
 use vera20k_sim::sim::ext_state::ModuleEvent;
@@ -318,31 +318,26 @@ fn g27_demolition_g28_vengeance_g29_allies_p23_to_p29() {
     let enemy_powr = m.spawn("NAPOWR", m.enemy, cells[5]);
     m.tick_n(3);
 
-    // Grant G27, G28, P23, P24, P25, P27, P28
+    // Grant G27, G28, P23, P24, P25, P27
     m.grant_human(id::G27_QUEST_DEMOLITION);
     m.grant_human(id::G28_BLOOD_VENGEANCE);
     m.grant_human(id::P23_TIME_REWIND);
     m.grant_human(id::P24_CHAIN_DETONATION);
     m.grant_human(id::P25_LIFE_LEECH);
     m.grant_human(id::P27_IRON_PULSE);
-    m.grant_human(id::P28_PLUNDER_PROTOCOL);
     m.tick_n(3);
 
-    // P25 Life Leech + P28 Plunder Protocol on hitting enemy building.
+    // P25 Life Leech on hitting enemy building.
     m.set_health(killer, 100);
-    m.set_credits(m.human, 1000);
     m.deal_damage(enemy_powr, 100, Some(killer), "AP");
     m.tick_n(3);
     assert!(m.health(killer).unwrap() > 100, "P25 leeches HP on damage");
-    assert!(m.credits(m.human) > 1000, "P28 generates plunder money on building hit");
 
-    // Destroy enemy building -> G27 progress = 1/10 AND P28 40% bounty!
-    let pre_bounty = m.credits(m.human);
+    // Destroy enemy building -> G27 progress = 1/10!
     m.deal_damage(enemy_powr, 5000, Some(killer), "AP");
     m.tick_n(4);
     let (_, g27_k, _, _, _) = unpack_quest_prog_b3(m.house_var(m.human_idx, "HexQuestProg"));
     assert_eq!(g27_k, 1, "G27 counts destroyed enemy building");
-    assert!(m.credits(m.human) >= pre_bounty + 200, "P28 awards building destroy bounty");
 
     // P24 Chain Detonation on killing enemy_tank near enemy_neighbor.
     let n_hp_before = m.health(enemy_neighbor).unwrap();
@@ -389,13 +384,45 @@ fn p27_iron_pulse_shields_wounded_unit_and_expires() {
 }
 
 #[test]
-fn p26_quest_legend_legion_counts_non_free_elites_and_rewards() {
+fn p26_quest_legend_legion_counts_cumulative_promotions_and_rewards() {
     let mut m2 = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, 309);
     let c2 = m2.find_free_land_cells(m2.base_cell(m2.human), 12);
     m2.grant_human(id::P26_QUEST_LEGEND_LEGION);
+
+    // Spawn first 4 units, tick once so rookie rank is established, then promote to 3-star!
     let mut elites = Vec::new();
-    for i in 0..8 {
-        let u = m2.spawn("MTNK", m2.human, c2[i]);
+    for i in 0..4 {
+        elites.push(m2.spawn("MTNK", m2.human, c2[i]));
+    }
+    m2.tick_n(2);
+    for &u in &elites {
+        m2.scene
+            .runtime
+            .simulation
+            .entities_mut_for_test()
+            .get_mut(u)
+            .expect("unit")
+            .veterancy
+            .set_elite();
+    }
+    m2.tick_n(5);
+    let (_, _, _, p26_mid, p26_done_mid) =
+        unpack_quest_prog_b3(m2.house_var(m2.human_idx, "HexQuestProg"));
+    assert_eq!(p26_mid, 4, "P26 counts first 4 promotions immediately via Event::PROMOTED");
+    assert!(!p26_done_mid);
+
+    // Kill 2 of those 4 elites so simultaneous count drops to 2.
+    m2.deal_damage(elites[0], 5000, None, "AP");
+    m2.deal_damage(elites[1], 5000, None, "AP");
+    m2.tick_n(5);
+
+    // Promote 4 more units -> cumulative reaches 8/8 even though only 6 are alive simultaneously!
+    let mut second_wave = Vec::new();
+    for i in 4..8 {
+        second_wave.push(m2.spawn("MTNK", m2.human, c2[i]));
+    }
+    m2.tick_n(2);
+    for &u in &second_wave {
         m2.scene
             .runtime
             .simulation
@@ -406,27 +433,137 @@ fn p26_quest_legend_legion_counts_non_free_elites_and_rewards() {
             .set_elite();
         elites.push(u);
     }
-    m2.tick_n(45);
-    let (_, _, _, p26_peak, p26_done) = unpack_quest_prog_b3(m2.house_var(m2.human_idx, "HexQuestProg"));
-    assert_eq!(p26_peak, 8, "P26 reaches 8 simultaneous non-free elites");
+    m2.tick_n(5);
+    let (_, _, _, p26_peak, p26_done) =
+        unpack_quest_prog_b3(m2.house_var(m2.human_idx, "HexQuestProg"));
+    assert_eq!(p26_peak, 8, "P26 reaches 8 cumulative combat promotions");
     assert!(p26_done, "P26 completes Legend Legion quest");
-    assert_approx(m2.stat_f64(elites[0], Stat::Firepower), 1.20, 0.03, "P26 elite +20% fire");
+    assert_approx(m2.stat_f64(elites[7], Stat::Firepower), 1.20, 0.03, "P26 elite +20% fire");
+}
+
+#[test]
+fn p28_compound_vault_pays_capped_interest_and_cash_firepower() {
+    let mut m = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, 312);
+    let cells = m.find_free_land_cells(m.base_cell(m.human), 4);
+    let tank = m.spawn("MTNK", m.human, cells[0]);
+    m.tick_n(2);
+
+    // Hold $40,000 -> cap firepower at +24% (8 tiers) and 45s interest capped at $3000 (not $4000!).
+    m.set_credits(m.human, 40_000);
+    m.grant_human(id::P28_COMPOUND_VAULT);
+    m.tick_n(5);
+    assert_approx(m.stat_f64(tank, Stat::Firepower), 1.24, 0.02, "P28 max +24% firepower at >=$16k");
+
+    let before = m.credits(m.human);
+    m.tick_n(690); // 45 game sec + margin
+    assert_eq!(
+        m.credits(m.human) - before,
+        3000,
+        "P28 pays 10% interest capped at $3000"
+    );
+
+    // Spend down to $4,000 -> tier drops to 2 (+6% firepower) after 4s poll.
+    m.set_credits(m.human, 4_000);
+    m.tick_n(75);
+    assert_approx(m.stat_f64(tank, Stat::Firepower), 1.06, 0.02, "P28 drops to +6% at $4000");
+}
+
+#[test]
+fn p30_force_requisition_defects_enemy_vehicles_at_half_hp() {
+    let mut m = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, 313);
+    let cells = m.find_free_land_cells(m.base_cell(m.human), 28);
+    let killer = m.spawn("MTNK", m.human, cells[0]);
+    m.grant_human(id::P30_FORCE_REQUISITION);
+    m.tick_n(2);
+
+    let mut enemy_tanks = Vec::new();
+    for i in 0..24 {
+        enemy_tanks.push(m.spawn("HTNK", m.enemy, cells[i + 2]));
+    }
+    m.tick_n(2);
+    let pre_owned = m.count_type(m.human, "HTNK");
+
+    for &t in &enemy_tanks {
+        m.deal_damage(t, 5000, Some(killer), "AP");
+    }
+    m.tick_n(5);
+    let captured = m.count_type(m.human, "HTNK") - pre_owned;
+    assert!(
+        captured >= 1,
+        "P30 20% requisition must capture at least 1 of 24 slain enemy HTNKs (got {captured})"
+    );
+}
+
+#[test]
+fn p31_orbital_supply_drops_classic_crates() {
+    let mut m = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, 314);
+    let cells = m.find_free_land_cells(m.base_cell(m.human), 8);
+    let mut tanks = Vec::new();
+    for i in 0..4 {
+        tanks.push(m.spawn("MTNK", m.human, cells[i]));
+    }
+    m.tick_n(2);
+    let pre_cash = m.credits(m.human);
+    m.grant_human(id::P31_ORBITAL_SUPPLY);
+    m.tick_n(5);
+
+    // At least one of the 3 crate outcomes (rank up, permanent +25% fire/armor, or $2000..$2900) fired!
+    let any_promoted = tanks.iter().any(|&u| {
+        m.scene
+            .runtime
+            .simulation
+            .entities()
+            .get(u)
+            .is_some_and(|e| e.veterancy.rank_kind() as u8 >= 1)
+    });
+    let any_buffed = tanks.iter().any(|&u| m.stat_f64(u, Stat::Firepower) >= 1.23);
+    let cash_delta = m.credits(m.human) - pre_cash;
+    assert!(
+        any_promoted || any_buffed || (2000..=2900).contains(&cash_delta),
+        "P31 immediate supply drop must grant rank, perm +25% buff, or $2000..$2900 (promoted={any_promoted}, buffed={any_buffed}, cash_delta={cash_delta})"
+    );
+    assert!(
+        m.house_var(m.human_idx, "HexSupNext") > 0,
+        "P31 schedules next 60s orbital supply drop"
+    );
+}
+
+#[test]
+fn econ_scale_adapts_fixed_cash_augments_to_starting_credits() {
+    let mut opts = SkirmishLaunchOptions::default();
+    opts.starting_credits = 30_000;
+    let mut m = load_match_opts(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, 315, opts);
+    assert_eq!(m.global_var("HexEconScale"), 200, "$30k start -> 2.00x damped econ scale");
+    let pre = m.credits(m.human);
+    m.grant_human(id::S01_WAR_BONDS);
+    assert_eq!(
+        m.credits(m.human) - pre,
+        5000,
+        "S01 War Bonds scales from $2500 to $5000 in a $30,000 match"
+    );
 }
 
 #[test]
 fn p29_wheel_of_fate_and_g29_brothers_in_arms() {
     let mut m3 = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, 310);
     m3.grant_human(id::P29_WHEEL_OF_FATE);
-    let subs = unpack_fate_sub(m3.house_var(m3.human_idx, "HexFateSub"));
-    assert_ne!(subs[0], 0, "P29 rolled 1st sub-augment");
-    assert_ne!(subs[1], 0, "P29 rolled 2nd sub-augment");
-    assert_ne!(subs[0], subs[1], "P29 rolled 2 distinct sub-augments");
-    assert!(by_id(subs[0]).is_some() && by_id(subs[1]).is_some(), "P29 subs are valid augments");
-    let e0 = by_id(subs[0]).unwrap().excl_mask;
-    let e1 = by_id(subs[1]).unwrap().excl_mask;
-    assert_eq!(e0 & e1, 0, "P29 rolled sub-augments must never mutually exclude each other");
+    let picked = unpack_picked(m3.house_var(m3.human_idx, "HexPicked"));
+    assert_ne!(picked[0], 0, "P29 placed 1st rolled augment into slot 0");
+    assert_ne!(picked[1], 0, "P29 placed 2nd rolled augment into slot 1");
+    assert_ne!(picked[0], id::P29_WHEEL_OF_FATE, "P29 replaces itself with rolled augments");
+    assert_ne!(picked[1], id::P29_WHEEL_OF_FATE, "P29 replaces itself with rolled augments");
+    assert_ne!(picked[0], picked[1], "P29 rolled 2 distinct augments");
+    assert!(
+        by_id(picked[0]).is_some() && by_id(picked[1]).is_some(),
+        "P29 rolled augments are valid"
+    );
+    let e0 = by_id(picked[0]).unwrap().excl_mask;
+    let e1 = by_id(picked[1]).unwrap().excl_mask;
+    assert_eq!(e0 & e1, 0, "P29 rolled augments must never mutually exclude each other");
 
-    // G29 Brothers in Arms: verify clean grant without faulting on non-team match.
+    // G29 Brothers in Arms: verify clean grant without faulting on non-team match (goes into slot 2).
     m3.grant_human(id::G29_BROTHERS_IN_ARMS);
+    let picked_after = unpack_picked(m3.house_var(m3.human_idx, "HexPicked"));
+    assert_eq!(picked_after[2], id::G29_BROTHERS_IN_ARMS);
     m3.tick_n(30);
 }

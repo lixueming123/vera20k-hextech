@@ -2,8 +2,8 @@
 //!
 //! Loads the real compiled `mod/rules.wasm` and `mod/ui.wasm` into VERA20k's
 //! deterministic headless simulation engine against retail Red Alert 2: Yuri's Revenge
-//! rules/maps and verifies every single one of the 82 augments (`S01`–`S25`,
-//! `G01`–`G29` excl. retired `G03`, `P01`–`P29`).
+//! rules/maps and verifies every single one of the 83 augments (`S01`–`S25`,
+//! `G01`–`G29` excl. retired `G03`, `P01`–`P31` excl. retired `P15`).
 
 #[cfg(test)]
 mod harness;
@@ -20,7 +20,7 @@ mod tests_stress;
 
 #[cfg(test)]
 #[test]
-fn all_82_augments_are_accounted_for_in_sim_test_suite() {
+fn all_83_augments_are_accounted_for_in_sim_test_suite() {
     use hextech_data::{AUGMENTS, id};
     const COVERED: &[u8] = &[
         // Silver (17)
@@ -63,7 +63,7 @@ fn all_82_augments_are_accounted_for_in_sim_test_suite() {
         id::G20_TESLA_PARALYSIS,
         id::G21_IFV_ARMOR,
         id::G22_BONE_FORGE,
-        // Prismatic (22)
+        // Prismatic (21)
         id::P01_GLASS_CANNON,
         id::P02_DOUBLE_SALVO,
         id::P03_SECOND_WIND,
@@ -78,7 +78,6 @@ fn all_82_augments_are_accounted_for_in_sim_test_suite() {
         id::P12_KILL_FRENZY,
         id::P13_THE_COLLECTOR,
         id::P14_SECRET_PROTOCOL,
-        id::P15_ENCORE_DRAFT,
         id::P16_QUANTUM_CLONE,
         id::P17_COLOSSUS_FRAME,
         id::P18_MICRO_DODGE,
@@ -103,14 +102,16 @@ fn all_82_augments_are_accounted_for_in_sim_test_suite() {
         id::G27_QUEST_DEMOLITION,
         id::G28_BLOOD_VENGEANCE,
         id::G29_BROTHERS_IN_ARMS,
-        // Batch 3 Prismatic (7)
+        // Batch 3 Prismatic (9)
         id::P23_TIME_REWIND,
         id::P24_CHAIN_DETONATION,
         id::P25_LIFE_LEECH,
         id::P26_QUEST_LEGEND_LEGION,
         id::P27_IRON_PULSE,
-        id::P28_PLUNDER_PROTOCOL,
+        id::P28_COMPOUND_VAULT,
         id::P29_WHEEL_OF_FATE,
+        id::P30_FORCE_REQUISITION,
+        id::P31_ORBITAL_SUPPLY,
     ];
     assert_eq!(COVERED.len(), AUGMENTS.len(), "every augment must be in sim-tests");
     for def in &AUGMENTS {

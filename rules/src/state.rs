@@ -42,8 +42,8 @@ pub struct HouseSlot {
     pub side: AtomicU32,
     pub human: AtomicU32,
     pub mask_words: [AtomicU64; 2],
-    /// Packed `p0 | (p1 << 8) | (p2 << 16) | (p3 << 24)`.
-    pub picked_packed: AtomicU32,
+    /// Packed 6 augment slots (`p0 | .. | (p5 << 40)`).
+    pub picked_packed: AtomicU64,
     /// Scheduled logic frame for AI auto-pick (`0` = none).
     pub ai_pick_frame: AtomicI32,
     /// Queued staggered AI draft offer (`round_num`, `tier as u8`; `0` = none).
@@ -63,8 +63,6 @@ pub struct HouseSlot {
     pub ignore_prereq_until: AtomicI32,
     /// Bitmask of the 6 shell-disableable superweapons currently granted by the P14 fallback.
     pub p14_sw_granted_mask: AtomicU32,
-    /// `1` when `P15_ENCORE_DRAFT` has queued a bonus Gold round (slot 4) for this house.
-    pub encore_pending: AtomicU32,
 
     // ---- Batch 2 per-house state ----
     /// `S13_OVERLOAD_GRID`: last 60-frame power poll & cached surplus tier (`0..=5`).
@@ -128,15 +126,17 @@ pub struct HouseSlot {
     pub p23_cost: [AtomicU32; 16],
     pub p23_frame: [AtomicI32; 16],
     pub p23_handle: [AtomicI64; 16],
-    /// `P26_QUEST_LEGEND_LEGION`: peak simultaneous non-free 3-star combat units (`0..=8`) & done flag.
+    /// `P26_QUEST_LEGEND_LEGION`: cumulative combat promotions to 3-star (`0..=8`) & done flag.
     pub p26_peak: AtomicU32,
     pub p26_done: AtomicU32,
     /// `P27_IRON_PULSE`: next pulse frame (`0` = inactive).
     pub p27_next_pulse: AtomicI32,
-    /// `P28_PLUNDER_PROTOCOL`: fractional plunder credit accumulator (in tenths of $1).
-    pub p28_tenths: AtomicI32,
-    /// `P29_WHEEL_OF_FATE`: packed `sub0 | (sub1 << 8)`.
-    pub p29_fate_sub: AtomicU32,
+    /// `P28_COMPOUND_VAULT`: last interest payout frame, last cash firepower poll frame, and tier (`0..=8`).
+    pub p28_last_interest: AtomicI32,
+    pub p28_last_fire_poll: AtomicI32,
+    pub p28_fire_tier: AtomicU32,
+    /// `P31_ORBITAL_SUPPLY`: next orbital supply drop frame (`0` = inactive).
+    pub p31_next_supply: AtomicI32,
 }
 
 impl HouseSlot {
@@ -147,7 +147,7 @@ impl HouseSlot {
         side: AtomicU32::new(0),
         human: AtomicU32::new(0),
         mask_words: [const { AtomicU64::new(0) }; 2],
-        picked_packed: AtomicU32::new(0),
+        picked_packed: AtomicU64::new(0),
         ai_pick_frame: AtomicI32::new(0),
         pending_offer_round: AtomicU32::new(0),
         pending_offer_tier: AtomicU32::new(0),
@@ -162,7 +162,6 @@ impl HouseSlot {
         last_p22_reset: AtomicI32::new(0),
         ignore_prereq_until: AtomicI32::new(0),
         p14_sw_granted_mask: AtomicU32::new(0),
-        encore_pending: AtomicU32::new(0),
         last_power_poll: AtomicI32::new(0),
         s13_power_tier: AtomicU32::new(0),
         s14_mcv_used: AtomicU32::new(0),
@@ -203,8 +202,10 @@ impl HouseSlot {
         p26_peak: AtomicU32::new(0),
         p26_done: AtomicU32::new(0),
         p27_next_pulse: AtomicI32::new(0),
-        p28_tenths: AtomicI32::new(0),
-        p29_fate_sub: AtomicU32::new(0),
+        p28_last_interest: AtomicI32::new(0),
+        p28_last_fire_poll: AtomicI32::new(0),
+        p28_fire_tier: AtomicU32::new(0),
+        p31_next_supply: AtomicI32::new(0),
     };
 
     pub fn is_active(&self) -> bool {
@@ -241,13 +242,7 @@ impl HouseSlot {
     }
 
     pub fn picked(&self) -> [u8; MAX_ROUNDS] {
-        let p = self.picked_packed.load(Relaxed);
-        [
-            (p & 0xFF) as u8,
-            ((p >> 8) & 0xFF) as u8,
-            ((p >> 16) & 0xFF) as u8,
-            ((p >> 24) & 0xFF) as u8,
-        ]
+        hextech_data::unpack_picked(self.picked_packed.load(Relaxed) as i64)
     }
 
     pub fn record_pick(&self, round_idx: usize, aug_id: u8) -> i64 {
@@ -255,13 +250,10 @@ impl HouseSlot {
         if round_idx < MAX_ROUNDS {
             arr[round_idx] = aug_id;
         }
-        let packed = (arr[0] as u32)
-            | ((arr[1] as u32) << 8)
-            | ((arr[2] as u32) << 16)
-            | ((arr[3] as u32) << 24);
-        self.picked_packed.store(packed, Relaxed);
+        let packed = hextech_data::pack_picked(arr);
+        self.picked_packed.store(packed as u64, Relaxed);
         self.add_mask_bit(aug_id);
-        i64::from(packed)
+        packed
     }
 }
 
@@ -270,8 +262,33 @@ pub static HOUSE_COUNT: AtomicU32 = AtomicU32::new(0);
 
 /// Round tier plan cached in memory (also mirrored in `HexTierPlan`).
 static PLAN: AtomicI64 = AtomicI64::new(0);
-/// Rounds already started (`0..=3`, mirrored in `HexRound`).
+/// Rounds already started (`0..=4`, mirrored in `HexRound`).
 pub static STARTED_ROUND: AtomicU32 = AtomicU32::new(0);
+/// Damped starting-credits economic scale percentage (`60..=250`, mirrored in `HexEconScale`).
+static ECON_SCALE_PCT: AtomicI32 = AtomicI32::new(100);
+
+pub fn scale_cash(base: i32) -> i32 {
+    hextech_data::scale_cash(base, ECON_SCALE_PCT.load(Relaxed))
+}
+
+/// Samples combatant houses' starting `Prop::Money` once at scenario start,
+/// computes the damped `HexEconScale` percentage (`60..=250`), and publishes it.
+pub fn init_econ_scale() {
+    let mut sum: i64 = 0;
+    let mut cnt: i64 = 0;
+    for slot in active_slots() {
+        if let Ok(m) = get(slot.house(), Prop::Money) {
+            if m > 0 {
+                sum += m;
+                cnt += 1;
+            }
+        }
+    }
+    let avg = if cnt > 0 { (sum / cnt) as i32 } else { 10_000 };
+    let pct = hextech_data::econ_scale_for_credits(avg);
+    ECON_SCALE_PCT.store(pct, Relaxed);
+    let _ = crate::ECON_SCALE.set(i64::from(pct));
+}
 
 /// Lazy-enabled trigger handles (kept disabled until someone picks their augment).
 pub static TRIG_SALVO_FIRE: AtomicI64 = AtomicI64::new(NO_HANDLE);
@@ -669,7 +686,7 @@ pub fn round_tier(round_num: u8) -> Tier {
         return Tier::Silver;
     }
     hextech_data::unpack_plan_tier(PLAN.load(Relaxed), (round_num - 1) as usize)
-        .unwrap_or(Tier::Silver)
+        .unwrap_or(Tier::Gold)
 }
 
 /// Discovers all combatant houses (excludes Neutral / Special / Civilian / Mutant).
@@ -872,9 +889,8 @@ pub fn enable_lazy_trigger_for(aug_id: u8) {
         id::P25_LIFE_LEECH => {
             enable(TRIG_ON_HIT_DMG.load(Relaxed));
         }
-        id::P28_PLUNDER_PROTOCOL => {
-            enable(TRIG_ON_HIT_DMG.load(Relaxed));
-            enable(TRIG_FATAL_BLDG.load(Relaxed));
+        id::P30_FORCE_REQUISITION => {
+            enable(TRIG_DAMAGE_DECIDE.load(Relaxed));
         }
         _ => {}
     }
@@ -1049,43 +1065,41 @@ pub fn drain_unit_fatals(mut f: impl FnMut(UnitFatalSample)) {
     }
 }
 
-/// Per-building 1-game-second plunder cap tracker (`P28_PLUNDER_PROTOCOL`, max $25/sec/building).
-const P28_CAP_SLOTS: usize = 64;
-static P28_BLDG: [AtomicI64; P28_CAP_SLOTS] = [const { AtomicI64::new(NO_HANDLE) }; P28_CAP_SLOTS];
-static P28_BUCKET: [AtomicI32; P28_CAP_SLOTS] = [const { AtomicI32::new(-1) }; P28_CAP_SLOTS];
-static P28_TENTHS_PAID: [AtomicI32; P28_CAP_SLOTS] = [const { AtomicI32::new(0) }; P28_CAP_SLOTS];
-static P28_CURSOR: AtomicU32 = AtomicU32::new(0);
+/// Queue of enemy vehicles spared at 1 HP by `P30_FORCE_REQUISITION` inside read-only
+/// `decide_take_damage`, to be transferred to `new_owner` and healed to 50% in `flush_same_frame_b3`.
+const P30_Q_CAP: usize = 32;
+static P30_VICTIM: [AtomicI64; P30_Q_CAP] = [const { AtomicI64::new(NO_HANDLE) }; P30_Q_CAP];
+static P30_NEW_OWNER: [AtomicI64; P30_Q_CAP] = [const { AtomicI64::new(NO_HANDLE) }; P30_Q_CAP];
+static P30_Q_LEN: AtomicU32 = AtomicU32::new(0);
 
-/// Returns how many tenths of $1 (out of `want_tenths`) may be plundered from `bldg`
-/// in the current 15-frame (1 game-sec) bucket, enforcing the $25 (250 tenths) cap.
-pub fn consume_p28_building_cap(bldg: Techno, now: i32, want_tenths: i32) -> i32 {
-    const CAP_TENTHS: i32 = 250; // $25.0 per building per game second
-    let bucket = now / 15;
-    for i in 0..P28_CAP_SLOTS {
-        if P28_BLDG[i].load(Relaxed) == bldg.0 {
-            let prev_b = P28_BUCKET[i].load(Relaxed);
-            let used = if prev_b == bucket {
-                P28_TENTHS_PAID[i].load(Relaxed)
-            } else {
-                P28_BUCKET[i].store(bucket, Relaxed);
-                P28_TENTHS_PAID[i].store(0, Relaxed);
-                0
-            };
-            let allow = (CAP_TENTHS - used).max(0).min(want_tenths);
-            if allow > 0 {
-                P28_TENTHS_PAID[i].store(used + allow, Relaxed);
-            }
-            return allow;
+pub fn is_p30_pending(victim: Techno) -> bool {
+    let len = (P30_Q_LEN.load(Relaxed) as usize).min(P30_Q_CAP);
+    for slot in &P30_VICTIM[..len] {
+        if slot.load(Relaxed) == victim.0 {
+            return true;
         }
     }
-    let idx = (0..P28_CAP_SLOTS)
-        .find(|&i| P28_BLDG[i].load(Relaxed) == NO_HANDLE || P28_BUCKET[i].load(Relaxed) != bucket)
-        .unwrap_or_else(|| (P28_CURSOR.fetch_add(1, Relaxed) as usize) % P28_CAP_SLOTS);
-    let allow = want_tenths.min(CAP_TENTHS).max(0);
-    P28_BLDG[idx].store(bldg.0, Relaxed);
-    P28_BUCKET[idx].store(bucket, Relaxed);
-    P28_TENTHS_PAID[idx].store(allow, Relaxed);
-    allow
+    false
+}
+
+pub fn queue_p30_requisition(victim: Techno, new_owner: House) {
+    let idx = P30_Q_LEN.load(Relaxed) as usize;
+    if idx < P30_Q_CAP {
+        P30_VICTIM[idx].store(victim.0, Relaxed);
+        P30_NEW_OWNER[idx].store(new_owner.0, Relaxed);
+        P30_Q_LEN.store((idx + 1) as u32, Relaxed);
+    }
+}
+
+pub fn drain_p30_requisitions(mut f: impl FnMut(Techno, House)) {
+    let len = (P30_Q_LEN.swap(0, Relaxed) as usize).min(P30_Q_CAP);
+    for i in 0..len {
+        let v = P30_VICTIM[i].swap(NO_HANDLE, Relaxed);
+        let h = P30_NEW_OWNER[i].swap(NO_HANDLE, Relaxed);
+        if v != NO_HANDLE && h != NO_HANDLE {
+            f(Techno(v), House(h));
+        }
+    }
 }
 
 /// Per-oil-derrick extra cash payout timer for `S19_OIL_TYCOON`.
