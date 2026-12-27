@@ -54,7 +54,7 @@ pub const GRP_G22_ARMOR: i32 = 538;
 pub const GRP_P17_ARMOR: i32 = 540;
 pub const GRP_P17_FIRE: i32 = 541;
 pub const GRP_P17_SPEED: i32 = 542;
-pub const GRP_P17_TINT: i32 = 543;
+pub const GRP_P17_INTENSITY: i32 = 543;
 pub const GRP_P18_SPEED: i32 = 544;
 pub const GRP_P18_FIRE: i32 = 545;
 pub const GRP_P21_SPEED: i32 = 546;
@@ -326,7 +326,10 @@ pub fn apply_passive_modifiers_b2(obj: Techno, cat: Category, slot: &HouseSlot, 
         );
     }
 
-    // P17: Colossus Frame — mobile units +45% armor, +15% firepower, -15% speed, subtle metallic tint.
+    // P17: Colossus Frame — mobile units +45% armor, +15% firepower, -15% speed,
+    // heavy darkened-armor shading via pure TintIntensity (no TintColor, because RA2's
+    // RGB565 colour_word is bitwise-OR'd onto every pixel and lifts black outlines,
+    // which makes permanent tints look washed-out / translucent).
     if is_mobile && has(mask, id::P17_COLOSSUS_FRAME) {
         let _ = Modifier::new(
             obj,
@@ -357,12 +360,12 @@ pub fn apply_passive_modifiers_b2(obj: Techno, cat: Category, slot: &HouseSlot, 
         );
         let _ = Modifier::new(
             obj,
-            Prop::TintColor,
-            ModifierOp::Override,
-            0xB4C4D4,
+            Prop::TintIntensity,
+            ModifierOp::Add,
+            fixed(-0.32),
             -1,
             0,
-            GRP_P17_TINT,
+            GRP_P17_INTENSITY,
         );
     }
 

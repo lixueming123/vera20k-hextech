@@ -2412,9 +2412,19 @@ fn complete_p26_legend_legion(slot: &HouseSlot) {
 
 fn run_p27_iron_pulse(slot: &HouseSlot, now: i32) -> bool {
     let house = slot.house();
-    let mut best: [(Techno, i64); 6] = [(Techno(NO_HANDLE), 100); 6];
+    // Tuple: `(unit, hp_pct, tie_cost)`. Smaller `hp_pct` wins first (wounded < full-HP);
+    // on ties (e.g. full-HP units), higher `tie_cost` wins so expensive combat units are shielded first.
+    let mut best: [(Techno, i64, i64); 6] = [(Techno(NO_HANDLE), i64::MAX, -1); 6];
     let mut buf = [0i64; 64];
     let mut after = 0;
+
+    let is_better = |pct_a: i64, cost_a: i64, pct_b: i64, cost_b: i64| -> bool {
+        if pct_a != pct_b {
+            pct_a < pct_b
+        } else {
+            cost_a > cost_b
+        }
+    };
 
     for _ in 0..8 {
         if budget_left() < 100_000 {
@@ -2435,25 +2445,38 @@ fn run_p27_iron_pulse(slot: &HouseSlot, now: i32) -> bool {
             if !matches!(cat, Category::Infantry | Category::Vehicle | Category::Aircraft) {
                 continue;
             }
-            if matches_any_type(u, P27_EXCLUDED_UNITS) {
+            if matches_any_type(u, P27_EXCLUDED_UNITS) || is_free_slave_unit(u) {
                 continue;
             }
             let Ok(pct) = get(u, Prop::HealthPercent) else {
                 continue;
             };
-            if pct <= 0 || pct >= 100 {
+            if pct <= 0 {
                 continue;
             }
+            let pct = pct.min(100);
+            let cost = if pct >= 100 && is_non_combat_utility_vehicle(u) {
+                0
+            } else {
+                u.type_ref()
+                    .and_then(|ty| get(ty, Prop::Cost))
+                    .unwrap_or(0)
+                    .max(0)
+            };
+            // Find the currently worst slot in `best` (largest hp_pct, then smallest cost).
             let mut worst_idx = 0usize;
-            let mut worst_pct = best[0].1;
-            for (i, entry) in best.iter().enumerate().skip(1) {
-                if entry.1 > worst_pct {
-                    worst_pct = entry.1;
+            for i in 1..6 {
+                if is_better(
+                    best[worst_idx].1,
+                    best[worst_idx].2,
+                    best[i].1,
+                    best[i].2,
+                ) {
                     worst_idx = i;
                 }
             }
-            if pct < worst_pct {
-                best[worst_idx] = (u, pct);
+            if is_better(pct, cost, best[worst_idx].1, best[worst_idx].2) {
+                best[worst_idx] = (u, pct, cost);
             }
         }
         if next == 0 {
@@ -2464,7 +2487,7 @@ fn run_p27_iron_pulse(slot: &HouseSlot, now: i32) -> bool {
 
     let expire = now + P27_PULSE_DURATION_FRAMES;
     let mut applied = 0usize;
-    for &(u, _) in &best {
+    for &(u, _, _) in &best {
         if u.is_none() {
             continue;
         }
@@ -2473,7 +2496,7 @@ fn run_p27_iron_pulse(slot: &HouseSlot, now: i32) -> bool {
             u,
             Prop::TintColor,
             ModifierOp::Override,
-            0xD02020,
+            0x18E898,
             P27_PULSE_DURATION_FRAMES,
             0,
             GRP_P27_PULSE_TINT,

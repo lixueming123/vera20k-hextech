@@ -284,9 +284,16 @@ fn p17_colossus_frame_and_p18_micro_dodge_stats_dodge_and_miss_notify() {
         assert_approx(m.stat_f64(tank, Stat::Armor), 1.45, 0.02, "P17 armor +45%");
         assert_approx(m.stat_f64(tank, Stat::Firepower), 1.15, 0.02, "P17 firepower +15%");
         assert_approx(m.stat_f64(tank, Stat::Speed), 0.85, 0.02, "P17 speed -15%");
-        // Wait for the 30-frame prismatic pick flash (0xD060FF) to expire so permanent metallic tint shows.
+        // Wait for the 30-frame prismatic pick flash (0xD060FF) to expire; P17 uses pure
+        // TintIntensity darkening (-0.32) with no TintColor so black outlines stay crisp.
         m.tick_n(32);
-        assert_eq!(m.stat_i64(tank, Stat::TintColor), 0xB4C4D4, "P17 metallic tint");
+        assert_eq!(m.stat_i64(tank, Stat::TintColor), 0, "P17 should not set bitwise-OR TintColor");
+        assert_approx(
+            m.stat_f64(tank, Stat::TintIntensity),
+            -0.32,
+            0.02,
+            "P17 heavy darkened armor TintIntensity",
+        );
     }
 
     // P18 Micro Dodge

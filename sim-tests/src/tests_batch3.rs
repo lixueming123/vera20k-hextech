@@ -365,22 +365,32 @@ fn g27_demolition_g28_vengeance_g29_allies_p23_to_p29() {
 #[test]
 fn p27_iron_pulse_shields_wounded_unit_and_expires() {
     let mut m = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, 311);
-    let cells = m.find_free_land_cells(m.base_cell(m.human), 6);
-    let tank = m.spawn("MTNK", m.human, cells[0]);
+    let cells = m.find_free_land_cells(m.base_cell(m.human), 12);
+    let wounded = m.spawn("MTNK", m.human, cells[0]);
+    let full_apoc = m.spawn("APOC", m.human, cells[1]);
+    // Spawn 6 cheap full-HP GIs so total units > 6: wounded MTNK + expensive full-HP APOC must both be picked!
+    for i in 0..6 {
+        let _ = m.spawn("E1", m.human, cells[2 + i]);
+    }
     m.tick_n(2);
-    m.set_health(tank, 40);
+    m.set_health(wounded, 40);
+    let apoc_hp = m.health(full_apoc).unwrap();
 
-    // Granting P27 with a wounded unit triggers the 14s (210f) damage-immunity pulse immediately!
+    // Granting P27 shields wounded MTNK first AND fills remaining slots with highest-cost full-HP units (APOC)!
     m.grant_human(id::P27_IRON_PULSE);
-    let shielded_hp = m.health(tank).unwrap();
-    assert_eq!(shielded_hp, 40);
-    m.deal_damage(tank, 100, None, "AP");
-    assert_eq!(m.health(tank).unwrap(), 40, "P27 Iron Pulse blocks damage while active");
+    m.deal_damage(wounded, 100, None, "AP");
+    assert_eq!(m.health(wounded).unwrap(), 40, "P27 Iron Pulse shields wounded unit");
+    m.deal_damage(full_apoc, 100, None, "AP");
+    assert_eq!(
+        m.health(full_apoc).unwrap(),
+        apoc_hp,
+        "P27 Iron Pulse also shields full-HP highest-cost combat units when <6 wounded"
+    );
 
     // After 215 frames (> 210f shield duration), shield expires and damage lands normally.
     m.tick_n(215);
-    m.deal_damage(tank, 20, None, "AP");
-    assert!(m.health(tank).unwrap() < 40, "P27 Iron Pulse expires after 14 game sec");
+    m.deal_damage(wounded, 20, None, "AP");
+    assert!(m.health(wounded).unwrap() < 40, "P27 Iron Pulse expires after 14 game sec");
 }
 
 #[test]
