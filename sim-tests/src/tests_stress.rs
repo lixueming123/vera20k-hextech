@@ -909,7 +909,7 @@ fn ui_wasm_click_enemy_pops_hex_icons_and_hover_shows_details() {
     let ai12_house = host.houses[2 + 11].handle;
     host.houses[2 + 11].picked = pack_picked([
         id::S01_WAR_BONDS,
-        id::G03_GHOST_ARMOR,
+        id::G04_REACTIVE_ARMOR,
         id::P10_IRON_TIDE,
         0,
     ]);
@@ -959,7 +959,7 @@ fn ui_wasm_click_enemy_pops_hex_icons_and_hover_shows_details() {
     );
     assert!(labels.iter().any(|l| l == "悬停图标查看海克斯详情"));
 
-    // Locate the 2nd Target Inspector medallion (`Hold == 7`, `x == -29`, Gold frame for G03).
+    // Locate the 2nd Target Inspector medallion (`Hold == 7`, `x == -29`, Gold frame for G04).
     let slot1_node = host
         .nodes
         .iter()
@@ -969,7 +969,7 @@ fn ui_wasm_click_enemy_pops_hex_icons_and_hover_shows_details() {
         .map(|(&h, _)| h)
         .expect("Target Inspector slot 1 Gold medallion must be visible");
 
-    // 4. Hover slot 1 -> Target tooltip pops up right above with full G03 details!
+    // 4. Hover slot 1 -> Target tooltip pops up right above with full G04 details!
     send_event_and_render(
         &mut module,
         &mut host,
@@ -984,19 +984,19 @@ fn ui_wasm_click_enemy_pops_hex_icons_and_hover_shows_details() {
     );
     let hov_labels = host.visible_labels();
     assert!(
-        hov_labels.iter().any(|l| l == "幽灵装甲"),
-        "hovering slot 1 must display G03 name, got {hov_labels:?}"
+        hov_labels.iter().any(|l| l == "尖刺装甲"),
+        "hovering slot 1 must display G04 name, got {hov_labels:?}"
     );
     assert!(
         hov_labels
             .iter()
-            .any(|l| l.contains("AI12") && l.contains("黄金") && l.contains("突袭")),
+            .any(|l| l.contains("AI12") && l.contains("黄金") && l.contains("反伤")),
         "hover tooltip tag must include owner, tier and tag: {hov_labels:?}"
     );
     assert!(
         hov_labels
             .iter()
-            .any(|l| l.contains("永久潜行")),
+            .any(|l| l.contains("护甲永久 +20%")),
         "hover tooltip must show full description"
     );
 
@@ -1013,7 +1013,7 @@ fn ui_wasm_click_enemy_pops_hex_icons_and_hover_shows_details() {
             data: Vec::new(),
         },
     );
-    assert!(!host.visible_labels().iter().any(|l| l == "幽灵装甲"));
+    assert!(!host.visible_labels().iter().any(|l| l == "尖刺装甲"));
     assert!(host.visible_labels().iter().any(|l| l.starts_with("目标 · AI12·")));
 
     // 6. Click empty ground (deselect) -> Target Inspector hides cleanly.

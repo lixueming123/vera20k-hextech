@@ -1257,7 +1257,7 @@ fn start() {
             (Prop::Backdrop, 0),
         ],
     );
-    DBG_TITLE.label("海克斯测试选卡器 v1.0 (61卡)  [Shift+F8 开关 · 仅单人局生效]");
+    DBG_TITLE.label("海克斯测试选卡器 v1.0 (60卡)  [Shift+F8 开关 · 仅单人局生效]");
     DBG_TITLE.show(false);
 
     DBG_TAB_SILVER.create(

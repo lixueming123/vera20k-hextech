@@ -61,10 +61,9 @@ pub mod id {
     pub const S07_LONG_BARRELS: u8 = 7;
     pub const S08_FIELD_SALVAGE: u8 = 8;
 
-    // Batch 1 Gold (9..=16, 31..=34)
+    // Batch 1 Gold (9..=16, 31..=34; ID 11 retired)
     pub const G01_BLOOD_BOUNTY: u8 = 9;
     pub const G02_RAD_MARTYRDOM: u8 = 10;
-    pub const G03_GHOST_ARMOR: u8 = 11;
     pub const G04_REACTIVE_ARMOR: u8 = 12;
     pub const G05_SWARM_DOCTRINE: u8 = 13;
     pub const G06_IRON_SUPPORT: u8 = 14;
@@ -165,7 +164,7 @@ pub struct AugmentDef {
     pub excl_mask: u16,
 }
 
-pub const AUGMENTS: [AugmentDef; 61] = [
+pub const AUGMENTS: [AugmentDef; 60] = [
     // ======================== SILVER (1..=8) ========================
     AugmentDef {
         id: id::S01_WAR_BONDS,
@@ -296,19 +295,6 @@ pub const AUGMENTS: [AugmentDef; 61] = [
         tag: "亡语",
         weight: 100,
         ai_weight: 100,
-        excl_mask: excl::NONE,
-    },
-    AugmentDef {
-        id: id::G03_GHOST_ARMOR,
-        tier: Tier::Gold,
-        faction: Faction::Any,
-        min_round: 1,
-        name: "幽灵装甲",
-        desc_line1: "所有己方载具获得永久潜行",
-        desc_line2: "开火或遇反隐单位/防御塔时显形",
-        tag: "突袭",
-        weight: 95,
-        ai_weight: 85,
         excl_mask: excl::NONE,
     },
     AugmentDef {
@@ -767,7 +753,7 @@ pub const AUGMENTS: [AugmentDef; 61] = [
         min_round: 1,
         name: "反制协议",
         desc_line1: "免辐射毒气，重型免心控/轻中20秒挣脱",
-        desc_line2: "超武伤-50%，8格内强制显形敌方隐身",
+        desc_line2: "受到超级武器伤害 -50%",
         tag: "反制",
         weight: 95,
         ai_weight: 85,
@@ -972,10 +958,17 @@ pub const AUGMENTS: [AugmentDef; 61] = [
     },
 ];
 
-pub fn by_id(aug_id: u8) -> Option<&'static AugmentDef> {
-    if aug_id == 0 {
-        return None;
+const ID_LUT: [u8; 64] = {
+    let mut lut = [u8::MAX; 64];
+    let mut i = 0;
+    while i < AUGMENTS.len() {
+        lut[AUGMENTS[i].id as usize] = i as u8;
+        i += 1;
     }
-    let idx = (aug_id - 1) as usize;
-    AUGMENTS.get(idx).filter(|a| a.id == aug_id)
+    lut
+};
+
+pub fn by_id(aug_id: u8) -> Option<&'static AugmentDef> {
+    let idx = *ID_LUT.get(aug_id as usize)? as usize;
+    AUGMENTS.get(idx)
 }

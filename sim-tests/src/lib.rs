@@ -2,8 +2,8 @@
 //!
 //! Loads the real compiled `mod/rules.wasm` and `mod/ui.wasm` into VERA20k's
 //! deterministic headless simulation engine against retail Red Alert 2: Yuri's Revenge
-//! rules/maps and verifies every single one of the 61 augments (`S01`–`S17`,
-//! `G01`–`G22`, `P01`–`P22`).
+//! rules/maps and verifies every single one of the 60 augments (`S01`–`S17`,
+//! `G01`–`G22` excl. retired `G03`, `P01`–`P22`).
 
 #[cfg(test)]
 mod harness;
@@ -18,7 +18,7 @@ mod tests_stress;
 
 #[cfg(test)]
 #[test]
-fn all_61_augments_are_accounted_for_in_sim_test_suite() {
+fn all_60_augments_are_accounted_for_in_sim_test_suite() {
     use hextech_data::{AUGMENTS, id};
     const COVERED: &[u8] = &[
         // Silver (17)
@@ -39,10 +39,9 @@ fn all_61_augments_are_accounted_for_in_sim_test_suite() {
         id::S15_FORTIFY_POSITION,
         id::S16_BULK_ORDER,
         id::S17_QUEST_TYCOON,
-        // Gold (22)
+        // Gold (21)
         id::G01_BLOOD_BOUNTY,
         id::G02_RAD_MARTYRDOM,
-        id::G03_GHOST_ARMOR,
         id::G04_REACTIVE_ARMOR,
         id::G05_SWARM_DOCTRINE,
         id::G06_IRON_SUPPORT,

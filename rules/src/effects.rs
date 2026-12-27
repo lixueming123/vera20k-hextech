@@ -32,7 +32,6 @@ const GRP_S04_ARMOR: i32 = 104;
 const GRP_S06_SPEED: i32 = 106;
 const GRP_S06_ROT: i32 = 107;
 const GRP_S07_RANGE: i32 = 108;
-const GRP_G03_CLOAK: i32 = 203;
 /// Shared immunity override group (`P05` Chrono/EMP immunity).
 const GRP_IMMUNITY: i32 = 204;
 const GRP_G04_ARMOR: i32 = 205;
@@ -393,18 +392,6 @@ pub fn apply_passive_modifiers(obj: Techno, cat: Category, mask: AugmentMask) {
             -1,
             0,
             GRP_S07_RANGE,
-        );
-    }
-
-    if cat == Category::Vehicle && has(mask, id::G03_GHOST_ARMOR) {
-        let _ = Modifier::new(
-            obj,
-            Prop::Cloakable,
-            ModifierOp::Override,
-            1,
-            -1,
-            0,
-            GRP_G03_CLOAK,
         );
     }
 

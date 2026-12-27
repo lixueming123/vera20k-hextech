@@ -19,7 +19,7 @@ use crate::effects::{
 };
 use crate::rules_patch::{
     GAPOWR2_TYPE, HEX_CHAIN_WH, HEX_RAD_DEATH_WH, HEX_REFLECT_WH, NANRCT2_TYPE, NAPOWR2_TYPE,
-    YAPOWR2_TYPE, YAPSYT2_TYPE, YURIPR2_TYPE,
+    YAPOWR2_TYPE, YURIPR2_TYPE,
 };
 use crate::state::{self, HouseSlot, Side};
 use crate::{EMP_CD, HEX_MISS, HEX_QUEST_DONE, LAST_STAND_ON, QUEST_PROG};
@@ -63,8 +63,6 @@ pub const GRP_P21_TINT: i32 = 548;
 pub const GRP_P22_BUILD: i32 = 549;
 pub const GRP_P22_FIRE: i32 = 550;
 pub const GRP_P22_ARMOR: i32 = 551;
-pub const GRP_G14_DECLOAK: i32 = 552;
-pub const GRP_BLDG_DECLOAK: i32 = 553;
 
 const POWER_POLL_INTERVAL_FRAMES: i32 = 60;       // S13: 4 game sec
 const TYCOON_SUBSIDY_FRAMES: i32 = 900;           // S17: 60 game sec
@@ -89,22 +87,6 @@ const CONYARDS: &[&str] = &["GACNST", "NACNST", "YACNST"];
 const MCVS: &[&str] = &["AMCV", "SMCV", "PCV"];
 const SHIPYARDS: &[&str] = &["GAYARD", "NAYARD", "YAYARD"];
 const WAR_FACTORIES: &[&str] = &["GAWEAP", "NAWEAP", "YAWEAP"];
-/// Completed, online detector buildings that reveal cloaked enemies via `ForceDecloak`
-/// (guarantees land anti-stealth towers & radars work even in strict vanilla YR mode
-/// where Westwood's `AddSensorArrayAt` skips player-built `SensorArray=yes` buildings).
-const DETECTOR_BUILDINGS: [(&str, i64); 11] = [
-    ("GAPILL", 6 * 256),
-    ("NALASR", 6 * 256),
-    ("YAGGUN", 6 * 256),
-    ("ATESLA", 7 * 256),
-    ("TESLA", 7 * 256),
-    ("YAPSYT", 7 * 256),
-    (YAPSYT2_TYPE, 7 * 256),
-    ("GAAIRC", 8 * 256),
-    ("AMRADR", 8 * 256),
-    ("NARADR", 8 * 256),
-    ("NAPSIS", 10 * 256),
-];
 const HERO_TYPES: &[&str] = &[
     "TANY",
     "BORIS",
@@ -1337,11 +1319,6 @@ pub fn tick_periodic_b2(now: i32) {
     if budget_left() >= 150_000 {
         tick_stasis_field_staggered();
     }
-
-    // G14 anti-stealth aura + land detector-building ForceDecloak guarantee (staggered, zero cost when no stealth exists).
-    if budget_left() >= 150_000 {
-        tick_anti_stealth_staggered();
-    }
 }
 
 // ------------------------------------------------------------ S12 & S17
@@ -2345,231 +2322,6 @@ fn run_stasis_field_for_house(house: House) {
             break;
         }
         eafter = next;
-    }
-}
-
-// ------------------------------------------------------------ Anti-stealth (G14 + Detector Buildings)
-
-fn tick_anti_stealth_staggered() {
-    let slots = state::active_slots();
-    if slots.is_empty() {
-        return;
-    }
-
-    let mut g03_count = 0usize;
-    for slot in slots {
-        if get(slot.house(), Prop::IsDefeated) != Ok(1) && has(slot.mask(), id::G03_GHOST_ARMOR) {
-            g03_count += 1;
-        }
-    }
-
-    let needs_scan = |slot: &HouseSlot| -> bool {
-        if get(slot.house(), Prop::IsDefeated) == Ok(1) {
-            return false;
-        }
-        has(slot.mask(), id::G14_COUNTER_PROTOCOL)
-            || g03_count >= 2
-            || (g03_count == 1 && !has(slot.mask(), id::G03_GHOST_ARMOR))
-    };
-
-    let mut active_scanners = 0usize;
-    for slot in slots {
-        if needs_scan(slot) {
-            active_scanners += 1;
-        }
-    }
-    if active_scanners == 0 {
-        return;
-    }
-
-    let cycles = (active_scanners + 3) / 4;
-    let dur = ((cycles as i32) * 15 + 30).clamp(45, 135);
-    let start = (state::DECLOAK_HOUSE_IDX.load(Relaxed) as usize) % slots.len();
-    let mut processed = 0usize;
-    let mut next_idx = start;
-    for offset in 0..slots.len() {
-        if processed >= 4 || budget_left() < 150_000 {
-            break;
-        }
-        let idx = (start + offset) % slots.len();
-        next_idx = (idx + 1) % slots.len();
-        let slot = &slots[idx];
-        if !needs_scan(slot) {
-            continue;
-        }
-        run_anti_stealth_for_house(slot.house(), has(slot.mask(), id::G14_COUNTER_PROTOCOL), dur);
-        processed += 1;
-    }
-    state::DECLOAK_HOUSE_IDX.store(next_idx as u32, Relaxed);
-}
-
-fn collect_enemy_stealth_units(house: House, out: &mut [(Techno, i64, i64); 64]) -> usize {
-    let mut count = 0usize;
-    let mut buf = [0i64; 64];
-    for prop in [Prop::Cloakable, Prop::Cloaked] {
-        if count >= out.len() || budget_left() < 110_000 {
-            break;
-        }
-        let mut after = 0;
-        for _ in 0..2 {
-            if count >= out.len() || budget_left() < 110_000 {
-                break;
-            }
-            let Ok((n, next)) = Find::objects()
-                .seen_by(house)
-                .where_prop(Prop::Relation, Op::Eq, Relation::Enemy as i64)
-                .where_prop(Prop::OnMap, Op::Eq, 1)
-                .where_prop(prop, Op::Eq, 1)
-                .page(&mut buf, after)
-            else {
-                break;
-            };
-            for &raw in &buf[..n] {
-                if count >= out.len() {
-                    break;
-                }
-                let u = Techno(raw);
-                if out[..count].iter().any(|&(existing, _, _)| existing == u) {
-                    continue;
-                }
-                if let (Ok(ux), Ok(uy)) = (get(u, Prop::X), get(u, Prop::Y)) {
-                    out[count] = (u, ux, uy);
-                    count += 1;
-                }
-            }
-            if next == 0 {
-                break;
-            }
-            after = next;
-        }
-    }
-    count
-}
-
-fn run_anti_stealth_for_house(house: House, has_g14: bool, dur: i32) {
-    let mut stealth = [(Techno(NO_HANDLE), 0i64, 0i64); 64];
-    let scount = collect_enemy_stealth_units(house, &mut stealth);
-    if scount == 0 {
-        return;
-    }
-
-    // 1. G14 Counter Protocol: ANY friendly unit or completed non-wall building reveals
-    //    enemy stealth units within 8 cells (2048 leptons) via `Prop::ForceDecloak`.
-    if has_g14 {
-        const G14_RADIUS_SQ: i64 = 2048 * 2048;
-        let mut anchors = [(0i64, 0i64); 128];
-        let mut acount = 0usize;
-        let mut buf = [0i64; 64];
-        let mut after = 0;
-        for _ in 0..3 {
-            if acount >= anchors.len() || budget_left() < 100_000 {
-                break;
-            }
-            let Ok((n, next)) = Find::objects()
-                .owned_by(house)
-                .where_prop(Prop::OnMap, Op::Eq, 1)
-                .page(&mut buf, after)
-            else {
-                break;
-            };
-            for &raw in &buf[..n] {
-                if acount >= anchors.len() {
-                    break;
-                }
-                let obj = Techno(raw);
-                if object_category(obj) == Some(Category::Building)
-                    && (is_wall_building(obj) || get(obj, Prop::UnderConstruction).unwrap_or(0) != 0)
-                {
-                    continue;
-                }
-                if let (Ok(ax), Ok(ay)) = (get(obj, Prop::X), get(obj, Prop::Y)) {
-                    anchors[acount] = (ax, ay);
-                    acount += 1;
-                }
-            }
-            if next == 0 {
-                break;
-            }
-            after = next;
-        }
-        if acount > 0 {
-            for &(enemy, ex, ey) in &stealth[..scount] {
-                for &(ax, ay) in &anchors[..acount] {
-                    let dx = ex - ax;
-                    let dy = ey - ay;
-                    if dx * dx + dy * dy <= G14_RADIUS_SQ {
-                        let _ = Modifier::new(
-                            enemy,
-                            Prop::ForceDecloak,
-                            ModifierOp::Override,
-                            1,
-                            dur,
-                            0,
-                            GRP_G14_DECLOAK,
-                        );
-                        break;
-                    }
-                }
-            }
-        }
-        return;
-    }
-
-    // 2. Standard detector buildings (defenses + radars): guarantees online player-built
-    //    towers/radars decloak enemy stealth vehicles even in strict vanilla YR mode.
-    let mut detectors = [(0i64, 0i64, 0i64); 32];
-    let mut dcount = 0usize;
-    for &(bname, radius) in &DETECTOR_BUILDINGS {
-        if dcount >= detectors.len() || budget_left() < 100_000 {
-            break;
-        }
-        let Ok(ty) = TypeRef::techno_type(bname) else {
-            continue;
-        };
-        let mut buf = [NO_HANDLE; 8];
-        if let Ok((n, _)) = Find::objects()
-            .owned_by(house)
-            .of_type(ty)
-            .where_prop(Prop::OnMap, Op::Eq, 1)
-            .where_prop(Prop::UnderConstruction, Op::Eq, 0)
-            .page(&mut buf, 0)
-        {
-            let r_sq = radius * radius;
-            for &raw in &buf[..n] {
-                if dcount >= detectors.len() {
-                    break;
-                }
-                let b = Techno(raw);
-                if get(b, Prop::Online).unwrap_or(1) == 0 {
-                    continue;
-                }
-                if let (Ok(bx), Ok(by)) = (get(b, Prop::X), get(b, Prop::Y)) {
-                    detectors[dcount] = (bx, by, r_sq);
-                    dcount += 1;
-                }
-            }
-        }
-    }
-    if dcount == 0 {
-        return;
-    }
-    for &(enemy, ex, ey) in &stealth[..scount] {
-        for &(bx, by, r_sq) in &detectors[..dcount] {
-            let dx = ex - bx;
-            let dy = ey - by;
-            if dx * dx + dy * dy <= r_sq {
-                let _ = Modifier::new(
-                    enemy,
-                    Prop::ForceDecloak,
-                    ModifierOp::Override,
-                    1,
-                    dur,
-                    0,
-                    GRP_BLDG_DECLOAK,
-                );
-                break;
-            }
-        }
     }
 }
 

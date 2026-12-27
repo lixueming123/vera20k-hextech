@@ -518,19 +518,16 @@ fn effective_weight(def: &AugmentDef, slot: &HouseSlot, ctx: &DraftCtx, for_ai: 
     }
 }
 
-/// Single-query check whether any living enemy house of `house` is Yuri
-/// or owns `G03_GHOST_ARMOR` (both strongly countered by `G14_COUNTER_PROTOCOL`).
+/// Single-query check whether any living enemy house of `house` is Yuri.
 fn has_living_yuri_enemy(house: House) -> bool {
-    let mut has_any_target = false;
+    let mut has_any_yuri = false;
     for other in state::active_slots() {
-        if other.house() != house
-            && (other.side() == Side::Yuri || other.mask().has(id::G03_GHOST_ARMOR))
-        {
-            has_any_target = true;
+        if other.house() != house && other.side() == Side::Yuri {
+            has_any_yuri = true;
             break;
         }
     }
-    if !has_any_target {
+    if !has_any_yuri {
         return false;
     }
     let mut buf = [NO_HANDLE; hextech_data::MAX_HOUSES];
@@ -546,9 +543,7 @@ fn has_living_yuri_enemy(house: House) -> bool {
         for &raw in &buf[..n] {
             let eh = House(raw);
             if let Some(eslot) = state::slot_of(eh) {
-                if (eslot.side() == Side::Yuri || eslot.mask().has(id::G03_GHOST_ARMOR))
-                    && get(eh, Prop::IsDefeated) != Ok(1)
-                {
+                if eslot.side() == Side::Yuri && get(eh, Prop::IsDefeated) != Ok(1) {
                     return true;
                 }
             }

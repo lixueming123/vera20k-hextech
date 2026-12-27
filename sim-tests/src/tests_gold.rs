@@ -86,18 +86,16 @@ fn g02_rad_martyrdom_damages_nearby_enemies_only() {
 }
 
 #[test]
-fn g03_ghost_armor_g04_reactive_armor_g07_overclock_loader() {
+fn g04_reactive_armor_g07_overclock_loader() {
     let mut m = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, 203);
     let cells = m.find_free_land_cells(m.base_cell(m.human), 6);
     let tank = m.spawn("MTNK", m.human, cells[0]);
     let enemy_tank = m.spawn("HTNK", m.enemy, cells[1]);
     m.tick();
 
-    m.grant_human(id::G03_GHOST_ARMOR);
     m.grant_human(id::G04_REACTIVE_ARMOR);
     m.grant_human(id::G07_OVERCLOCK_LOADER);
 
-    assert_eq!(m.stat_i64(tank, Stat::Cloakable), 1, "G03 cloaks vehicles");
     assert_approx(m.stat_f64(tank, Stat::Armor), 1.20, 0.02, "G04 armor +20%");
     assert_approx(m.stat_f64(tank, Stat::Rof), 0.77, 0.02, "G07 ROF x0.77");
     assert_approx(m.stat_f64(tank, Stat::Speed), 0.90, 0.02, "G07 speed x0.90");
@@ -691,111 +689,5 @@ fn g22_bone_forge_yuri_gold_buffs_brutes_and_rises_from_slain_paid_infantry() {
         m.count_type(m.human, "BRUTE"),
         1,
         "G22 must NEVER spawn Brutes from dying SLAV slaves"
-    );
-}
-
-#[test]
-fn land_anti_stealth_rules_patch_and_g14_force_decloak_counter_g03_ghost_armor() {
-    let mut m = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, 216);
-
-    // 1. Verify on_rules patched land Sensors onto dogs, Yuri, defenses, radars, and P09 clones!
-    {
-        let rules = &m.scene.runtime.resources.rules;
-        for (unit, min_sight) in [
-            ("ADOG", 6u8),
-            ("DOG", 6),
-            ("YURI", 6),
-            ("YURI2", 6),
-            ("YURIPR", 6),
-            ("YURIPR2", 6),
-        ] {
-            let obj = rules.object(unit).unwrap_or_else(|| panic!("missing {unit}"));
-            assert!(obj.sensors, "{unit} must have Sensors=yes");
-            assert!(
-                obj.sensors_sight >= min_sight,
-                "{unit} SensorsSight must be >= {min_sight} (got {})",
-                obj.sensors_sight
-            );
-        }
-        for (bldg, min_sight) in [
-            ("GAPILL", 6u8),
-            ("NALASR", 6),
-            ("YAGGUN", 6),
-            ("ATESLA", 7),
-            ("TESLA", 7),
-            ("YAPSYT", 7),
-            ("YAPSYT2", 7),
-            ("GAAIRC", 8),
-            ("AMRADR", 8),
-            ("NARADR", 8),
-            ("NAPSIS", 15),
-        ] {
-            let obj = rules.object(bldg).unwrap_or_else(|| panic!("missing {bldg}"));
-            assert!(obj.sensor_array && obj.sensors, "{bldg} must have SensorArray=yes & Sensors=yes");
-            assert!(
-                obj.sensors_sight >= min_sight,
-                "{bldg} SensorsSight must be >= {min_sight} (got {})",
-                obj.sensors_sight
-            );
-        }
-    }
-
-    // 2. Verify mobile Allied Attack Dog (`ADOG`) stamps native fog sensor circle at its cell.
-    let cells = m.find_free_land_cells(m.base_cell(m.human), 14);
-    let anchor = cells[0];
-    let dog = m.spawn("ADOG", m.human, anchor);
-    m.tick_n(3);
-    {
-        let sim = m.scene.sim();
-        assert!(
-            sim.fog().has_sensor_for_house(m.human, anchor.0, anchor.1),
-            "ADOG must natively deposit a fog sensor circle at its cell"
-        );
-    }
-    // Remove dog so subsequent tests isolate detector-building and G14 ForceDecloak cleanly.
-    m.scene.runtime.simulation.despawn_entity_for_test(dog);
-
-    // 3. Give enemy G03 Ghost Armor and verify built Allied Pillbox (`GAPILL`) forces near
-    //    enemy stealth tank to decloak (`Stat::ForceDecloak == 1`) while leaving far tank alone.
-    let pillbox = m.spawn("GAPILL", m.human, anchor);
-    let near_stealth = m.spawn_near("APOC", m.enemy, (anchor.0 + 3, anchor.1));
-    let far_stealth = m.spawn_near("APOC", m.enemy, (anchor.0 + 16, anchor.1 + 16));
-    m.tick_n(2);
-    m.grant_enemy(id::G03_GHOST_ARMOR);
-    m.tick_n(35);
-    assert_eq!(m.stat_i64(near_stealth, Stat::Cloakable), 1, "enemy tank has G03 Cloakable");
-    assert_eq!(
-        m.stat_i64(near_stealth, Stat::ForceDecloak),
-        1,
-        "GAPILL detector building forces enemy stealth tank within 6 cells to decloak"
-    );
-    assert_eq!(
-        m.stat_i64(far_stealth, Stat::ForceDecloak),
-        0,
-        "GAPILL must NOT decloak enemy stealth tank > 6 cells away"
-    );
-
-    // 4. Despawn Pillbox and place a regular non-detector tank (`MTNK`) + grant `G14_COUNTER_PROTOCOL`:
-    //    G14's 8-cell aura forces near enemy stealth tank to decloak while leaving far tank alone!
-    m.scene.runtime.simulation.despawn_entity_for_test(pillbox);
-    m.tick_n(50); // let previous 45-frame detector modifier expire
-    assert_eq!(
-        m.stat_i64(near_stealth, Stat::ForceDecloak),
-        0,
-        "ForceDecloak expires cleanly once Pillbox is gone"
-    );
-
-    let _spotter_tank = m.spawn_near("MTNK", m.human, anchor);
-    m.grant_human(id::G14_COUNTER_PROTOCOL);
-    m.tick_n(35);
-    assert_eq!(
-        m.stat_i64(near_stealth, Stat::ForceDecloak),
-        1,
-        "G14 Counter Protocol decloaks enemy stealth tank within 8 cells of any friendly unit"
-    );
-    assert_eq!(
-        m.stat_i64(far_stealth, Stat::ForceDecloak),
-        0,
-        "G14 must NOT decloak enemy stealth tank > 8 cells away"
     );
 }

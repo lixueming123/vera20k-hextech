@@ -5,7 +5,7 @@ name = "hextech-sim-tests"
 version = "1.0.0"
 edition = "2024"
 publish = false
-description = "Full end-to-end VERA20k simulation test suite covering all 61 Hextech Protocol augments"
+description = "Full end-to-end VERA20k simulation test suite covering all 60 Hextech Protocol augments"
 
 [dependencies]
 hextech-data = { path = "../data" }

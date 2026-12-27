@@ -111,7 +111,6 @@ pub const fn augment_icon_kind(aug_id: u8) -> IconKind {
         | id::P21_STASIS_FIELD => IconKind::Defense,
         id::S05_RECON_COMMAND
         | id::S06_BLITZ_MARCH
-        | id::G03_GHOST_ARMOR
         | id::G15_IRON_CHARGE
         | id::G21_IFV_ARMOR
         | id::P05_CHRONO_VANGUARD
@@ -474,15 +473,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_ids_and_lookup_are_contiguous_and_unique() {
-        assert_eq!(AUGMENTS.len(), 61);
+    fn catalog_ids_and_lookup_are_unique() {
+        assert_eq!(AUGMENTS.len(), 60);
         let mut silver = 0;
         let mut gold = 0;
         let mut prism = 0;
-        for (i, def) in AUGMENTS.iter().enumerate() {
-            let expected_id = (i + 1) as u8;
-            assert_eq!(def.id, expected_id, "augment at index {i} has wrong id");
-            let looked = by_id(expected_id).expect("by_id must find every augment");
+        let mut seen = [false; 64];
+        for def in &AUGMENTS {
+            assert!(def.id > 0 && (def.id as usize) < seen.len());
+            assert!(!seen[def.id as usize], "duplicate augment id {}", def.id);
+            seen[def.id as usize] = true;
+            let looked = by_id(def.id).expect("by_id must find every augment");
             assert_eq!(looked.id, def.id);
             assert_eq!(looked.name, def.name);
             assert!(!def.name.is_empty());
@@ -497,8 +498,9 @@ mod tests {
                 Tier::Prismatic => prism += 1,
             }
         }
-        assert_eq!((silver, gold, prism), (17, 22, 22));
+        assert_eq!((silver, gold, prism), (17, 21, 22));
         assert!(by_id(0).is_none());
+        assert!(by_id(11).is_none()); // retired G03
         assert!(by_id(62).is_none());
     }
 
