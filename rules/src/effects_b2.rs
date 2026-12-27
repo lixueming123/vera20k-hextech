@@ -3,7 +3,7 @@
 use core::sync::atomic::Ordering::Relaxed;
 
 use hextech_data::{
-    AugmentMask, G18_QUEST_TARGET, Line, S17_QUEST_TARGET, id, pack_quest_prog,
+    AugmentMask, G18_QUEST_TARGET, Line, S17_QUEST_TARGET, id, pack_quest_prog_full,
 };
 use vera20k_sdk::prelude::*;
 use vera20k_sdk::{
@@ -18,11 +18,11 @@ use crate::effects::{
     object_category, preserve_unit_state, spawn_near_compact, spawn_unit_for_house,
 };
 use crate::rules_patch::{
-    GAPOWR2_TYPE, HEX_CHAIN_WH, HEX_RAD_DEATH_WH, HEX_REFLECT_WH, NANRCT2_TYPE, NAPOWR2_TYPE,
-    YAPOWR2_TYPE, YURIPR2_TYPE,
+    GAPOWR2_TYPE, HEX_BURST_WH, HEX_CHAIN_WH, HEX_ORBITAL_WH, HEX_RAD_DEATH_WH, HEX_REFLECT_WH,
+    NANRCT2_TYPE, NAPOWR2_TYPE, YAPOWR2_TYPE, YURIPR2_TYPE,
 };
 use crate::state::{self, HouseSlot, Side};
-use crate::{EMP_CD, HEX_MISS, HEX_QUEST_DONE, LAST_STAND_ON, QUEST_PROG};
+use crate::{EMP_CD, HEX_MISS, HEX_QUEST_DONE, LAST_STAND_ON, QUEST_PROG, effects_b3};
 
 // Distinct Batch 2 modifier groups (never collide with Batch 1 groups 102..400).
 pub const GRP_S12_ARMOR: i32 = 512;
@@ -87,7 +87,7 @@ const CONYARDS: &[&str] = &["GACNST", "NACNST", "YACNST"];
 const MCVS: &[&str] = &["AMCV", "SMCV", "PCV"];
 const SHIPYARDS: &[&str] = &["GAYARD", "NAYARD", "YAYARD"];
 const WAR_FACTORIES: &[&str] = &["GAWEAP", "NAWEAP", "YAWEAP"];
-const HERO_TYPES: &[&str] = &[
+pub(crate) const HERO_TYPES: &[&str] = &[
     "TANY",
     "BORIS",
     "YURIPR",
@@ -96,7 +96,7 @@ const HERO_TYPES: &[&str] = &[
     "PTROOP",
     "CIVAN",
 ];
-const SUPERWEAPON_BUILDINGS: [(&str, &str); 6] = [
+pub(crate) const SUPERWEAPON_BUILDINGS: [(&str, &str); 6] = [
     ("NAMISL", "NukeSpecial"),
     ("GAWEAT", "LightningStormSpecial"),
     ("YAPPET", "PsychicDominatorSpecial"),
@@ -143,7 +143,9 @@ pub fn on_augment_picked_b2(slot: &HouseSlot, aug_id: u8, now: i32) {
         id::P22_BACK_TO_BASICS => {
             apply_back_to_basics(slot);
         }
-        _ => {}
+        _ => {
+            effects_b3::on_augment_picked_b3(slot, aug_id, now);
+        }
     }
 }
 
@@ -510,24 +512,27 @@ pub fn decide_fatal_building(mut d: FatalDamageDecision) {
     let Some(slot) = state::slot_of(victim_house) else {
         return;
     };
+    let killer = d.killer();
+    let cost = victim
+        .type_ref()
+        .and_then(|ty| get(ty, Prop::Cost))
+        .unwrap_or(0)
+        .max(0) as i32;
+
+    // Batch 3 building death hooks (`S25 YAREFN`, `G27`, `P28`) run even if victim lacks `S14`.
+    effects_b3::on_fatal_building_b3(victim, victim_house, killer, cost);
+
     if !has(slot.mask(), id::S14_WAR_INSURANCE) {
         return;
     }
 
     // Ignore self-destruction (force-firing own buildings) and free/wall structures.
-    let killer = d.killer();
     if !killer.is_none() && killer.owner() == Ok(victim_house) {
         return;
     }
     if is_free_unit(victim) || is_wall_building(victim) {
         return;
     }
-
-    let cost = victim
-        .type_ref()
-        .and_then(|ty| get(ty, Prop::Cost))
-        .unwrap_or(0)
-        .max(0) as i32;
     let refund = if cost > 150 {
         ((cost * 30) / 100).clamp(50, 1500)
     } else {
@@ -932,16 +937,22 @@ pub fn on_hit_damage(event: TakeDamageEvent) {
         return;
     }
     let att_mask = state::house_mask(att_house);
-    if !has(att_mask, id::G20_TESLA_PARALYSIS) && !has(att_mask, id::P19_CHAIN_LIGHTNING) {
+    if !has(att_mask, id::G20_TESLA_PARALYSIS)
+        && !has(att_mask, id::P19_CHAIN_LIGHTNING)
+        && !has(att_mask, id::P25_LIFE_LEECH)
+        && !has(att_mask, id::P28_PLUNDER_PROTOCOL)
+    {
         return;
     }
 
-    // Never re-trigger off chain, reflect, or radiation-martyrdom warheads.
+    // Never re-trigger off chain, burst, reflect, orbital, or radiation-martyrdom warheads.
     let wh = event.warhead();
     let chain_id = lookup(NameKind::Warhead, HEX_CHAIN_WH).unwrap_or(-2);
     let reflect_id = lookup(NameKind::Warhead, HEX_REFLECT_WH).unwrap_or(-3);
     let rad_id = lookup(NameKind::Warhead, HEX_RAD_DEATH_WH).unwrap_or(-4);
-    if wh == chain_id || wh == reflect_id || wh == rad_id {
+    let burst_id = lookup(NameKind::Warhead, HEX_BURST_WH).unwrap_or(-5);
+    let orbital_id = lookup(NameKind::Warhead, HEX_ORBITAL_WH).unwrap_or(-6);
+    if wh == chain_id || wh == reflect_id || wh == rad_id || wh == burst_id || wh == orbital_id {
         return;
     }
 
@@ -951,6 +962,7 @@ pub fn on_hit_damage(event: TakeDamageEvent) {
     }
 
     let now = frame();
+    effects_b3::on_hit_damage_b3(&event, attacker, att_house, att_mask, victim, dmg, now);
 
     // G20: Soviet Tesla Coil / Trooper / Tank paralyzes enemy ground vehicles for 3s (12s immunity).
     if has(att_mask, id::G20_TESLA_PARALYSIS)
@@ -1222,6 +1234,7 @@ pub fn tick_periodic_b2(now: i32) {
             any_last_stand = true;
         }
         if has(mask, id::S12_VEIN_RESONANCE)
+            || has(mask, id::S25_SLAVE_CONTRACT)
             || (has(mask, id::S17_QUEST_TYCOON) && slot.s17_done.load(Relaxed) == 0)
         {
             any_miner_tracking = true;
@@ -1240,8 +1253,9 @@ pub fn tick_periodic_b2(now: i32) {
             continue;
         }
 
-        // S12 / S17: Live harvester & slave storage unload tracking (15-frame cadence).
+        // S12 / S17 / S25: Live harvester & slave storage unload tracking (15-frame cadence).
         if has(mask, id::S12_VEIN_RESONANCE)
+            || has(mask, id::S25_SLAVE_CONTRACT)
             || (has(mask, id::S17_QUEST_TYCOON) && slot.s17_done.load(Relaxed) == 0)
         {
             tick_miner_unloads(slot, now);
@@ -1329,6 +1343,7 @@ fn tick_miner_unloads(slot: &HouseSlot, now: i32) {
     let has_s12 = has(mask, id::S12_VEIN_RESONANCE);
     let track_s17 = has(mask, id::S17_QUEST_TYCOON) && slot.s17_done.load(Relaxed) == 0;
     let mut total_unloaded = 0i32;
+    let mut slave_unloaded = 0i32;
 
     for type_name in ["CMIN", "HARV", "SLAV"] {
         if budget_left() < 100_000 {
@@ -1339,17 +1354,24 @@ fn tick_miner_unloads(slot: &HouseSlot, now: i32) {
         };
         let mut buf = [NO_HANDLE; 32];
         let n = collect_owned_of_type(house, ty, &mut buf);
+        let is_slav = type_name == "SLAV";
         for &raw in &buf[..n] {
             let unit = Techno(raw);
             if let Ok(cur) = get(unit, Prop::Storage) {
                 let delta = state::update_miner_storage(unit, cur as i32, now);
                 if delta > 0 {
                     total_unloaded += delta;
+                    if is_slav {
+                        slave_unloaded += delta;
+                    }
                 }
             }
         }
     }
 
+    if slave_unloaded > 0 {
+        effects_b3::on_slave_unloaded(slot, slave_unloaded);
+    }
     if total_unloaded <= 0 {
         return;
     }
@@ -1450,17 +1472,22 @@ fn complete_g18_slayer(slot: &HouseSlot) {
     }
 }
 
-fn sync_quest_var(slot: &HouseSlot) {
-    let packed = pack_quest_prog(
+pub(crate) fn sync_quest_var(slot: &HouseSlot) {
+    let packed = pack_quest_prog_full(
         slot.s17_bales.load(Relaxed) as u16,
         slot.s17_done.load(Relaxed) != 0,
         slot.g18_kills.load(Relaxed) as u16,
         slot.g18_done.load(Relaxed) != 0,
+        slot.s22_paid_count.load(Relaxed) as u8,
+        slot.g27_bldg_kills.load(Relaxed) as u8,
+        slot.g27_done.load(Relaxed) != 0,
+        slot.p26_peak.load(Relaxed) as u8,
+        slot.p26_done.load(Relaxed) != 0,
     );
     let _ = QUEST_PROG.set(slot.house(), packed);
 }
 
-fn broadcast_quest_done(slot: &HouseSlot, aug_id: u8) {
+pub(crate) fn broadcast_quest_done(slot: &HouseSlot, aug_id: u8) {
     let hidx = slot.house_index.load(Relaxed) as u8;
     let payload = [hidx, aug_id];
     for viewer in state::active_slots() {
@@ -2364,7 +2391,7 @@ fn reset_all_superweapons(house: House) {
 
 // ------------------------------------------------------------ Rules helpers
 
-fn is_enemy_house(viewpoint: House, other: House) -> bool {
+pub(crate) fn is_enemy_house(viewpoint: House, other: House) -> bool {
     if viewpoint == other || other.is_none() {
         return false;
     }
@@ -2400,7 +2427,7 @@ fn has_any_type_excluding(house: House, names: &[&str], exclude: Techno) -> bool
     false
 }
 
-fn rule_truthy(obj: Techno, key: &str) -> bool {
+pub(crate) fn rule_truthy(obj: Techno, key: &str) -> bool {
     let Ok(ty_raw) = get(obj, Prop::Type) else {
         return false;
     };
@@ -2425,11 +2452,11 @@ fn is_harvester_or_slave_miner(obj: Techno) -> bool {
         || rule_truthy(obj, "ResourceGatherer")
 }
 
-fn is_defense_building(obj: Techno) -> bool {
+pub(crate) fn is_defense_building(obj: Techno) -> bool {
     rule_truthy(obj, "IsBaseDefense")
 }
 
-fn is_wall_building(obj: Techno) -> bool {
+pub(crate) fn is_wall_building(obj: Techno) -> bool {
     rule_truthy(obj, "Wall")
 }
 
@@ -2455,7 +2482,7 @@ fn is_garrisonable_building(obj: Techno) -> bool {
     false
 }
 
-fn is_production_factory(producer: Techno) -> bool {
+pub(crate) fn is_production_factory(producer: Techno) -> bool {
     if producer.is_none() || get(producer, Prop::OnMap) != Ok(1) {
         return false;
     }
@@ -2485,7 +2512,7 @@ fn is_production_factory(producer: Techno) -> bool {
     false
 }
 
-fn has_build_limit(obj: Techno) -> bool {
+pub(crate) fn has_build_limit(obj: Techno) -> bool {
     let Ok(ty_raw) = get(obj, Prop::Type) else {
         return false;
     };

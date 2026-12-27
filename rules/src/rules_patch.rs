@@ -1,4 +1,4 @@
-//! Rules-stage INI setup (`on_rules`) for Hextech Protocol v1.0:
+//! Rules-stage INI setup (`on_rules`) for Hextech Protocol v2.0:
 //! - `P09_PSYCHIC_OVERCLOCK`: clones `YURI` -> `YURI2`, `YURIPR` -> `YURIPR2`,
 //!   `YAPSYT` -> `YAPSYT2`, `MIND` -> `MIND2` with doubled mind-control capacity
 //!   and raises `[CombatDamage] OverloadCount` for clean 6-safe-captive `MIND2`.
@@ -6,7 +6,7 @@
 //!   `NANRCT` -> `NANRCT2`, `YAPOWR` -> `YAPOWR2` with 1.5x `Power` (and 1.5x
 //!   `ExtraPower` for Bio-Reactor) and appends all 4 to `[General] PrerequisitePower`.
 //! - Custom warheads: `HexReflectWH` (`G04`), `HexOrbitalWH` (`P04`),
-//!   `HexRadDeathWH` (`G02`), `HexChainWH` (`P19`).
+//!   `HexRadDeathWH` (`G02`), `HexChainWH` (`P19`), `HexBurstWH` (`P24`).
 
 use hextech_data::Line;
 use vera20k_sdk::ini;
@@ -31,6 +31,8 @@ pub const HEX_ORBITAL_WH: &str = "HexOrbitalWH";
 pub const HEX_RAD_DEATH_WH: &str = "HexRadDeathWH";
 /// Dedicated chain-lightning warhead for `P19_CHAIN_LIGHTNING` (skips crits/reflect/re-chain).
 pub const HEX_CHAIN_WH: &str = "HexChainWH";
+/// Dedicated chain-detonation warhead for `P24_CHAIN_DETONATION` (skips crits/leech/reflect/re-chain).
+pub const HEX_BURST_WH: &str = "HexBurstWH";
 
 /// Fast ROF cap for doubled multi-target mind-control weapons.
 const FAST_MC_ROF_CAP: i64 = 15;
@@ -416,6 +418,7 @@ pub fn apply_rules_patches() {
     register_orbital_warhead();
     register_rad_death_warhead();
     register_chain_warhead();
+    register_burst_warhead();
 }
 
 fn clone_power_plant(src: &str, dst: &str, list_slot: &str) -> bool {
@@ -541,6 +544,19 @@ fn register_chain_warhead() {
     let _ = Rules::set(HEX_CHAIN_WH, "AffectsAllies", "no");
     let _ = Rules::set(HEX_CHAIN_WH, "Sparky", "yes");
     let _ = Rules::set(HEX_CHAIN_WH, "Bright", "yes");
+}
+
+fn register_burst_warhead() {
+    let _ = Rules::set("Warheads", "905", HEX_BURST_WH);
+    let _ = Rules::set(
+        HEX_BURST_WH,
+        "Verses",
+        "100%,100%,100%,85%,80%,75%,25%,25%,25%,0%,0%",
+    );
+    let _ = Rules::set(HEX_BURST_WH, "CellSpread", "0");
+    let _ = Rules::set(HEX_BURST_WH, "AffectsAllies", "no");
+    let _ = Rules::set(HEX_BURST_WH, "Sparky", "yes");
+    let _ = Rules::set(HEX_BURST_WH, "Bright", "yes");
 }
 
 #[allow(clippy::too_many_arguments)]

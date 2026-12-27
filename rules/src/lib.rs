@@ -1,4 +1,4 @@
-//! Hextech Protocol v1.0 — `rules.wasm` (lockstep simulation module).
+//! Hextech Protocol v2.0 — `rules.wasm` (lockstep simulation module).
 //!
 //! Runs identically on every peer (desktop and browser), automatically
 //! serialized into saves and included in multiplayer frame checksums.
@@ -7,6 +7,7 @@
 mod draft;
 mod effects;
 mod effects_b2;
+mod effects_b3;
 mod rules_patch;
 mod state;
 
@@ -32,6 +33,7 @@ vera20k_sdk::vars! {
     pub static SECRET_UNTIL: HouseVar = ("HexSecUntil", Private, 0);
     pub static QUEST_PROG: HouseVar = ("HexQuestProg", Public, 0);
     pub static LAST_STAND_ON: HouseVar = ("HexLastStand", Public, 0);
+    pub static FATE_SUB: HouseVar = ("HexFateSub", Public, 0);
     pub static NATIVE_SW_TIMERS: GlobalVar = ("HexNativeSw", Public, 0);
     pub static SECOND_WIND_USED: ObjectVar = ("HexSWUsed", Private, 0);
     pub static FREE_UNIT: ObjectVar = ("HexFreeUnit", Private, 0);
@@ -39,6 +41,14 @@ vera20k_sdk::vars! {
     pub static FRENZY_STACKS: ObjectVar = ("HexFrenzy", Private, 0);
     pub static SALVO_STATE: ObjectVar = ("HexSalvo", Private, 0);
     pub static EMP_CD: ObjectVar = ("HexEmpCd", Private, 0);
+    pub static CAP_PAID: ObjectVar = ("HexCapPaid", Private, 0);
+    pub static SPY_PAID: ObjectVar = ("HexSpyPaid", Private, 0);
+    pub static OIL_PAID: ObjectVar = ("HexOilPaid", Private, 0);
+    pub static VENGE_STACKS: ObjectVar = ("HexVenge", Private, 0);
+    pub static IRON_PULSE_UNTIL: ObjectVar = ("HexIronPulse", Private, 0);
+    pub static LEECH_CD: ObjectVar = ("HexLeechCd", Private, 0);
+    pub static G23_EXIT_CD: ObjectVar = ("HexG23Cd", Private, 0);
+    pub static G26_PAID: ObjectVar = ("HexG26Paid", Private, 0);
 }
 
 vera20k_sdk::notify_names! {
@@ -71,16 +81,23 @@ const EV_ON_HIT_DMG: i32 = 18;
 const EV_KILL_INF_PAID: i32 = 19;
 const EV_KILL_INF_FREE: i32 = 21;
 const EV_KILL_AIR: i32 = 22;
+const EV_HOUSE_XFER_BLDG: i32 = 24;
+const EV_SPIED_BY: i32 = 25;
+const EV_TRANSPORT_EXIT: i32 = 26;
+const EV_SW_LAUNCHED: i32 = 27;
 
 const DEC_TAKE_DAMAGE: i32 = 10;
 const DEC_DEFEAT: i32 = 20;
 const DEC_FATAL_BLDG: i32 = 23;
+const DEC_PROD_ALLOWED: i32 = 28;
+const DEC_FATAL_UNIT: i32 = 29;
 
 // ------------------------------------------------------------- Lifecycle
 
 fn start() {
     state::init_houses();
     init_superweapon_warheads();
+    effects_b3::scan_map_tech_buildings();
     draft::roll_tier_plan();
     setup_triggers();
 }
@@ -262,6 +279,59 @@ fn setup_triggers() {
         state::TRIG_ON_HIT_DMG.store(t.0, Relaxed);
     }
 
+    // Batch 3 lazy-enabled triggers.
+    let house_xfer_bldg = Trigger::on(Event::HOUSE_TRANSFERRED)
+        .disabled()
+        .enqueue(EV_HOUSE_XFER_BLDG)
+        .done()
+        .ok();
+    if let Some(t) = house_xfer_bldg {
+        state::TRIG_HOUSE_XFER_BLDG.store(t.0, Relaxed);
+    }
+
+    let spied_by = Trigger::on(Event::SPIED_BY)
+        .disabled()
+        .enqueue(EV_SPIED_BY)
+        .done()
+        .ok();
+    if let Some(t) = spied_by {
+        state::TRIG_SPIED_BY.store(t.0, Relaxed);
+    }
+
+    let transport_exit = Trigger::on(Event::TRANSPORT_EXITED)
+        .disabled()
+        .enqueue(EV_TRANSPORT_EXIT)
+        .done()
+        .ok();
+    if let Some(t) = transport_exit {
+        state::TRIG_TRANSPORT_EXIT.store(t.0, Relaxed);
+    }
+
+    let sw_launched = Trigger::on(Event::SUPER_WEAPON_LAUNCHED)
+        .disabled()
+        .enqueue(EV_SW_LAUNCHED)
+        .done()
+        .ok();
+    if let Some(t) = sw_launched {
+        state::TRIG_SW_LAUNCHED.store(t.0, Relaxed);
+    }
+
+    let prod_allowed = Trigger::on(Event::PRODUCTION_ALLOWED)
+        .disabled()
+        .decide_sync(DEC_PROD_ALLOWED)
+        .ok();
+    if let Some(t) = prod_allowed {
+        state::TRIG_PROD_ALLOWED.store(t.0, Relaxed);
+    }
+
+    let fatal_unit = Trigger::on(Event::FATAL_DAMAGE)
+        .disabled()
+        .decide_sync(DEC_FATAL_UNIT)
+        .ok();
+    if let Some(t) = fatal_unit {
+        state::TRIG_FATAL_UNIT.store(t.0, Relaxed);
+    }
+
     // Bind every TechnoType once during scenario start (generous 5M one-time budget).
     let mut buf = [0i64; 64];
     let mut after = 0;
@@ -321,6 +391,12 @@ fn setup_triggers() {
                     if let Some(t) = mind_xfer {
                         let _ = t.bind(ty);
                     }
+                    if let Some(t) = fatal_unit {
+                        let _ = t.bind(ty);
+                    }
+                    if let Some(t) = transport_exit {
+                        let _ = t.bind(ty);
+                    }
                 }
                 // Infantry or Aircraft
                 0 | 2 => {
@@ -355,8 +431,14 @@ fn setup_triggers() {
                         if let Some(t) = crushed {
                             let _ = t.bind(ty);
                         }
+                        if let Some(t) = transport_exit {
+                            let _ = t.bind(ty);
+                        }
                     }
                     if let Some(t) = mind_xfer {
+                        let _ = t.bind(ty);
+                    }
+                    if let Some(t) = fatal_unit {
                         let _ = t.bind(ty);
                     }
                 }
@@ -372,6 +454,12 @@ fn setup_triggers() {
                         let _ = t.bind(ty);
                     }
                     if let Some(t) = garr_rem {
+                        let _ = t.bind(ty);
+                    }
+                    if let Some(t) = house_xfer_bldg {
+                        let _ = t.bind(ty);
+                    }
+                    if let Some(t) = spied_by {
                         let _ = t.bind(ty);
                     }
                 }
@@ -407,6 +495,15 @@ fn setup_triggers() {
         }
         if let Some(t) = ifv_rem {
             let _ = t.bind(fv_ty);
+        }
+    }
+
+    // Bind S24 Allied Coalition `PRODUCTION_ALLOWED` directly to the 4 country-exclusive types.
+    if let Some(t) = prod_allowed {
+        for special in ["BEAG", "GTGCAN", "TNKD", "SNIPE"] {
+            if let Ok(ty) = TypeRef::techno_type(special) {
+                let _ = t.bind(ty);
+            }
         }
     }
 
@@ -550,11 +647,17 @@ vera20k_sdk::on_events!(
     EV_CRUSHED => effects_b2::on_crushed,
     EV_MIND_TRANSFER => effects_b2::on_mind_transfer,
     EV_ON_HIT_DMG => effects_b2::on_hit_damage,
+    EV_HOUSE_XFER_BLDG => effects_b3::on_building_house_transferred,
+    EV_SPIED_BY => effects_b3::on_building_spied,
+    EV_TRANSPORT_EXIT => effects_b3::on_transport_exited,
+    EV_SW_LAUNCHED => effects_b3::on_superweapon_launched,
 );
 vera20k_sdk::on_decide!(
     shared_delivery:
     DEC_TAKE_DAMAGE => effects::decide_take_damage,
     DEC_DEFEAT => effects_b2::decide_defeat,
     DEC_FATAL_BLDG => effects_b2::decide_fatal_building,
+    DEC_PROD_ALLOWED => effects_b3::decide_production_allowed,
+    DEC_FATAL_UNIT => effects_b3::decide_fatal_unit,
 );
 vera20k_sdk::on_message!(shared_delivery: handle_message);

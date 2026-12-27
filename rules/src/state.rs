@@ -1,4 +1,4 @@
-//! Persistent in-memory state for `hextech-rules` v1.0 (automatically saved and
+//! Persistent in-memory state for `hextech-rules` v2.0 (automatically saved and
 //! hashed by VERA20k's Wasm sandbox alongside `vera.vars`).
 
 use core::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -93,6 +93,50 @@ pub struct HouseSlot {
     /// `P20_IRON_HIVE`: last spawn frame and handle table of up to 8 live hive tanks.
     pub p20_last_spawn: AtomicI32,
     pub p20_hive_units: [AtomicI64; 8],
+
+    // ---- Batch 3 per-house state ----
+    /// `S21_FIELD_MEDIC`: last infantry heal frame.
+    pub s21_last_inf_heal: AtomicI32,
+    /// `S22_WAR_LOAN`: next installment frame, installments billed (0..=8), unpaid debt,
+    /// completed installments (0..=8), and build-penalty active flag.
+    pub s22_next_due: AtomicI32,
+    pub s22_billed: AtomicU32,
+    pub s22_debt: AtomicI32,
+    pub s22_paid_count: AtomicU32,
+    pub s22_penalty_on: AtomicU32,
+    /// `S23_PEOPLES_MOBILIZATION`: paid infantry counter (`0..5`).
+    pub s23_inf_count: AtomicU32,
+    /// `S24_ALLIED_COALITION`: cached prerequisite building bitmask refreshed every 15 frames.
+    /// bit 0 = Airforce/Radar (`GAAIRC`/`AMRADR`), bit 1 = `GAWEAP`, bit 2 = `GAPILE`,
+    /// bit 3 = `GACNST`, bit 4 = `GATECH`, bit 5 = any power plant.
+    pub s24_prereq_mask: AtomicU32,
+    /// `G23_MOBILE_ASSAULT`: last cargo heal frame.
+    pub g23_last_cargo_heal: AtomicI32,
+    /// `G24_SUPERWEAPON_OVERLOAD`: bitmask of superweapons already boosted to 26% this cycle.
+    pub g24_boosted_mask: AtomicU32,
+    /// `G26_FORTRESS_WORKS`: last defense building heal frame.
+    pub g26_last_def_heal: AtomicI32,
+    /// `G27_QUEST_DEMOLITION`: destroyed enemy buildings count (`0..=10`) and done flag.
+    pub g27_bldg_kills: AtomicU32,
+    pub g27_done: AtomicU32,
+    /// `G29_BROTHERS_IN_ARMS`: round-robin pagination cursor.
+    pub g29_cursor: AtomicI64,
+    /// `P23_TIME_REWIND`: last rewind frame and 16-slot deterministic dead-unit table.
+    pub p23_last_rewind: AtomicI32,
+    pub p23_ty: [AtomicI64; 16],
+    pub p23_rank: [AtomicU32; 16],
+    pub p23_cost: [AtomicU32; 16],
+    pub p23_frame: [AtomicI32; 16],
+    pub p23_handle: [AtomicI64; 16],
+    /// `P26_QUEST_LEGEND_LEGION`: peak simultaneous non-free 3-star combat units (`0..=8`) & done flag.
+    pub p26_peak: AtomicU32,
+    pub p26_done: AtomicU32,
+    /// `P27_IRON_PULSE`: next pulse frame (`0` = inactive).
+    pub p27_next_pulse: AtomicI32,
+    /// `P28_PLUNDER_PROTOCOL`: fractional plunder credit accumulator (in tenths of $1).
+    pub p28_tenths: AtomicI32,
+    /// `P29_WHEEL_OF_FATE`: packed `sub0 | (sub1 << 8)`.
+    pub p29_fate_sub: AtomicU32,
 }
 
 impl HouseSlot {
@@ -136,6 +180,31 @@ impl HouseSlot {
         g18_done: AtomicU32::new(0),
         p20_last_spawn: AtomicI32::new(0),
         p20_hive_units: [const { AtomicI64::new(NO_HANDLE) }; 8],
+        s21_last_inf_heal: AtomicI32::new(0),
+        s22_next_due: AtomicI32::new(0),
+        s22_billed: AtomicU32::new(0),
+        s22_debt: AtomicI32::new(0),
+        s22_paid_count: AtomicU32::new(0),
+        s22_penalty_on: AtomicU32::new(0),
+        s23_inf_count: AtomicU32::new(0),
+        s24_prereq_mask: AtomicU32::new(0),
+        g23_last_cargo_heal: AtomicI32::new(0),
+        g24_boosted_mask: AtomicU32::new(0),
+        g26_last_def_heal: AtomicI32::new(0),
+        g27_bldg_kills: AtomicU32::new(0),
+        g27_done: AtomicU32::new(0),
+        g29_cursor: AtomicI64::new(0),
+        p23_last_rewind: AtomicI32::new(0),
+        p23_ty: [const { AtomicI64::new(NO_HANDLE) }; 16],
+        p23_rank: [const { AtomicU32::new(0) }; 16],
+        p23_cost: [const { AtomicU32::new(0) }; 16],
+        p23_frame: [const { AtomicI32::new(0) }; 16],
+        p23_handle: [const { AtomicI64::new(NO_HANDLE) }; 16],
+        p26_peak: AtomicU32::new(0),
+        p26_done: AtomicU32::new(0),
+        p27_next_pulse: AtomicI32::new(0),
+        p28_tenths: AtomicI32::new(0),
+        p29_fate_sub: AtomicU32::new(0),
     };
 
     pub fn is_active(&self) -> bool {
@@ -221,14 +290,26 @@ pub static TRIG_IFV_REM: AtomicI64 = AtomicI64::new(NO_HANDLE);
 pub static TRIG_CRUSHED: AtomicI64 = AtomicI64::new(NO_HANDLE);
 pub static TRIG_MIND_TRANSFER: AtomicI64 = AtomicI64::new(NO_HANDLE);
 pub static TRIG_ON_HIT_DMG: AtomicI64 = AtomicI64::new(NO_HANDLE);
+// Batch 3 lazy-enabled triggers.
+pub static TRIG_HOUSE_XFER_BLDG: AtomicI64 = AtomicI64::new(NO_HANDLE);
+pub static TRIG_SPIED_BY: AtomicI64 = AtomicI64::new(NO_HANDLE);
+pub static TRIG_TRANSPORT_EXIT: AtomicI64 = AtomicI64::new(NO_HANDLE);
+pub static TRIG_SW_LAUNCHED: AtomicI64 = AtomicI64::new(NO_HANDLE);
+pub static TRIG_PROD_ALLOWED: AtomicI64 = AtomicI64::new(NO_HANDLE);
+pub static TRIG_FATAL_UNIT: AtomicI64 = AtomicI64::new(NO_HANDLE);
 
-/// Round-robin house indices for staggered periodic scans (`G13`, `G16`, `P21`, general ticks).
+/// Cached once at scenario start: `1` if map has at least one cash-producing tech building (`S19`).
+pub static MAP_HAS_CASH_TECH_BLDG: AtomicU32 = AtomicU32::new(0);
+
+/// Round-robin house indices for staggered periodic scans (`G13`, `G16`, `G29`, `P21`, general ticks).
 pub static G13_HOUSE_IDX: AtomicU32 = AtomicU32::new(0);
+pub static G29_HOUSE_IDX: AtomicU32 = AtomicU32::new(0);
 pub static P21_HOUSE_IDX: AtomicU32 = AtomicU32::new(0);
 pub static G16_LAST_EVAL: AtomicI32 = AtomicI32::new(0);
 pub static G16_ASSET_CURSOR: AtomicU32 = AtomicU32::new(0);
 pub static PERIODIC_HOUSE_IDX: AtomicU32 = AtomicU32::new(0);
 pub static PERIODIC_B2_HOUSE_IDX: AtomicU32 = AtomicU32::new(0);
+pub static PERIODIC_B3_HOUSE_IDX: AtomicU32 = AtomicU32::new(0);
 
 /// Resolved superweapon warhead IDs for `G14` / `P18` (loaded from Rules at start).
 const SW_WH_CAP: usize = 8;
@@ -739,7 +820,7 @@ pub fn enable_lazy_trigger_for(aug_id: u8) {
         }
         id::P07_BERSERKER_BLOOD => enable(TRIG_BERSERK.load(Relaxed)),
         id::G04_REACTIVE_ARMOR => enable(TRIG_REFLECT.load(Relaxed)),
-        id::G11_VETERAN_CRADLE => enable(TRIG_PROMOTED.load(Relaxed)),
+        id::G11_VETERAN_CRADLE | id::P26_QUEST_LEGEND_LEGION => enable(TRIG_PROMOTED.load(Relaxed)),
         id::S14_WAR_INSURANCE => {
             enable(TRIG_FATAL_BLDG.load(Relaxed));
             enable(TRIG_FATAL_CONYARD.load(Relaxed));
@@ -757,8 +838,281 @@ pub fn enable_lazy_trigger_for(aug_id: u8) {
             enable(TRIG_IFV_ADD.load(Relaxed));
             enable(TRIG_IFV_REM.load(Relaxed));
         }
+        // Batch 3 lazy triggers
+        id::S18_INFILTRATION_EXPERT => {
+            enable(TRIG_HOUSE_XFER_BLDG.load(Relaxed));
+            enable(TRIG_SPIED_BY.load(Relaxed));
+        }
+        id::S19_OIL_TYCOON => {
+            enable(TRIG_HOUSE_XFER_BLDG.load(Relaxed));
+        }
+        id::S20_FLAK_NETWORK | id::G25_SHARPSHOOTER | id::P27_IRON_PULSE => {
+            enable(TRIG_DAMAGE_DECIDE.load(Relaxed));
+        }
+        id::S24_ALLIED_COALITION => {
+            enable(TRIG_PROD_ALLOWED.load(Relaxed));
+        }
+        id::S25_SLAVE_CONTRACT => {
+            enable(TRIG_FATAL_BLDG.load(Relaxed));
+            enable(TRIG_FATAL_UNIT.load(Relaxed));
+        }
+        id::G23_MOBILE_ASSAULT => {
+            enable(TRIG_TRANSPORT_EXIT.load(Relaxed));
+        }
+        id::G24_SUPERWEAPON_OVERLOAD => {
+            enable(TRIG_SW_LAUNCHED.load(Relaxed));
+        }
+        id::G27_QUEST_DEMOLITION => {
+            enable(TRIG_DAMAGE_DECIDE.load(Relaxed));
+            enable(TRIG_FATAL_BLDG.load(Relaxed));
+        }
+        id::G28_BLOOD_VENGEANCE | id::P23_TIME_REWIND | id::P24_CHAIN_DETONATION => {
+            enable(TRIG_FATAL_UNIT.load(Relaxed));
+        }
+        id::P25_LIFE_LEECH => {
+            enable(TRIG_ON_HIT_DMG.load(Relaxed));
+        }
+        id::P28_PLUNDER_PROTOCOL => {
+            enable(TRIG_ON_HIT_DMG.load(Relaxed));
+            enable(TRIG_FATAL_BLDG.load(Relaxed));
+        }
         _ => {}
     }
+}
+
+// ------------------------------------------------------------ Batch 3 queues & throttles
+
+/// Per-attacker 15-frame cooldown table for `G25_SHARPSHOOTER` execute.
+const G25_CD_CAP: usize = 64;
+static G25_CD_UNIT: [AtomicI64; G25_CD_CAP] = [const { AtomicI64::new(NO_HANDLE) }; G25_CD_CAP];
+static G25_CD_UNTIL: [AtomicI32; G25_CD_CAP] = [const { AtomicI32::new(0) }; G25_CD_CAP];
+static G25_CD_CURSOR: AtomicU32 = AtomicU32::new(0);
+
+pub fn allow_g25_execute(attacker: Techno, now: i32, cooldown_frames: i32) -> bool {
+    for i in 0..G25_CD_CAP {
+        if G25_CD_UNIT[i].load(Relaxed) == attacker.0 {
+            if now < G25_CD_UNTIL[i].load(Relaxed) {
+                return false;
+            }
+            G25_CD_UNTIL[i].store(now + cooldown_frames, Relaxed);
+            return true;
+        }
+    }
+    for i in 0..G25_CD_CAP {
+        if G25_CD_UNIT[i].load(Relaxed) == NO_HANDLE || now >= G25_CD_UNTIL[i].load(Relaxed) {
+            G25_CD_UNIT[i].store(attacker.0, Relaxed);
+            G25_CD_UNTIL[i].store(now + cooldown_frames, Relaxed);
+            return true;
+        }
+    }
+    let idx = (G25_CD_CURSOR.fetch_add(1, Relaxed) as usize) % G25_CD_CAP;
+    G25_CD_UNIT[idx].store(attacker.0, Relaxed);
+    G25_CD_UNTIL[idx].store(now + cooldown_frames, Relaxed);
+    true
+}
+
+/// Queue of enemy building kills sampled in read-only `decide_fatal_building`
+/// for `G27_QUEST_DEMOLITION`, `P28_PLUNDER_PROTOCOL`, and `S25_SLAVE_CONTRACT` (`YAREFN`).
+const B3_BLDG_Q_CAP: usize = 32;
+static B3_BLDG_KILLER_H: [AtomicI64; B3_BLDG_Q_CAP] =
+    [const { AtomicI64::new(NO_HANDLE) }; B3_BLDG_Q_CAP];
+static B3_BLDG_VICTIM_H: [AtomicI64; B3_BLDG_Q_CAP] =
+    [const { AtomicI64::new(NO_HANDLE) }; B3_BLDG_Q_CAP];
+static B3_BLDG_COST: [AtomicI32; B3_BLDG_Q_CAP] = [const { AtomicI32::new(0) }; B3_BLDG_Q_CAP];
+static B3_BLDG_IS_SLAVE_MINER: [AtomicU32; B3_BLDG_Q_CAP] =
+    [const { AtomicU32::new(0) }; B3_BLDG_Q_CAP];
+static B3_BLDG_Q_LEN: AtomicU32 = AtomicU32::new(0);
+
+pub fn queue_b3_bldg_fatal(
+    victim_house: House,
+    killer_house: House,
+    cost: i32,
+    is_slave_miner: bool,
+) {
+    let len = B3_BLDG_Q_LEN.load(Relaxed) as usize;
+    if len < B3_BLDG_Q_CAP {
+        B3_BLDG_VICTIM_H[len].store(victim_house.0, Relaxed);
+        B3_BLDG_KILLER_H[len].store(killer_house.0, Relaxed);
+        B3_BLDG_COST[len].store(cost, Relaxed);
+        B3_BLDG_IS_SLAVE_MINER[len].store(u32::from(is_slave_miner), Relaxed);
+        B3_BLDG_Q_LEN.store((len + 1) as u32, Relaxed);
+    }
+}
+
+pub fn drain_b3_bldg_fatals(mut f: impl FnMut(House, House, i32, bool)) {
+    let len = (B3_BLDG_Q_LEN.swap(0, Relaxed) as usize).min(B3_BLDG_Q_CAP);
+    if len == 0 {
+        return;
+    }
+    let mut vhs = [NO_HANDLE; B3_BLDG_Q_CAP];
+    let mut khs = [NO_HANDLE; B3_BLDG_Q_CAP];
+    let mut costs = [0i32; B3_BLDG_Q_CAP];
+    let mut smins = [0u32; B3_BLDG_Q_CAP];
+    for i in 0..len {
+        vhs[i] = B3_BLDG_VICTIM_H[i].swap(NO_HANDLE, Relaxed);
+        khs[i] = B3_BLDG_KILLER_H[i].swap(NO_HANDLE, Relaxed);
+        costs[i] = B3_BLDG_COST[i].swap(0, Relaxed);
+        smins[i] = B3_BLDG_IS_SLAVE_MINER[i].swap(0, Relaxed);
+    }
+    for i in 0..len {
+        if vhs[i] != NO_HANDLE {
+            f(House(vhs[i]), House(khs[i]), costs[i], smins[i] != 0);
+        }
+    }
+}
+
+/// Queue of live combat unit fatalities sampled in read-only `decide_fatal_unit`
+/// for `S25` (`SMIN`), `G28` (Blood Vengeance), `P23` (Time Rewind), and `P24` (Chain Detonation).
+pub struct UnitFatalSample {
+    pub victim_handle: i64,
+    pub victim_house: House,
+    pub killer_house: House,
+    pub killer_unit: Techno,
+    pub ty: TypeRef,
+    pub rank: u32,
+    pub cost: u32,
+    pub strength: i32,
+    pub flags: u32, // bit 0 = free, bit 1 = air, bit 2 = slave_miner, bit 3 = non_combat_util, bit 4 = burst_wh
+    pub cell: Cell,
+    pub pos_x: i32,
+    pub pos_y: i32,
+}
+
+const B3_UNIT_Q_CAP: usize = 48;
+static UQ_VHANDLE: [AtomicI64; B3_UNIT_Q_CAP] = [const { AtomicI64::new(NO_HANDLE) }; B3_UNIT_Q_CAP];
+static UQ_VHOUSE: [AtomicI64; B3_UNIT_Q_CAP] = [const { AtomicI64::new(NO_HANDLE) }; B3_UNIT_Q_CAP];
+static UQ_KHOUSE: [AtomicI64; B3_UNIT_Q_CAP] = [const { AtomicI64::new(NO_HANDLE) }; B3_UNIT_Q_CAP];
+static UQ_KUNIT: [AtomicI64; B3_UNIT_Q_CAP] = [const { AtomicI64::new(NO_HANDLE) }; B3_UNIT_Q_CAP];
+static UQ_TY: [AtomicI64; B3_UNIT_Q_CAP] = [const { AtomicI64::new(NO_HANDLE) }; B3_UNIT_Q_CAP];
+static UQ_RANK: [AtomicU32; B3_UNIT_Q_CAP] = [const { AtomicU32::new(0) }; B3_UNIT_Q_CAP];
+static UQ_COST: [AtomicU32; B3_UNIT_Q_CAP] = [const { AtomicU32::new(0) }; B3_UNIT_Q_CAP];
+static UQ_STR: [AtomicI32; B3_UNIT_Q_CAP] = [const { AtomicI32::new(0) }; B3_UNIT_Q_CAP];
+static UQ_FLAGS: [AtomicU32; B3_UNIT_Q_CAP] = [const { AtomicU32::new(0) }; B3_UNIT_Q_CAP];
+static UQ_CELL: [AtomicI64; B3_UNIT_Q_CAP] = [const { AtomicI64::new(NO_HANDLE) }; B3_UNIT_Q_CAP];
+static UQ_POSX: [AtomicI32; B3_UNIT_Q_CAP] = [const { AtomicI32::new(0) }; B3_UNIT_Q_CAP];
+static UQ_POSY: [AtomicI32; B3_UNIT_Q_CAP] = [const { AtomicI32::new(0) }; B3_UNIT_Q_CAP];
+static UQ_LEN: AtomicU32 = AtomicU32::new(0);
+
+pub fn queue_unit_fatal(s: UnitFatalSample) {
+    let len = UQ_LEN.load(Relaxed) as usize;
+    if len < B3_UNIT_Q_CAP {
+        UQ_VHANDLE[len].store(s.victim_handle, Relaxed);
+        UQ_VHOUSE[len].store(s.victim_house.0, Relaxed);
+        UQ_KHOUSE[len].store(s.killer_house.0, Relaxed);
+        UQ_KUNIT[len].store(s.killer_unit.0, Relaxed);
+        UQ_TY[len].store(s.ty.0, Relaxed);
+        UQ_RANK[len].store(s.rank, Relaxed);
+        UQ_COST[len].store(s.cost, Relaxed);
+        UQ_STR[len].store(s.strength, Relaxed);
+        UQ_FLAGS[len].store(s.flags, Relaxed);
+        UQ_CELL[len].store(s.cell.0, Relaxed);
+        UQ_POSX[len].store(s.pos_x, Relaxed);
+        UQ_POSY[len].store(s.pos_y, Relaxed);
+        UQ_LEN.store((len + 1) as u32, Relaxed);
+    }
+}
+
+pub fn drain_unit_fatals(mut f: impl FnMut(UnitFatalSample)) {
+    let len = (UQ_LEN.swap(0, Relaxed) as usize).min(B3_UNIT_Q_CAP);
+    if len == 0 {
+        return;
+    }
+    for i in 0..len {
+        let vh = UQ_VHANDLE[i].swap(NO_HANDLE, Relaxed);
+        let vhouse = House(UQ_VHOUSE[i].swap(NO_HANDLE, Relaxed));
+        let khouse = House(UQ_KHOUSE[i].swap(NO_HANDLE, Relaxed));
+        let kunit = Techno(UQ_KUNIT[i].swap(NO_HANDLE, Relaxed));
+        let ty = TypeRef(UQ_TY[i].swap(NO_HANDLE, Relaxed));
+        let rank = UQ_RANK[i].swap(0, Relaxed);
+        let cost = UQ_COST[i].swap(0, Relaxed);
+        let strength = UQ_STR[i].swap(0, Relaxed);
+        let flags = UQ_FLAGS[i].swap(0, Relaxed);
+        let cell = Cell(UQ_CELL[i].swap(NO_HANDLE, Relaxed));
+        let pos_x = UQ_POSX[i].swap(0, Relaxed);
+        let pos_y = UQ_POSY[i].swap(0, Relaxed);
+        if vh != NO_HANDLE {
+            f(UnitFatalSample {
+                victim_handle: vh,
+                victim_house: vhouse,
+                killer_house: khouse,
+                killer_unit: kunit,
+                ty,
+                rank,
+                cost,
+                strength,
+                flags,
+                cell,
+                pos_x,
+                pos_y,
+            });
+        }
+    }
+}
+
+/// Per-building 1-game-second plunder cap tracker (`P28_PLUNDER_PROTOCOL`, max $25/sec/building).
+const P28_CAP_SLOTS: usize = 64;
+static P28_BLDG: [AtomicI64; P28_CAP_SLOTS] = [const { AtomicI64::new(NO_HANDLE) }; P28_CAP_SLOTS];
+static P28_BUCKET: [AtomicI32; P28_CAP_SLOTS] = [const { AtomicI32::new(-1) }; P28_CAP_SLOTS];
+static P28_TENTHS_PAID: [AtomicI32; P28_CAP_SLOTS] = [const { AtomicI32::new(0) }; P28_CAP_SLOTS];
+static P28_CURSOR: AtomicU32 = AtomicU32::new(0);
+
+/// Returns how many tenths of $1 (out of `want_tenths`) may be plundered from `bldg`
+/// in the current 15-frame (1 game-sec) bucket, enforcing the $25 (250 tenths) cap.
+pub fn consume_p28_building_cap(bldg: Techno, now: i32, want_tenths: i32) -> i32 {
+    const CAP_TENTHS: i32 = 250; // $25.0 per building per game second
+    let bucket = now / 15;
+    for i in 0..P28_CAP_SLOTS {
+        if P28_BLDG[i].load(Relaxed) == bldg.0 {
+            let prev_b = P28_BUCKET[i].load(Relaxed);
+            let used = if prev_b == bucket {
+                P28_TENTHS_PAID[i].load(Relaxed)
+            } else {
+                P28_BUCKET[i].store(bucket, Relaxed);
+                P28_TENTHS_PAID[i].store(0, Relaxed);
+                0
+            };
+            let allow = (CAP_TENTHS - used).max(0).min(want_tenths);
+            if allow > 0 {
+                P28_TENTHS_PAID[i].store(used + allow, Relaxed);
+            }
+            return allow;
+        }
+    }
+    let idx = (0..P28_CAP_SLOTS)
+        .find(|&i| P28_BLDG[i].load(Relaxed) == NO_HANDLE || P28_BUCKET[i].load(Relaxed) != bucket)
+        .unwrap_or_else(|| (P28_CURSOR.fetch_add(1, Relaxed) as usize) % P28_CAP_SLOTS);
+    let allow = want_tenths.min(CAP_TENTHS).max(0);
+    P28_BLDG[idx].store(bldg.0, Relaxed);
+    P28_BUCKET[idx].store(bucket, Relaxed);
+    P28_TENTHS_PAID[idx].store(allow, Relaxed);
+    allow
+}
+
+/// Per-oil-derrick extra cash payout timer for `S19_OIL_TYCOON`.
+const OIL_CAP: usize = 64;
+static OIL_HANDLE: [AtomicI64; OIL_CAP] = [const { AtomicI64::new(NO_HANDLE) }; OIL_CAP];
+static OIL_LAST_PAY: [AtomicI32; OIL_CAP] = [const { AtomicI32::new(0) }; OIL_CAP];
+static OIL_CURSOR: AtomicU32 = AtomicU32::new(0);
+
+/// Checks whether an oil derrick is due for its `S19` bonus payout (`delay` frames).
+pub fn poll_oil_derrick_due(bldg: Techno, now: i32, delay: i32) -> bool {
+    let delay = delay.max(15);
+    for i in 0..OIL_CAP {
+        if OIL_HANDLE[i].load(Relaxed) == bldg.0 {
+            let last = OIL_LAST_PAY[i].load(Relaxed);
+            if now - last >= delay {
+                OIL_LAST_PAY[i].store(now, Relaxed);
+                return true;
+            }
+            return false;
+        }
+    }
+    let idx = (0..OIL_CAP)
+        .find(|&i| OIL_HANDLE[i].load(Relaxed) == NO_HANDLE)
+        .unwrap_or_else(|| (OIL_CURSOR.fetch_add(1, Relaxed) as usize) % OIL_CAP);
+    OIL_HANDLE[idx].store(bldg.0, Relaxed);
+    OIL_LAST_PAY[idx].store(now, Relaxed);
+    false
 }
 
 pub fn queue_collector_exec(house: House, cell: Cell) {

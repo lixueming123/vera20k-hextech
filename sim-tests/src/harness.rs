@@ -548,6 +548,26 @@ impl Match {
         miner.set_cargo_for_test(vec![bale; count]);
     }
 
+    pub fn set_slave_bales(&mut self, slave_id: u64, count: usize) {
+        let bale = CargoBale {
+            tiberium_type: TiberiumTypeId(0),
+            resource_type: ResourceType::Ore,
+            value: 25,
+        };
+        let entity = self
+            .scene
+            .runtime
+            .simulation
+            .entities_mut_for_test()
+            .get_mut(slave_id)
+            .expect("slave entity");
+        let owner = entity.seldom.slave.owner();
+        entity.set_slave_for_test(vera20k_sim::sim::slave_manager::SlaveLink::for_test(
+            owner,
+            vec![bale; count],
+        ));
+    }
+
     pub fn take_notifies(&mut self) -> Vec<(i64, i32, Vec<u8>)> {
         let outbox = take_client_outbox(self.scene.runtime.simulation.ext_modules_mut());
         outbox

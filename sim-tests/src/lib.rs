@@ -1,9 +1,9 @@
-//! End-to-end VERA20k engine integration tests for Hextech Protocol v1.0.
+//! End-to-end VERA20k engine integration tests for Hextech Protocol v2.0.
 //!
 //! Loads the real compiled `mod/rules.wasm` and `mod/ui.wasm` into VERA20k's
 //! deterministic headless simulation engine against retail Red Alert 2: Yuri's Revenge
-//! rules/maps and verifies every single one of the 60 augments (`S01`–`S17`,
-//! `G01`–`G22` excl. retired `G03`, `P01`–`P22`).
+//! rules/maps and verifies every single one of the 82 augments (`S01`–`S25`,
+//! `G01`–`G29` excl. retired `G03`, `P01`–`P29`).
 
 #[cfg(test)]
 mod harness;
@@ -14,11 +14,13 @@ mod tests_gold;
 #[cfg(test)]
 mod tests_prismatic;
 #[cfg(test)]
+mod tests_batch3;
+#[cfg(test)]
 mod tests_stress;
 
 #[cfg(test)]
 #[test]
-fn all_60_augments_are_accounted_for_in_sim_test_suite() {
+fn all_82_augments_are_accounted_for_in_sim_test_suite() {
     use hextech_data::{AUGMENTS, id};
     const COVERED: &[u8] = &[
         // Silver (17)
@@ -84,6 +86,31 @@ fn all_60_augments_are_accounted_for_in_sim_test_suite() {
         id::P20_IRON_HIVE,
         id::P21_STASIS_FIELD,
         id::P22_BACK_TO_BASICS,
+        // Batch 3 Silver (8: 5 generic + 3 faction)
+        id::S18_INFILTRATION_EXPERT,
+        id::S19_OIL_TYCOON,
+        id::S20_FLAK_NETWORK,
+        id::S21_FIELD_MEDIC,
+        id::S22_WAR_LOAN,
+        id::S23_PEOPLES_MOBILIZATION,
+        id::S24_ALLIED_COALITION,
+        id::S25_SLAVE_CONTRACT,
+        // Batch 3 Gold (7)
+        id::G23_MOBILE_ASSAULT,
+        id::G24_SUPERWEAPON_OVERLOAD,
+        id::G25_SHARPSHOOTER,
+        id::G26_FORTRESS_WORKS,
+        id::G27_QUEST_DEMOLITION,
+        id::G28_BLOOD_VENGEANCE,
+        id::G29_BROTHERS_IN_ARMS,
+        // Batch 3 Prismatic (7)
+        id::P23_TIME_REWIND,
+        id::P24_CHAIN_DETONATION,
+        id::P25_LIFE_LEECH,
+        id::P26_QUEST_LEGEND_LEGION,
+        id::P27_IRON_PULSE,
+        id::P28_PLUNDER_PROTOCOL,
+        id::P29_WHEEL_OF_FATE,
     ];
     assert_eq!(COVERED.len(), AUGMENTS.len(), "every augment must be in sim-tests");
     for def in &AUGMENTS {

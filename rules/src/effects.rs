@@ -16,9 +16,10 @@ use vera20k_sdk::{NO_HANDLE, PromotedEvent, get, lookup, set};
 
 use crate::effects_b2;
 pub use crate::effects_b2::{house_owns_shipyard, is_house_behind_fast};
+use crate::effects_b3;
 use crate::rules_patch::{
-    HEX_CHAIN_WH, HEX_ORBITAL_WH, HEX_RAD_DEATH_WH, HEX_REFLECT_WH, MIND2_TYPE, YAPSYT2_TYPE,
-    YURI2_TYPE, YURIPR2_TYPE,
+    HEX_BURST_WH, HEX_CHAIN_WH, HEX_ORBITAL_WH, HEX_RAD_DEATH_WH, HEX_REFLECT_WH, MIND2_TYPE,
+    YAPSYT2_TYPE, YURI2_TYPE, YURIPR2_TYPE,
 };
 use crate::state::{self, HouseSlot, Side};
 use crate::{
@@ -603,10 +604,11 @@ pub fn apply_passive_modifiers(obj: Techno, cat: Category, mask: AugmentMask) {
         }
     }
 
-    // Batch 2 passive modifiers.
+    // Batch 2 & Batch 3 passive modifiers.
     if let Ok(owner) = obj.owner() {
         if let Some(slot) = state::slot_of(owner) {
             effects_b2::apply_passive_modifiers_b2(obj, cat, slot, mask);
+            effects_b3::apply_passive_modifiers_b3(obj, cat, slot, mask);
         }
     }
 }
@@ -703,8 +705,9 @@ fn on_object_entered_map(obj: Techno, producer: Techno, from_limbo: bool) {
         spawn_g05_bonus_infantry(obj, producer, house, slot.side(), mask);
     }
 
-    // Batch 2 birth hooks: S13 power plant upgrade, S16 Bulk Order, P16 Quantum Clone.
+    // Batch 2 & Batch 3 birth hooks.
     effects_b2::on_object_entered_map_b2(obj, cat, slot, mask, producer, from_limbo);
+    effects_b3::on_object_entered_map_b3(obj, cat, slot, mask, producer, from_limbo);
 
     // P09: Upgrade newly trained/built Yuri mind-control units & towers into
     // overclocked variants (`YURI2`, `YURIPR2`, `MIND2`, `YAPSYT2`).
@@ -1018,7 +1021,11 @@ pub fn on_take_damage_reflect(event: TakeDamageEvent) {
     }
     let reflect_id = lookup(NameKind::Warhead, HEX_REFLECT_WH).unwrap_or(-2);
     let chain_id = lookup(NameKind::Warhead, HEX_CHAIN_WH).unwrap_or(-3);
-    if event.warhead() == reflect_id || event.warhead() == chain_id {
+    let burst_id = lookup(NameKind::Warhead, HEX_BURST_WH).unwrap_or(-4);
+    if event.warhead() == reflect_id
+        || event.warhead() == chain_id
+        || event.warhead() == burst_id
+    {
         return;
     }
     if let Ok(wh) = TypeRef::warhead(HEX_REFLECT_WH) {
@@ -1027,13 +1034,18 @@ pub fn on_take_damage_reflect(event: TakeDamageEvent) {
     }
 }
 
-/// G11 Veteran Cradle — on unit promotion, heal to full + 24s (6s @ 60 TPS) golden fury buff.
+/// G11 Veteran Cradle & P26 Legend Legion — on unit promotion.
 pub fn on_promoted(event: PromotedEvent) {
     let unit = event.object();
     let Ok(house) = unit.owner() else {
         return;
     };
-    if !has(state::house_mask(house), id::G11_VETERAN_CRADLE) {
+    let Some(slot) = state::slot_of(house) else {
+        return;
+    };
+    let mask = slot.mask();
+    effects_b3::on_unit_promoted_b3(unit, slot, mask);
+    if !has(mask, id::G11_VETERAN_CRADLE) {
         return;
     }
     if let Ok(strength) = get(unit, Prop::Strength) {
@@ -1147,8 +1159,15 @@ pub fn decide_take_damage(mut d: TakeDamageDecision) {
     let wh = d.warhead();
     let is_sw = state::is_sw_warhead_id(wh);
     let attacker = d.attacker();
+    let now = frame();
 
-    // 0. Victim-side P18 (Micro Dodge): 25% dodge against non-superweapon attacks on non-buildings.
+    // 0a. Victim-side P27 (Iron Pulse): 14s damage immunity short-circuits all damage & procs.
+    if effects_b3::is_p27_shielded(victim, now) {
+        d.set_result(0);
+        return;
+    }
+
+    // 0b. Victim-side P18 (Micro Dodge): 25% dodge against non-superweapon attacks on non-buildings.
     // Returning 0 short-circuits `object_health::commit` (Unaffected), skipping damage, execute,
     // reflect, paralysis and chain lightning.
     if victim_cat != Some(Category::Building)
@@ -1173,18 +1192,31 @@ pub fn decide_take_damage(mut d: TakeDamageDecision) {
 
     let victim_strength = get(victim, Prop::Strength).unwrap_or(0);
     let victim_hp = get(victim, Prop::Health).unwrap_or(0);
-    let now = frame();
     let sw_until = SECOND_WIND_USED.get(victim).unwrap_or(0) as i32;
     let sw_active = state::second_wind_contains(victim) || (sw_until > 0 && now < sw_until);
 
-    // 1. Attacker-side damage augments (ignore self-damage, friendly fire, and P19 chain hits).
-    let chain_wh_id = lookup(NameKind::Warhead, HEX_CHAIN_WH).unwrap_or(-3);
+    // 1. Attacker-side damage augments (ignore self-damage, friendly fire, and exempt Hextech WHs).
     let mut collector_exec: Option<(House, Cell)> = None;
-    if !attacker.is_none() && wh != chain_wh_id {
+    if !attacker.is_none() && !effects_b3::is_exempt_hex_warhead(wh) {
         if let Ok(att_house) = attacker.owner() {
             if att_house != victim_house {
-                let att_mask = state::house_mask(att_house);
+                let att_slot = state::slot_of(att_house);
+                let att_mask = att_slot.map_or(AugmentMask::EMPTY, HouseSlot::mask);
                 if !att_mask.is_empty() {
+                    // Batch 3 attacker-side transforms: S20 anti-air, G27 demolition, G25 sharpshooter.
+                    dmg = effects_b3::apply_attacker_damage_b3(
+                        dmg,
+                        attacker,
+                        att_mask,
+                        att_slot,
+                        victim,
+                        victim_cat,
+                        victim_hp,
+                        victim_strength,
+                        wh,
+                        sw_active,
+                        now,
+                    );
                     // G10: Giant Slayer — infantry & light vehicles (<400 HP) deal +40% vs heavy units (>=400 HP).
                     if has(att_mask, id::G10_GIANT_SLAYER)
                         && victim_cat != Some(Category::Building)
@@ -1447,6 +1479,7 @@ pub fn flush_same_frame() {
     });
 
     effects_b2::flush_same_frame_b2(now);
+    effects_b3::flush_same_frame_b3(now);
 }
 
 // ------------------------------------------------------------ Periodic ticks
@@ -1593,6 +1626,7 @@ pub fn tick_periodic(now: i32) {
     }
 
     effects_b2::tick_periodic_b2(now);
+    effects_b3::tick_periodic_b3(now);
     sync_native_sw_timer_count();
 }
 
@@ -2835,7 +2869,7 @@ fn spawn_near(center: Cell, kind: TypeRef, house: House) -> Option<Techno> {
 }
 
 #[derive(Clone, Copy)]
-struct SwRef(i64);
+pub(crate) struct SwRef(pub(crate) i64);
 
 impl Ref for SwRef {
     fn raw(self) -> i64 {

@@ -722,6 +722,20 @@ def build_emblem(name: str, primary: tuple[int, int, int], secondary: tuple[int,
         draw.line([(cx - s(8), cy - s(2)), (cx + s(8), cy - s(2))], fill=(62, 40, 12, 210), width=int(s(2.2)))
         seal = [(cx, cy + s(2)), (cx + s(7.5), cy + s(8.5)), (cx, cy + s(15)), (cx - s(7.5), cy + s(8.5))]
         draw.polygon(seal, fill=(*secondary, 252), outline=(240, 255, 255, 255), width=int(s(1.4)))
+    elif kind == "ally":
+        # Twin interlocked emerald-cyan Hextech shields + central unity diamond
+        left_sh = [
+            (cx - s(16), cy - s(12)), (cx - s(2), cy - s(15)), (cx - s(2), cy + s(3)),
+            (cx - s(9), cy + s(16)), (cx - s(16), cy + s(3)),
+        ]
+        right_sh = [
+            (cx + s(2), cy - s(15)), (cx + s(16), cy - s(12)), (cx + s(16), cy + s(3)),
+            (cx + s(9), cy + s(16)), (cx + s(2), cy + s(3)),
+        ]
+        draw.polygon(left_sh, fill=(*primary, 224), outline=(228, 255, 246, 250), width=int(s(1.8)))
+        draw.polygon(right_sh, fill=(*primary, 224), outline=(228, 255, 246, 250), width=int(s(1.8)))
+        core = [(cx, cy - s(9)), (cx + s(7.5), cy - s(1)), (cx, cy + s(7)), (cx - s(7.5), cy - s(1))]
+        draw.polygon(core, fill=(*secondary, 252), outline=(248, 255, 255, 255), width=int(s(1.5)))
     else:
         # Swarm: tri-node hive
         r = s(18)
@@ -1039,7 +1053,7 @@ def main() -> None:
         prismatic=True,
     )
 
-    # 14 distinct vector-painted Hextech emblems
+    # 15 distinct vector-painted Hextech emblems
     emblem_specs = [
         ("econ", (246, 196, 72), (255, 234, 144)),
         ("offense", (255, 106, 70), (255, 206, 88)),
@@ -1055,6 +1069,7 @@ def main() -> None:
         ("veteran", (255, 208, 76), (255, 244, 186)),
         ("naval", (64, 198, 255), (186, 246, 255)),
         ("quest", (255, 212, 82), (142, 248, 255)),
+        ("ally", (82, 238, 174), (192, 255, 224)),
     ]
     emblems: dict[str, Image.Image] = {}
     for stem, c1, c2 in emblem_specs:
@@ -1076,6 +1091,12 @@ def main() -> None:
         ("prism", slot_prism),
     ]:
         save_png(src_slot.resize((28, 28), Image.Resampling.LANCZOS), f"hex_intel_slot_{stem}.png")
+    for stem, src_slot in [
+        ("silver", slot_silver),
+        ("gold", slot_gold),
+        ("prism", slot_prism),
+    ]:
+        save_png(src_slot.resize((16, 16), Image.Resampling.LANCZOS), f"hex_sub_{stem}.png")
     build_intel_row_bg(
         "hex_intel_row.png",
         top_rgb=(13, 21, 36),

@@ -17,7 +17,8 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, Ordering::
 use hextech_data::{
     AUGMENTS, BASE_ROUNDS, Faction, Line, MAX_HOUSES, MAX_INTEL_ROWS, MAX_ROUNDS,
     PICK_WINDOW_FRAMES, ROUND_FRAMES, Tier, augment_icon, augment_micro_icon, augment_mini_icon,
-    by_id, id, mask_from_picked, msg, notify, quest_status, tier_name, unpack_offer, unpack_picked,
+    by_id, id, mask_from_picked, msg, notify, quest_status, tier_name, unpack_fate_sub,
+    unpack_offer, unpack_picked,
     unpack_plan_tier, unpack_rerolls, var,
 };
 use vera20k_sdk::client::{self, prelude::*};
@@ -224,6 +225,8 @@ static HUD_SLOT_FRAMES: [Item; MAX_ROUNDS] = [const { Item::NEW }; MAX_ROUNDS];
 static HUD_SLOT_ICONS: [Item; MAX_ROUNDS] = [const { Item::NEW }; MAX_ROUNDS];
 static HUD_SLOT_QBARS: [Item; MAX_ROUNDS] = [const { Item::NEW }; MAX_ROUNDS];
 static HUD_SLOT_QLBLS: [Item; MAX_ROUNDS] = [const { Item::NEW }; MAX_ROUNDS];
+static HUD_SLOT_FATE_SUBS: [[Item; 2]; MAX_ROUNDS] =
+    [const { [const { Item::NEW }; 2] }; MAX_ROUNDS];
 static INTEL_BTN: Item = Item::NEW;
 static INTEL_LBL: Item = Item::NEW;
 
@@ -253,6 +256,7 @@ struct IntelRow {
     rel_flags: AtomicU32,
     picked_packed: AtomicU32,
     quest_prog: AtomicI64,
+    fate_sub: AtomicU32,
     visible: AtomicBool,
 }
 
@@ -268,6 +272,7 @@ impl IntelRow {
         rel_flags: AtomicU32::new(0),
         picked_packed: AtomicU32::new(0),
         quest_prog: AtomicI64::new(0),
+        fate_sub: AtomicU32::new(0),
         visible: AtomicBool::new(false),
     };
 
@@ -356,6 +361,9 @@ static DBG_TAB_PRISM: Item = Item::NEW;
 static DBG_TARGET_BTN: Item = Item::NEW;
 static DBG_DRAFT_BTN: Item = Item::NEW;
 static DBG_CLOSE_BTN: Item = Item::NEW;
+static DBG_PREV_BTN: Item = Item::NEW;
+static DBG_PAGE_LBL: Item = Item::NEW;
+static DBG_NEXT_BTN: Item = Item::NEW;
 static DBG_GRID: [Item; DBG_GRID_SLOTS] = [const { Item::NEW }; DBG_GRID_SLOTS];
 static DBG_DESC1: Item = Item::NEW;
 static DBG_DESC2: Item = Item::NEW;
@@ -366,6 +374,9 @@ static INTEL_OPEN: AtomicBool = AtomicBool::new(false);
 static DEBUG_OPEN: AtomicBool = AtomicBool::new(false);
 /// Selected tier tab inside Debug Picker (`1` Silver, `2` Gold, `3` Prismatic).
 static DEBUG_TIER: AtomicU32 = AtomicU32::new(3);
+/// Current page index inside Debug Picker (24 slots per page).
+static DEBUG_PAGE: AtomicU32 = AtomicU32::new(0);
+static DEBUG_TOTAL_PAGES: AtomicU32 = AtomicU32::new(1);
 /// Target ordinal among active combatant houses (`0` = self, `1..` = AI/other).
 static DEBUG_TARGET_ORD: AtomicU32 = AtomicU32::new(0);
 /// Resolved engine `House::Index` (`0..31`) of the current Debug Picker target.
@@ -407,6 +418,7 @@ static VAR_ORBITAL_NEXT: ClientVar = ClientVar::new(var::ORBITAL_NEXT);
 static VAR_SECRET_UNTIL: ClientVar = ClientVar::new(var::SECRET_UNTIL);
 static VAR_QUEST_PROG: ClientVar = ClientVar::new(var::QUEST_PROG);
 static VAR_LAST_STAND: ClientVar = ClientVar::new(var::LAST_STAND_ON);
+static VAR_FATE_SUB: ClientVar = ClientVar::new(var::FATE_SUB);
 static VAR_NATIVE_SW_TIMERS: ClientVar = ClientVar::new(var::NATIVE_SW_TIMERS);
 
 static NOTIFY_OFFER: NotifyName = NotifyName::new(notify::OFFER);
@@ -415,6 +427,33 @@ static NOTIFY_REROLLED: NotifyName = NotifyName::new(notify::REROLLED);
 static NOTIFY_SPAWN: NotifyName = NotifyName::new(notify::SPAWN);
 static NOTIFY_QUEST_DONE: NotifyName = NotifyName::new(notify::QUEST_DONE);
 static NOTIFY_MISS: NotifyName = NotifyName::new(notify::MISS);
+
+fn sub_badge_art(tier: Tier) -> &'static str {
+    match tier {
+        Tier::Silver => "hex_sub_silver.png",
+        Tier::Gold => "hex_sub_gold.png",
+        Tier::Prismatic => "hex_sub_prism.png",
+    }
+}
+
+fn format_fate_sub_line(subs: [u8; 2]) -> Line<96> {
+    let mut line = Line::<96>::new();
+    line.text("命运之轮→");
+    let mut any = false;
+    for &sid in &subs {
+        if let Some(d) = by_id(sid) {
+            if any {
+                line.text(" / ");
+            }
+            line.text("[").text(tier_name(d.tier)).text("]").text(d.name);
+            any = true;
+        }
+    }
+    if !any {
+        line.text("已激活 2 张随机强化");
+    }
+    line
+}
 
 fn card_frame_art(tier: Tier) -> &'static str {
     match tier {
@@ -780,6 +819,23 @@ fn start() {
             ],
         );
         HUD_SLOT_QLBLS[i].show(false);
+
+        // Two tier-colored 16x16 micro-hex corner badges for `P29_WHEEL_OF_FATE`.
+        for k in 0..2 {
+            let bx = sx + if k == 0 { 18 } else { 2 };
+            HUD_SLOT_FATE_SUBS[i][k].create(
+                NodeKind::Image,
+                root,
+                &[
+                    (Prop::Hold, TOP_RIGHT),
+                    (Prop::X, bx),
+                    (Prop::Y, SLOT_Y + 34),
+                    (Prop::Width, 16),
+                    (Prop::Height, 16),
+                ],
+            );
+            HUD_SLOT_FATE_SUBS[i][k].show(false);
+        }
     }
 
     // Pooled world-space `"MISS"` decorations for `P18_MICRO_DODGE`.
@@ -1257,7 +1313,7 @@ fn start() {
             (Prop::Backdrop, 0),
         ],
     );
-    DBG_TITLE.label("海克斯测试选卡器 v1.0 (60卡)  [Shift+F8 开关 · 仅单人局生效]");
+    DBG_TITLE.label("海克斯测试选卡器 v2.0 (82卡)  [Shift+F8 开关 · 仅单人局生效]");
     DBG_TITLE.show(false);
 
     DBG_TAB_SILVER.create(
@@ -1365,12 +1421,52 @@ fn start() {
         root,
         &[
             (Prop::Hold, MIDDLE),
-            (Prop::X, 0),
+            (Prop::X, -48),
             (Prop::Y, 156),
             (Prop::Backdrop, 0),
         ],
     );
     DBG_DESC1.show(false);
+
+    DBG_PREV_BTN.create(
+        NodeKind::Button,
+        root,
+        &[
+            (Prop::Hold, MIDDLE),
+            (Prop::X, 240),
+            (Prop::Y, 164),
+            (Prop::Width, 58),
+            (Prop::Height, 24),
+        ],
+    );
+    DBG_PREV_BTN.label("◀上页");
+    DBG_PREV_BTN.button(false, false);
+
+    DBG_PAGE_LBL.create(
+        NodeKind::Text,
+        root,
+        &[
+            (Prop::Hold, MIDDLE),
+            (Prop::X, 294),
+            (Prop::Y, 164),
+            (Prop::Backdrop, 0),
+        ],
+    );
+    DBG_PAGE_LBL.show(false);
+
+    DBG_NEXT_BTN.create(
+        NodeKind::Button,
+        root,
+        &[
+            (Prop::Hold, MIDDLE),
+            (Prop::X, 348),
+            (Prop::Y, 164),
+            (Prop::Width, 58),
+            (Prop::Height, 24),
+        ],
+    );
+    DBG_NEXT_BTN.label("下页▶");
+    DBG_NEXT_BTN.button(false, false);
 
     DBG_DESC2.create(
         NodeKind::Text,
@@ -1618,6 +1714,11 @@ fn render_hud(now: i32, me: House, is_spec: bool) {
     } else {
         0
     };
+    let my_fate_subs = if !is_spec {
+        unpack_fate_sub(VAR_FATE_SUB.get_house(me).unwrap_or(0))
+    } else {
+        [0, 0]
+    };
     let my_picked = if !is_spec {
         let picked = unpack_picked(VAR_PICKED.get_house(me).unwrap_or(0));
         for i in 0..MAX_ROUNDS {
@@ -1640,7 +1741,11 @@ fn render_hud(now: i32, me: House, is_spec: bool) {
                 if let Some((cur, target, done)) = qinfo {
                     if done {
                         HUD_SLOT_QBARS[i].show(false);
-                        HUD_SLOT_QLBLS[i].label("★完成");
+                        HUD_SLOT_QLBLS[i].label(if aug_id == id::S22_WAR_LOAN {
+                            "★结清"
+                        } else {
+                            "★完成"
+                        });
                         HUD_SLOT_QLBLS[i].show(true);
                     } else {
                         let pct = ((i32::from(cur) * 100) / i32::from(target.max(1))).clamp(0, 100);
@@ -1655,11 +1760,27 @@ fn render_hud(now: i32, me: House, is_spec: bool) {
                     HUD_SLOT_QBARS[i].show(false);
                     HUD_SLOT_QLBLS[i].show(false);
                 }
+
+                if aug_id == id::P29_WHEEL_OF_FATE {
+                    for k in 0..2 {
+                        if let Some(sub_def) = by_id(my_fate_subs[k]) {
+                            HUD_SLOT_FATE_SUBS[i][k].art(sub_badge_art(sub_def.tier));
+                            HUD_SLOT_FATE_SUBS[i][k].show(true);
+                        } else {
+                            HUD_SLOT_FATE_SUBS[i][k].show(false);
+                        }
+                    }
+                } else {
+                    HUD_SLOT_FATE_SUBS[i][0].show(false);
+                    HUD_SLOT_FATE_SUBS[i][1].show(false);
+                }
             } else {
                 HUD_SLOT_FRAMES[i].art(slot_frame_art(None));
                 HUD_SLOT_ICONS[i].show(false);
                 HUD_SLOT_QBARS[i].show(false);
                 HUD_SLOT_QLBLS[i].show(false);
+                HUD_SLOT_FATE_SUBS[i][0].show(false);
+                HUD_SLOT_FATE_SUBS[i][1].show(false);
             }
         }
         picked
@@ -1669,6 +1790,8 @@ fn render_hud(now: i32, me: House, is_spec: bool) {
             HUD_SLOT_ICONS[i].show(false);
             HUD_SLOT_QBARS[i].show(false);
             HUD_SLOT_QLBLS[i].show(false);
+            HUD_SLOT_FATE_SUBS[i][0].show(false);
+            HUD_SLOT_FATE_SUBS[i][1].show(false);
         }
         [0; MAX_ROUNDS]
     };
@@ -2175,7 +2298,13 @@ fn render_target_inspector(now: i32, me: House, is_spec: bool) {
         tag.text(" ◆");
         TGT_TIP_TAG.label(tag.as_str());
         TGT_TIP_DESC1.label(def.desc_line1);
-        TGT_TIP_DESC2.label(def.desc_line2);
+        if def.id == id::P29_WHEEL_OF_FATE {
+            let subs = unpack_fate_sub(VAR_FATE_SUB.get_house(target_house).unwrap_or(0));
+            let line = format_fate_sub_line(subs);
+            TGT_TIP_DESC2.label(line.as_str());
+        } else {
+            TGT_TIP_DESC2.label(def.desc_line2);
+        }
     } else {
         let planned_tier = unpack_plan_tier(plan, s);
         TGT_TIP_BG.art(tooltip_bg_art(planned_tier));
@@ -2267,11 +2396,25 @@ fn render_tooltip(now: i32, me: House, is_spec: bool, plan: i64, my_picked: [u8;
                         append_mmss(&mut tag, until - now);
                     }
                 }
-                id::S17_QUEST_TYCOON | id::G18_QUEST_SLAYER => {
+                id::S17_QUEST_TYCOON
+                | id::G18_QUEST_SLAYER
+                | id::S22_WAR_LOAN
+                | id::G27_QUEST_DEMOLITION
+                | id::P26_QUEST_LEGEND_LEGION => {
                     let qp = VAR_QUEST_PROG.get_house(me).unwrap_or(0);
                     if let Some((cur, target, done)) = quest_status(def.id, qp) {
                         if done {
-                            tag.text(" · ★已完成");
+                            tag.text(if def.id == id::S22_WAR_LOAN {
+                                " · ★已结清"
+                            } else {
+                                " · ★已完成"
+                            });
+                        } else if def.id == id::S22_WAR_LOAN {
+                            tag.text(" · 已还 ")
+                                .num(i64::from(cur))
+                                .text("/")
+                                .num(i64::from(target))
+                                .text(" 期");
                         } else {
                             tag.text(" · ")
                                 .num(i64::from(cur))
@@ -2292,7 +2435,13 @@ fn render_tooltip(now: i32, me: House, is_spec: bool, plan: i64, my_picked: [u8;
             tag.text(" ◆");
             TOOLTIP_TAG.label(tag.as_str());
             TOOLTIP_DESC1.label(def.desc_line1);
-            TOOLTIP_DESC2.label(def.desc_line2);
+            if def.id == id::P29_WHEEL_OF_FATE {
+                let subs = unpack_fate_sub(VAR_FATE_SUB.get_house(me).unwrap_or(0));
+                let line = format_fate_sub_line(subs);
+                TOOLTIP_DESC2.label(line.as_str());
+            } else {
+                TOOLTIP_DESC2.label(def.desc_line2);
+            }
         } else {
             let planned_tier = unpack_plan_tier(plan, i);
             TOOLTIP_BG.art(tooltip_bg_art(planned_tier));
@@ -2369,7 +2518,11 @@ fn render_tooltip(now: i32, me: House, is_spec: bool, plan: i64, my_picked: [u8;
                 .text(def.tag);
             if let Some((cur, target, done)) = quest_status(def.id, row.quest_prog.load(Relaxed)) {
                 if done {
-                    tag.text(" · ★已完成");
+                    tag.text(if def.id == id::S22_WAR_LOAN {
+                        " · ★已结清"
+                    } else {
+                        " · ★已完成"
+                    });
                 } else {
                     tag.text(" · ")
                         .num(i64::from(cur))
@@ -2380,7 +2533,13 @@ fn render_tooltip(now: i32, me: House, is_spec: bool, plan: i64, my_picked: [u8;
             tag.text(" ◆");
             TOOLTIP_TAG.label(tag.as_str());
             TOOLTIP_DESC1.label(def.desc_line1);
-            TOOLTIP_DESC2.label(def.desc_line2);
+            if def.id == id::P29_WHEEL_OF_FATE {
+                let subs = unpack_fate_sub(i64::from(row.fate_sub.load(Relaxed)));
+                let line = format_fate_sub_line(subs);
+                TOOLTIP_DESC2.label(line.as_str());
+            } else {
+                TOOLTIP_DESC2.label(def.desc_line2);
+            }
         } else {
             let planned_tier = unpack_plan_tier(plan, s);
             TOOLTIP_BG.art(tooltip_bg_art(planned_tier));
@@ -2697,6 +2856,7 @@ fn refresh_intel_rows(me: House, is_spec: bool) {
 
         let picked = unpack_picked(entry.packed);
         let qprog = VAR_QUEST_PROG.get_house(h).unwrap_or(0);
+        let fsub = VAR_FATE_SUB.get_house(h).unwrap_or(0) as u32;
         let row = &INTEL_ROWS[row_idx];
         row.display_num.store(disp_num, Relaxed);
         row.is_human.store(entry.is_human, Relaxed);
@@ -2704,6 +2864,7 @@ fn refresh_intel_rows(me: House, is_spec: bool) {
         row.rel_flags.store(rel_flags, Relaxed);
         row.picked_packed.store(entry.packed as u32, Relaxed);
         row.quest_prog.store(qprog, Relaxed);
+        row.fate_sub.store(fsub, Relaxed);
         row.visible.store(true, Relaxed);
 
         let mut lbl = Line::<40>::new();
@@ -2777,6 +2938,9 @@ fn hide_debug_picker() {
     DBG_TARGET_BTN.button(false, false);
     DBG_DRAFT_BTN.button(false, false);
     DBG_CLOSE_BTN.button(false, false);
+    DBG_PREV_BTN.button(false, false);
+    DBG_NEXT_BTN.button(false, false);
+    DBG_PAGE_LBL.show(false);
     for btn in &DBG_GRID {
         btn.button(false, false);
     }
@@ -2887,22 +3051,50 @@ fn render_debug_picker(me: House, is_spec: bool) {
 
     DBG_BG.show(true);
     DBG_TITLE.show(true);
-    DBG_TAB_SILVER.label(if sel_tier == Tier::Silver { "▶白银(17)" } else { "白银 (17)" });
+    DBG_TAB_SILVER.label(if sel_tier == Tier::Silver { "▶白银(25)" } else { "白银 (25)" });
     DBG_TAB_SILVER.button(true, true);
-    DBG_TAB_GOLD.label(if sel_tier == Tier::Gold { "▶黄金(22)" } else { "黄金 (22)" });
+    DBG_TAB_GOLD.label(if sel_tier == Tier::Gold { "▶黄金(28)" } else { "黄金 (28)" });
     DBG_TAB_GOLD.button(true, true);
-    DBG_TAB_PRISM.label(if sel_tier == Tier::Prismatic { "▶棱彩(22)" } else { "棱彩 (22)" });
+    DBG_TAB_PRISM.label(if sel_tier == Tier::Prismatic { "▶棱彩(29)" } else { "棱彩 (29)" });
     DBG_TAB_PRISM.button(true, true);
     DBG_TARGET_BTN.label(tgt_lbl.as_str());
     DBG_TARGET_BTN.button(true, tcount > 1);
     DBG_DRAFT_BTN.button(true, true);
     DBG_CLOSE_BTN.button(true, true);
 
-    let owned_mask = mask_from_picked(VAR_PICKED.get_house(target_house).unwrap_or(0));
+    let mut owned_mask = mask_from_picked(VAR_PICKED.get_house(target_house).unwrap_or(0));
+    let fsubs = unpack_fate_sub(VAR_FATE_SUB.get_house(target_house).unwrap_or(0));
+    for &sid in &fsubs {
+        if sid != 0 {
+            owned_mask = owned_mask.with(sid);
+        }
+    }
+
+    let mut tier_total = 0usize;
+    for def in &AUGMENTS {
+        if def.tier == sel_tier {
+            tier_total += 1;
+        }
+    }
+    let total_pages = tier_total.div_ceil(DBG_GRID_SLOTS).max(1);
+    DEBUG_TOTAL_PAGES.store(total_pages as u32, Relaxed);
+    let page = (DEBUG_PAGE.load(Relaxed) as usize).min(total_pages - 1);
+    DEBUG_PAGE.store(page as u32, Relaxed);
+    let skip = page * DBG_GRID_SLOTS;
+
+    let mut seen = 0usize;
     let mut slot = 0usize;
     for def in &AUGMENTS {
-        if def.tier != sel_tier || slot >= DBG_GRID_SLOTS {
+        if def.tier != sel_tier {
             continue;
+        }
+        if seen < skip {
+            seen += 1;
+            continue;
+        }
+        seen += 1;
+        if slot >= DBG_GRID_SLOTS {
+            break;
         }
         DEBUG_SLOT_IDS[slot].store(u32::from(def.id), Relaxed);
         let already = owned_mask.has(def.id);
@@ -2932,6 +3124,21 @@ fn render_debug_picker(me: House, is_spec: bool) {
     for s in slot..DBG_GRID_SLOTS {
         DEBUG_SLOT_IDS[s].store(0, Relaxed);
         DBG_GRID[s].button(false, false);
+    }
+
+    if total_pages > 1 {
+        DBG_PREV_BTN.button(true, true);
+        DBG_NEXT_BTN.button(true, true);
+        let mut pl = Line::<16>::new();
+        pl.num((page + 1) as i64)
+            .text("/")
+            .num(total_pages as i64);
+        DBG_PAGE_LBL.label(pl.as_str());
+        DBG_PAGE_LBL.show(true);
+    } else {
+        DBG_PREV_BTN.button(false, false);
+        DBG_NEXT_BTN.button(false, false);
+        DBG_PAGE_LBL.show(false);
     }
 
     let hov = DEBUG_HOVERED.load(Relaxed);
@@ -3021,16 +3228,34 @@ fn on_click(e: &ClientEventRecord) {
     }
     if DBG_TAB_SILVER.is(node) {
         DEBUG_TIER.store(Tier::Silver as u32, Relaxed);
+        DEBUG_PAGE.store(0, Relaxed);
         DEBUG_HOVERED.store(-1, Relaxed);
         return;
     }
     if DBG_TAB_GOLD.is(node) {
         DEBUG_TIER.store(Tier::Gold as u32, Relaxed);
+        DEBUG_PAGE.store(0, Relaxed);
         DEBUG_HOVERED.store(-1, Relaxed);
         return;
     }
     if DBG_TAB_PRISM.is(node) {
         DEBUG_TIER.store(Tier::Prismatic as u32, Relaxed);
+        DEBUG_PAGE.store(0, Relaxed);
+        DEBUG_HOVERED.store(-1, Relaxed);
+        return;
+    }
+    if DBG_PREV_BTN.is(node) {
+        let total = DEBUG_TOTAL_PAGES.load(Relaxed).max(1);
+        let cur = DEBUG_PAGE.load(Relaxed);
+        let next = if cur == 0 { total - 1 } else { cur - 1 };
+        DEBUG_PAGE.store(next, Relaxed);
+        DEBUG_HOVERED.store(-1, Relaxed);
+        return;
+    }
+    if DBG_NEXT_BTN.is(node) {
+        let total = DEBUG_TOTAL_PAGES.load(Relaxed).max(1);
+        let cur = DEBUG_PAGE.load(Relaxed);
+        DEBUG_PAGE.store((cur + 1) % total, Relaxed);
         DEBUG_HOVERED.store(-1, Relaxed);
         return;
     }

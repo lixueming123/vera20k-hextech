@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "hextech-data"
-version = "1.0.0"
+version = "2.0.0"
 
 [[package]]
 name = "hextech-rules"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "hextech-data",
  "vera20k-sdk",
@@ -16,7 +16,7 @@ dependencies = [
 
 [[package]]
 name = "hextech-ui"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "hextech-data",
  "vera20k-sdk",

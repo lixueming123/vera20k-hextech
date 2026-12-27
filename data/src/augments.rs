@@ -1,4 +1,4 @@
-//! Complete 61-card Hextech Augment catalog (17 Silver, 22 Gold, 22 Prismatic).
+//! Complete 82-card Hextech Augment catalog v2.0 (25 Silver, 28 Gold, 29 Prismatic).
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -45,11 +45,14 @@ pub mod excl {
     pub const BASICS_ARMS: u16 = 1 << 4;
     /// `P22 Back to Basics` <-> `P14 Secret Protocol`
     pub const BASICS_SECRET: u16 = 1 << 5;
-    pub const BACK_TO_BASICS_ALL: u16 = BASICS_IRON | BASICS_AIR | BASICS_ARMS | BASICS_SECRET;
+    /// `P22 Back to Basics` <-> `G24 Superweapon Overload`
+    pub const BASICS_SW_OVERLOAD: u16 = 1 << 6;
+    pub const BACK_TO_BASICS_ALL: u16 =
+        BASICS_IRON | BASICS_AIR | BASICS_ARMS | BASICS_SECRET | BASICS_SW_OVERLOAD;
 }
 
-/// Stable numeric IDs for all 61 augments (`1..=61`).
-/// IDs `1..=38` are preserved verbatim for backward compatibility with v0.1 saves.
+/// Stable numeric IDs for all 82 augments (`1..=83`; ID 11 retired).
+/// IDs `1..=61` are preserved verbatim for backward compatibility with v1.0 saves.
 pub mod id {
     // Batch 1 Silver (1..=8, 28..=30)
     pub const S01_WAR_BONDS: u8 = 1;
@@ -131,6 +134,36 @@ pub mod id {
     pub const P20_IRON_HIVE: u8 = 59;
     pub const P21_STASIS_FIELD: u8 = 60;
     pub const P22_BACK_TO_BASICS: u8 = 61;
+
+    // Batch 3 Silver (62..=66)
+    pub const S18_INFILTRATION_EXPERT: u8 = 62;
+    pub const S19_OIL_TYCOON: u8 = 63;
+    pub const S20_FLAK_NETWORK: u8 = 64;
+    pub const S21_FIELD_MEDIC: u8 = 65;
+    pub const S22_WAR_LOAN: u8 = 66;
+
+    // Batch 3 Faction-exclusive Silver (67..=69)
+    pub const S23_PEOPLES_MOBILIZATION: u8 = 67;
+    pub const S24_ALLIED_COALITION: u8 = 68;
+    pub const S25_SLAVE_CONTRACT: u8 = 69;
+
+    // Batch 3 Gold (70..=76)
+    pub const G23_MOBILE_ASSAULT: u8 = 70;
+    pub const G24_SUPERWEAPON_OVERLOAD: u8 = 71;
+    pub const G25_SHARPSHOOTER: u8 = 72;
+    pub const G26_FORTRESS_WORKS: u8 = 73;
+    pub const G27_QUEST_DEMOLITION: u8 = 74;
+    pub const G28_BLOOD_VENGEANCE: u8 = 75;
+    pub const G29_BROTHERS_IN_ARMS: u8 = 76;
+
+    // Batch 3 Prismatic (77..=83)
+    pub const P23_TIME_REWIND: u8 = 77;
+    pub const P24_CHAIN_DETONATION: u8 = 78;
+    pub const P25_LIFE_LEECH: u8 = 79;
+    pub const P26_QUEST_LEGEND_LEGION: u8 = 80;
+    pub const P27_IRON_PULSE: u8 = 81;
+    pub const P28_PLUNDER_PROTOCOL: u8 = 82;
+    pub const P29_WHEEL_OF_FATE: u8 = 83;
 }
 
 /// Faction restriction for an augment (`Any` = all factions).
@@ -164,7 +197,7 @@ pub struct AugmentDef {
     pub excl_mask: u16,
 }
 
-pub const AUGMENTS: [AugmentDef; 60] = [
+pub const AUGMENTS: [AugmentDef; 82] = [
     // ======================== SILVER (1..=8) ========================
     AugmentDef {
         id: id::S01_WAR_BONDS,
@@ -956,10 +989,300 @@ pub const AUGMENTS: [AugmentDef; 60] = [
         ai_weight: 65,
         excl_mask: excl::BACK_TO_BASICS_ALL,
     },
+    // ======================== BATCH 3 SILVER (62..=66) ========================
+    AugmentDef {
+        id: id::S18_INFILTRATION_EXPERT,
+        tier: Tier::Silver,
+        faction: Faction::Any,
+        min_round: 1,
+        name: "渗透专家",
+        desc_line1: "工程师与间谍生命 +100%、移速 +30%",
+        desc_line2: "占领与渗透额外获资金，赠 1 名工程师",
+        tag: "渗透",
+        weight: 100,
+        ai_weight: 90,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::S19_OIL_TYCOON,
+        tier: Tier::Silver,
+        faction: Faction::Any,
+        min_round: 1,
+        name: "油田大亨",
+        desc_line1: "科技油井收益翻倍，科技建筑护甲 +50%",
+        desc_line2: "首次占领每座科技建筑立即 +$750",
+        tag: "经济",
+        weight: 100,
+        ai_weight: 75,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::S20_FLAK_NETWORK,
+        tier: Tier::Silver,
+        faction: Faction::Any,
+        min_round: 1,
+        name: "防空火网",
+        desc_line1: "纯防空单位与防空塔射程 +2 格",
+        desc_line2: "全军对空中单位伤害 +35%",
+        tag: "防空",
+        weight: 100,
+        ai_weight: 90,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::S21_FIELD_MEDIC,
+        tier: Tier::Silver,
+        faction: Faction::Any,
+        min_round: 1,
+        name: "战地医疗",
+        desc_line1: "己方受损步兵每 8 秒回复 5% 生命",
+        desc_line2: "驻军与载员步兵回血翻倍",
+        tag: "续航",
+        weight: 100,
+        ai_weight: 100,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::S22_WAR_LOAN,
+        tier: Tier::Silver,
+        faction: Faction::Any,
+        min_round: 1,
+        name: "战争债券",
+        desc_line1: "立即借入 $3500 启动资金",
+        desc_line2: "60秒后每45秒还款$500(共8期)",
+        tag: "借贷",
+        weight: 90,
+        ai_weight: 45,
+        excl_mask: excl::NONE,
+    },
+    // ======================== BATCH 3 FACTION SILVER (67..=69) ========================
+    AugmentDef {
+        id: id::S23_PEOPLES_MOBILIZATION,
+        tier: Tier::Silver,
+        faction: Faction::Soviet,
+        min_round: 1,
+        name: "人民动员令",
+        desc_line1: "动员兵与防空步兵甲 +25%、返现 15%",
+        desc_line2: "每产 5 名步兵附赠 1 名老兵动员兵",
+        tag: "苏军专属",
+        weight: 120,
+        ai_weight: 110,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::S24_ALLIED_COALITION,
+        tier: Tier::Silver,
+        faction: Faction::Allied,
+        min_round: 1,
+        name: "多国联合指挥部",
+        desc_line1: "解锁全部盟军国家特色单位",
+        desc_line2: "全部盟军国家特色单位攻防 +10%",
+        tag: "盟军专属",
+        weight: 120,
+        ai_weight: 110,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::S25_SLAVE_CONTRACT,
+        tier: Tier::Silver,
+        faction: Faction::Yuri,
+        min_round: 1,
+        name: "奴隶主契约",
+        desc_line1: "奴隶生命 +100%、移速 +25%",
+        desc_line2: "奴隶卸矿 +$5/捆，矿场被毁返 50%",
+        tag: "尤里专属",
+        weight: 120,
+        ai_weight: 110,
+        excl_mask: excl::NONE,
+    },
+    // ======================== BATCH 3 GOLD (70..=76) ========================
+    AugmentDef {
+        id: id::G23_MOBILE_ASSAULT,
+        tier: Tier::Gold,
+        faction: Faction::Any,
+        min_round: 1,
+        name: "机动运兵",
+        desc_line1: "运输载具移速 +25%、护甲 +30%",
+        desc_line2: "舱内回血，乘员下车 10 秒火力 +30%",
+        tag: "运输",
+        weight: 100,
+        ai_weight: 85,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::G24_SUPERWEAPON_OVERLOAD,
+        tier: Tier::Gold,
+        faction: Faction::Any,
+        min_round: 2,
+        name: "超武过载",
+        desc_line1: "超武每轮起步直接获得 26% 充能",
+        desc_line2: "发射超武 +$800，超武建筑护甲 +40%",
+        tag: "超武",
+        weight: 100,
+        ai_weight: 100,
+        excl_mask: excl::BASICS_SW_OVERLOAD,
+    },
+    AugmentDef {
+        id: id::G25_SHARPSHOOTER,
+        tier: Tier::Gold,
+        faction: Faction::Any,
+        min_round: 1,
+        name: "神射手",
+        desc_line1: "步兵对步兵伤害 +50%，精锐射程 +1",
+        desc_line2: "攻击半血以下非英雄步兵 20% 斩杀",
+        tag: "反步兵",
+        weight: 100,
+        ai_weight: 100,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::G26_FORTRESS_WORKS,
+        tier: Tier::Gold,
+        faction: Faction::Any,
+        min_round: 1,
+        name: "要塞工事",
+        desc_line1: "防御建筑护甲 +30%、每 6 秒自愈 4%",
+        desc_line2: "防御建筑首次完工返还 25% 造价",
+        tag: "工事",
+        weight: 100,
+        ai_weight: 100,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::G27_QUEST_DEMOLITION,
+        tier: Tier::Gold,
+        faction: Faction::Any,
+        min_round: 2,
+        name: "任务：拆迁大队",
+        desc_line1: "任务：摧毁 10 座敌方建筑",
+        desc_line2: "奖励：拆建伤害 +35%、赏金 25%",
+        tag: "任务",
+        weight: 100,
+        ai_weight: 100,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::G28_BLOOD_VENGEANCE,
+        tier: Tier::Gold,
+        faction: Faction::Any,
+        min_round: 1,
+        name: "血债血偿",
+        desc_line1: "非免费友军阵亡时周围友军获复仇怒火",
+        desc_line2: "每层火力 +7%、射速 +4%，可叠 3 层",
+        tag: "复仇",
+        weight: 100,
+        ai_weight: 100,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::G29_BROTHERS_IN_ARMS,
+        tier: Tier::Gold,
+        faction: Faction::Any,
+        min_round: 1,
+        name: "并肩作战",
+        desc_line1: "向存活盟友平分 $1500 军费",
+        desc_line2: "与盟军相邻时双方火力 +18%",
+        tag: "同盟",
+        weight: 110,
+        ai_weight: 130,
+        excl_mask: excl::NONE,
+    },
+    // ======================== BATCH 3 PRISMATIC (77..=83) ========================
+    AugmentDef {
+        id: id::P23_TIME_REWIND,
+        tier: Tier::Prismatic,
+        faction: Faction::Any,
+        min_round: 2,
+        name: "时间回溯",
+        desc_line1: "每 3.5 分钟复活最贵 2 个阵亡单位",
+        desc_line2: "保留至多 1 级老兵，不重复回溯",
+        tag: "复活",
+        weight: 90,
+        ai_weight: 100,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::P24_CHAIN_DETONATION,
+        tier: Tier::Prismatic,
+        faction: Faction::Any,
+        min_round: 1,
+        name: "殉爆连锁",
+        desc_line1: "击杀敌军时目标原地殉爆",
+        desc_line2: "对2格内敌军造成目标最大生命30%伤",
+        tag: "殉爆",
+        weight: 100,
+        ai_weight: 100,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::P25_LIFE_LEECH,
+        tier: Tier::Prismatic,
+        faction: Faction::Any,
+        min_round: 1,
+        name: "生命汲取",
+        desc_line1: "全军造成伤害的 15% 转化为生命",
+        desc_line2: "步兵吸血提升至 25%",
+        tag: "吸血",
+        weight: 90,
+        ai_weight: 110,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::P26_QUEST_LEGEND_LEGION,
+        tier: Tier::Prismatic,
+        faction: Faction::Any,
+        min_round: 1,
+        name: "任务：传奇军团",
+        desc_line1: "任务：同时拥有 8 个非免费三星单位",
+        desc_line2: "奖励：新兵老兵且35%三星，三星+20%",
+        tag: "任务",
+        weight: 100,
+        ai_weight: 100,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::P27_IRON_PULSE,
+        tier: Tier::Prismatic,
+        faction: Faction::Any,
+        min_round: 1,
+        name: "铁幕脉冲",
+        desc_line1: "每 60 秒为受伤最重的 6 个单位",
+        desc_line2: "施加 14 秒伤害免疫护盾",
+        tag: "无敌",
+        weight: 100,
+        ai_weight: 100,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::P28_PLUNDER_PROTOCOL,
+        tier: Tier::Prismatic,
+        faction: Faction::Any,
+        min_round: 2,
+        name: "掠夺协议",
+        desc_line1: "攻击敌方建筑时掠夺资金",
+        desc_line2: "摧毁敌方建筑获得造价 40% 赏金",
+        tag: "掠夺",
+        weight: 95,
+        ai_weight: 90,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::P29_WHEEL_OF_FATE,
+        tier: Tier::Prismatic,
+        faction: Faction::Any,
+        min_round: 1,
+        name: "命运之轮",
+        desc_line1: "立即随机获得 2 张任意品质海克斯",
+        desc_line2: "无品质限制，不占用额外槽位",
+        tag: "赌博",
+        weight: 90,
+        ai_weight: 80,
+        excl_mask: excl::NONE,
+    },
 ];
 
-const ID_LUT: [u8; 64] = {
-    let mut lut = [u8::MAX; 64];
+const ID_LUT: [u8; 128] = {
+    let mut lut = [u8::MAX; 128];
     let mut i = 0;
     while i < AUGMENTS.len() {
         lut[AUGMENTS[i].id as usize] = i as u8;

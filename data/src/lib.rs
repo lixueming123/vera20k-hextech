@@ -1,5 +1,5 @@
 //! Shared data, protocol, variable names and zero-alloc `Line` builder for
-//! Hextech Protocol v1.0 (`rules.wasm` and `ui.wasm`).
+//! Hextech Protocol v2.0 (`rules.wasm` and `ui.wasm`).
 #![no_std]
 
 pub mod augments;
@@ -29,9 +29,12 @@ pub const FREE_REROLLS_PER_SLOT: u8 = 1;
 /// Extra independent rerolls per card slot granted by `S10_DICE_MANIAC`.
 pub const DICE_MANIAC_BONUS_REROLLS: u8 = 2;
 
-/// Quest targets for `S17` (ore bales unloaded) and `G18` (enemy combat kills).
+/// Quest & progress targets for `S17`, `G18`, `S22`, `G27`, and `P26`.
 pub const S17_QUEST_TARGET: u16 = 260;
 pub const G18_QUEST_TARGET: u16 = 35;
+pub const S22_LOAN_TARGET: u16 = 8;
+pub const G27_QUEST_TARGET: u16 = 10;
+pub const P26_QUEST_TARGET: u16 = 8;
 
 /// Maximum combatant houses tracked in module memory (32 players + headroom).
 pub const MAX_HOUSES: usize = 36;
@@ -67,7 +70,7 @@ pub mod notify {
     pub const MISS: &str = "HexMiss";
 }
 
-/// 14 distinct LoL-style Hextech emblem archetypes.
+/// 15 distinct LoL-style Hextech emblem archetypes.
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum IconKind {
@@ -85,17 +88,26 @@ pub enum IconKind {
     Veteran,
     Naval,
     Quest,
+    Ally,
 }
 
 pub const fn augment_icon_kind(aug_id: u8) -> IconKind {
     match aug_id {
-        id::S01_WAR_BONDS | id::S08_FIELD_SALVAGE | id::S12_VEIN_RESONANCE => IconKind::Econ,
+        id::S01_WAR_BONDS
+        | id::S08_FIELD_SALVAGE
+        | id::S12_VEIN_RESONANCE
+        | id::S19_OIL_TYCOON
+        | id::S22_WAR_LOAN
+        | id::S25_SLAVE_CONTRACT
+        | id::P28_PLUNDER_PROTOCOL => IconKind::Econ,
         id::S02_RAPID_ENGINEERING
         | id::S13_OVERLOAD_GRID
         | id::S16_BULK_ORDER
+        | id::G24_SUPERWEAPON_OVERLOAD
         | id::P08_ARMS_RACE
         | id::P14_SECRET_PROTOCOL
-        | id::P16_QUANTUM_CLONE => IconKind::Tech,
+        | id::P16_QUANTUM_CLONE
+        | id::P23_TIME_REWIND => IconKind::Tech,
         id::S03_ELITE_DRAFT | id::G11_VETERAN_CRADLE | id::P03_SECOND_WIND | id::P12_KILL_FRENZY => {
             IconKind::Veteran
         }
@@ -103,42 +115,60 @@ pub const fn augment_icon_kind(aug_id: u8) -> IconKind {
         | id::S11_FIELD_REPAIR
         | id::S14_WAR_INSURANCE
         | id::S15_FORTIFY_POSITION
+        | id::S20_FLAK_NETWORK
+        | id::S21_FIELD_MEDIC
         | id::G04_REACTIVE_ARMOR
         | id::G06_IRON_SUPPORT
         | id::G20_TESLA_PARALYSIS
+        | id::G26_FORTRESS_WORKS
         | id::P10_IRON_TIDE
         | id::P17_COLOSSUS_FRAME
-        | id::P21_STASIS_FIELD => IconKind::Defense,
+        | id::P21_STASIS_FIELD
+        | id::P25_LIFE_LEECH
+        | id::P27_IRON_PULSE => IconKind::Defense,
         id::S05_RECON_COMMAND
         | id::S06_BLITZ_MARCH
+        | id::S18_INFILTRATION_EXPERT
+        | id::S24_ALLIED_COALITION
         | id::G15_IRON_CHARGE
         | id::G21_IFV_ARMOR
+        | id::G23_MOBILE_ASSAULT
         | id::P05_CHRONO_VANGUARD
         | id::P18_MICRO_DODGE => IconKind::Tactics,
         id::S07_LONG_BARRELS
         | id::G01_BLOOD_BOUNTY
         | id::G07_OVERCLOCK_LOADER
         | id::G16_LAST_STAND
+        | id::G28_BLOOD_VENGEANCE
         | id::P01_GLASS_CANNON
         | id::P02_DOUBLE_SALVO
         | id::P07_BERSERKER_BLOOD
         | id::P22_BACK_TO_BASICS => IconKind::Offense,
-        id::S09_JEWELED_ROUNDS | id::G10_GIANT_SLAYER | id::G12_ARMOR_PIERCER | id::P13_THE_COLLECTOR => {
-            IconKind::Crit
-        }
-        id::S10_DICE_MANIAC | id::G17_ALCHEMY_TRANSMUTE | id::P15_ENCORE_DRAFT => IconKind::Dice,
+        id::S09_JEWELED_ROUNDS
+        | id::G10_GIANT_SLAYER
+        | id::G12_ARMOR_PIERCER
+        | id::G25_SHARPSHOOTER
+        | id::P13_THE_COLLECTOR => IconKind::Crit,
+        id::S10_DICE_MANIAC
+        | id::G17_ALCHEMY_TRANSMUTE
+        | id::P15_ENCORE_DRAFT
+        | id::P29_WHEEL_OF_FATE => IconKind::Dice,
         id::G09_AIR_SUPREMACY => IconKind::Air,
         id::P09_PSYCHIC_OVERCLOCK | id::G14_COUNTER_PROTOCOL | id::G22_BONE_FORGE => {
             IconKind::Psychic
         }
         id::P04_ORBITAL_STRIKE | id::P11_PRISM_MATRIX | id::P19_CHAIN_LIGHTNING => IconKind::Prism,
         id::G19_NAVAL_SUPREMACY => IconKind::Naval,
-        id::S17_QUEST_TYCOON | id::G18_QUEST_SLAYER => IconKind::Quest,
+        id::S17_QUEST_TYCOON
+        | id::G18_QUEST_SLAYER
+        | id::G27_QUEST_DEMOLITION
+        | id::P26_QUEST_LEGEND_LEGION => IconKind::Quest,
+        id::G29_BROTHERS_IN_ARMS => IconKind::Ally,
         _ => IconKind::Swarm,
     }
 }
 
-/// Maps an augment ID to its archetype key (14 distinct LoL-style Hextech icons).
+/// Maps an augment ID to its archetype key (15 distinct LoL-style Hextech icons).
 pub const fn augment_icon_key(aug_id: u8) -> &'static str {
     match augment_icon_kind(aug_id) {
         IconKind::Econ => "econ",
@@ -155,6 +185,7 @@ pub const fn augment_icon_key(aug_id: u8) -> &'static str {
         IconKind::Veteran => "veteran",
         IconKind::Naval => "naval",
         IconKind::Quest => "quest",
+        IconKind::Ally => "ally",
     }
 }
 
@@ -175,6 +206,7 @@ pub const fn augment_icon(aug_id: u8) -> &'static str {
         IconKind::Veteran => "hex_ico_veteran.png",
         IconKind::Naval => "hex_ico_naval.png",
         IconKind::Quest => "hex_ico_quest.png",
+        IconKind::Ally => "hex_ico_ally.png",
     }
 }
 
@@ -195,6 +227,7 @@ pub const fn augment_mini_icon(aug_id: u8) -> &'static str {
         IconKind::Veteran => "hex_mini_veteran.png",
         IconKind::Naval => "hex_mini_naval.png",
         IconKind::Quest => "hex_mini_quest.png",
+        IconKind::Ally => "hex_mini_ally.png",
     }
 }
 
@@ -215,6 +248,7 @@ pub const fn augment_micro_icon(aug_id: u8) -> &'static str {
         IconKind::Veteran => "hex_micro_veteran.png",
         IconKind::Naval => "hex_micro_naval.png",
         IconKind::Quest => "hex_micro_quest.png",
+        IconKind::Ally => "hex_micro_ally.png",
     }
 }
 
@@ -242,10 +276,12 @@ pub mod var {
     pub const ORBITAL_NEXT: &str = "HexOrbNext";
     /// House Private: logic frame when P14 Secret Protocol free-tech expires (`0` = inactive).
     pub const SECRET_UNTIL: &str = "HexSecUntil";
-    /// House Public: packed quest progress (`s17 | (s17_done << 16) | (g18 << 24) | (g18_done << 40)`).
+    /// House Public: packed quest/loan progress for S17/G18/S22/G27/P26.
     pub const QUEST_PROG: &str = "HexQuestProg";
     /// House Public: 1 while `G16_LAST_STAND` comeback buff is active.
     pub const LAST_STAND_ON: &str = "HexLastStand";
+    /// House Public: packed `P29_WHEEL_OF_FATE` two rolled sub-augment IDs: `sub0 | (sub1 << 8)`.
+    pub const FATE_SUB: &str = "HexFateSub";
     /// Global Public: total active `ShowTimer=yes` native superweapon timer lines across all houses.
     pub const NATIVE_SW_TIMERS: &str = "HexNativeSw";
     /// Object Private: 0 = unused; > 0 = expiry frame of P03 Second Wind's unkillable window.
@@ -327,12 +363,43 @@ pub const fn unpack_offer(packed: i64) -> ([u8; 3], Option<Tier>) {
     (cards, tier)
 }
 
-/// Packs `S17` and `G18` quest progress + completion bits into one `i64`.
+/// Packs `P29_WHEEL_OF_FATE` two sub-augment IDs into an `i64`.
+pub const fn pack_fate_sub(sub0: u8, sub1: u8) -> i64 {
+    (sub0 as i64) | ((sub1 as i64) << 8)
+}
+
+/// Unpacks `[sub0, sub1]` from `HexFateSub`.
+pub const fn unpack_fate_sub(packed: i64) -> [u8; 2] {
+    [(packed & 0xFF) as u8, ((packed >> 8) & 0xFF) as u8]
+}
+
+/// Packs `S17` and `G18` quest progress + completion bits into one `i64` (legacy v1.0 helper).
 pub const fn pack_quest_prog(s17: u16, s17_done: bool, g18: u16, g18_done: bool) -> i64 {
     (s17 as i64)
         | ((s17_done as i64) << 16)
         | ((g18 as i64) << 24)
         | ((g18_done as i64) << 40)
+}
+
+/// Packs all v2.0 quest & loan progress (`S17`, `G18`, `S22`, `G27`, `P26`) into one `i64`.
+#[allow(clippy::too_many_arguments)]
+pub const fn pack_quest_prog_full(
+    s17: u16,
+    s17_done: bool,
+    g18: u16,
+    g18_done: bool,
+    s22_paid: u8,
+    g27: u8,
+    g27_done: bool,
+    p26: u8,
+    p26_done: bool,
+) -> i64 {
+    pack_quest_prog(s17, s17_done, g18, g18_done)
+        | (((s22_paid & 0x0F) as i64) << 41)
+        | (((g27 & 0x0F) as i64) << 45)
+        | ((g27_done as i64) << 49)
+        | (((p26 & 0x0F) as i64) << 50)
+        | ((p26_done as i64) << 54)
 }
 
 /// Unpacks `(s17_prog, s17_done, g18_prog, g18_done)` from `HexQuestProg`.
@@ -345,12 +412,27 @@ pub const fn unpack_quest_prog(packed: i64) -> (u16, bool, u16, bool) {
     (s17, s17_done, g18, g18_done)
 }
 
-/// Returns `(current, target, done)` if `aug_id` is a quest augment.
+/// Unpacks Batch 3 `(s22_paid, g27, g27_done, p26, p26_done)` from `HexQuestProg`.
+pub const fn unpack_quest_prog_b3(packed: i64) -> (u8, u8, bool, u8, bool) {
+    let raw = packed as u64;
+    let s22_paid = ((raw >> 41) & 0x0F) as u8;
+    let g27 = ((raw >> 45) & 0x0F) as u8;
+    let g27_done = ((raw >> 49) & 1) != 0;
+    let p26 = ((raw >> 50) & 0x0F) as u8;
+    let p26_done = ((raw >> 54) & 1) != 0;
+    (s22_paid, g27, g27_done, p26, p26_done)
+}
+
+/// Returns `(current, target, done)` if `aug_id` is a quest or loan-progress augment.
 pub const fn quest_status(aug_id: u8, packed: i64) -> Option<(u16, u16, bool)> {
     let (s17, s17_done, g18, g18_done) = unpack_quest_prog(packed);
+    let (s22_paid, g27, g27_done, p26, p26_done) = unpack_quest_prog_b3(packed);
     match aug_id {
         id::S17_QUEST_TYCOON => Some((s17, S17_QUEST_TARGET, s17_done)),
         id::G18_QUEST_SLAYER => Some((g18, G18_QUEST_TARGET, g18_done)),
+        id::S22_WAR_LOAN => Some((s22_paid as u16, S22_LOAN_TARGET, s22_paid as u16 >= S22_LOAN_TARGET)),
+        id::G27_QUEST_DEMOLITION => Some((g27 as u16, G27_QUEST_TARGET, g27_done)),
+        id::P26_QUEST_LEGEND_LEGION => Some((p26 as u16, P26_QUEST_TARGET, p26_done)),
         _ => None,
     }
 }
@@ -474,11 +556,11 @@ mod tests {
 
     #[test]
     fn catalog_ids_and_lookup_are_unique() {
-        assert_eq!(AUGMENTS.len(), 60);
+        assert_eq!(AUGMENTS.len(), 82);
         let mut silver = 0;
         let mut gold = 0;
         let mut prism = 0;
-        let mut seen = [false; 64];
+        let mut seen = [false; 128];
         for def in &AUGMENTS {
             assert!(def.id > 0 && (def.id as usize) < seen.len());
             assert!(!seen[def.id as usize], "duplicate augment id {}", def.id);
@@ -498,25 +580,25 @@ mod tests {
                 Tier::Prismatic => prism += 1,
             }
         }
-        assert_eq!((silver, gold, prism), (17, 21, 22));
+        assert_eq!((silver, gold, prism), (25, 28, 29));
         assert!(by_id(0).is_none());
         assert!(by_id(11).is_none()); // retired G03
-        assert!(by_id(62).is_none());
+        assert!(by_id(84).is_none());
     }
 
     #[test]
-    fn all_augments_map_to_valid_14_archetype_icons() {
+    fn all_augments_map_to_valid_15_archetype_icons() {
         let valid_keys = [
             "econ", "offense", "defense", "tactics", "swarm", "crit", "air", "psychic", "prism",
-            "dice", "tech", "veteran", "naval", "quest",
+            "dice", "tech", "veteran", "naval", "quest", "ally",
         ];
-        let mut used = [false; 14];
+        let mut used = [false; 15];
         for def in &AUGMENTS {
             let key = augment_icon_key(def.id);
             let idx = valid_keys
                 .iter()
                 .position(|&k| k == key)
-                .expect("augment icon key must be one of the 14 archetypes");
+                .expect("augment icon key must be one of the 15 archetypes");
             used[idx] = true;
             assert!(augment_icon(def.id).starts_with("hex_ico_"));
             assert!(augment_icon(def.id).ends_with(".png"));
@@ -530,6 +612,7 @@ mod tests {
     fn excl_mask_pairwise_semantics_do_not_cross_conflict() {
         let g06 = by_id(id::G06_IRON_SUPPORT).unwrap().excl_mask;
         let g09 = by_id(id::G09_AIR_SUPREMACY).unwrap().excl_mask;
+        let g24 = by_id(id::G24_SUPERWEAPON_OVERLOAD).unwrap().excl_mask;
         let p08 = by_id(id::P08_ARMS_RACE).unwrap().excl_mask;
         let p14 = by_id(id::P14_SECRET_PROTOCOL).unwrap().excl_mask;
         let p22 = by_id(id::P22_BACK_TO_BASICS).unwrap().excl_mask;
@@ -537,14 +620,19 @@ mod tests {
         // Each conflicts with P22
         assert_ne!(g06 & p22, 0);
         assert_ne!(g09 & p22, 0);
+        assert_ne!(g24 & p22, 0);
         assert_ne!(p08 & p22, 0);
         assert_ne!(p14 & p22, 0);
         // None conflicts with one another
         assert_eq!(g06 & g09, 0);
+        assert_eq!(g06 & g24, 0);
         assert_eq!(g06 & p08, 0);
         assert_eq!(g06 & p14, 0);
+        assert_eq!(g09 & g24, 0);
         assert_eq!(g09 & p08, 0);
         assert_eq!(g09 & p14, 0);
+        assert_eq!(g24 & p08, 0);
+        assert_eq!(g24 & p14, 0);
         assert_eq!(p08 & p14, 0);
 
         let p17 = by_id(id::P17_COLOSSUS_FRAME).unwrap().excl_mask;
@@ -559,7 +647,7 @@ mod tests {
             id::S17_QUEST_TYCOON,
             id::G18_QUEST_SLAYER,
             id::P15_ENCORE_DRAFT,
-            id::P22_BACK_TO_BASICS,
+            id::P29_WHEEL_OF_FATE,
         ];
         let packed = pack_picked(picked);
         assert_eq!(unpack_picked(packed), picked);
@@ -568,15 +656,22 @@ mod tests {
             assert!(mask.has(a));
         }
         assert!(!mask.has(id::S01_WAR_BONDS));
-        let high = mask.with(70);
-        assert!(high.has(70));
-        assert_eq!(high.0[1], 1u64 << 6);
+        let high = mask.with(id::P29_WHEEL_OF_FATE);
+        assert!(high.has(id::P29_WHEEL_OF_FATE));
+        assert_eq!(high.0[1], 1u64 << (id::P29_WHEEL_OF_FATE - 64));
 
-        let qp = pack_quest_prog(145, false, G18_QUEST_TARGET, true);
+        let qp = pack_quest_prog_full(145, false, G18_QUEST_TARGET, true, 5, 7, false, 8, true);
         assert_eq!(unpack_quest_prog(qp), (145, false, G18_QUEST_TARGET, true));
+        assert_eq!(unpack_quest_prog_b3(qp), (5, 7, false, 8, true));
         assert_eq!(quest_status(id::S17_QUEST_TYCOON, qp), Some((145, S17_QUEST_TARGET, false)));
         assert_eq!(quest_status(id::G18_QUEST_SLAYER, qp), Some((G18_QUEST_TARGET, G18_QUEST_TARGET, true)));
+        assert_eq!(quest_status(id::S22_WAR_LOAN, qp), Some((5, S22_LOAN_TARGET, false)));
+        assert_eq!(quest_status(id::G27_QUEST_DEMOLITION, qp), Some((7, G27_QUEST_TARGET, false)));
+        assert_eq!(quest_status(id::P26_QUEST_LEGEND_LEGION, qp), Some((8, P26_QUEST_TARGET, true)));
         assert_eq!(quest_status(id::S01_WAR_BONDS, qp), None);
+
+        let fsub = pack_fate_sub(id::S18_INFILTRATION_EXPERT, id::P24_CHAIN_DETONATION);
+        assert_eq!(unpack_fate_sub(fsub), [id::S18_INFILTRATION_EXPERT, id::P24_CHAIN_DETONATION]);
 
         let rerolls = [3, 1, 0];
         assert_eq!(unpack_rerolls(pack_rerolls(rerolls)), rerolls);

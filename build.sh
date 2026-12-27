@@ -21,8 +21,9 @@ cp "$UI_WASM" "$DIST_DIR/ui.wasm"
 if [ -d "$MOD_DIR" ]; then
     cp "$RULES_WASM" "$MOD_DIR/rules.wasm"
     cp "$UI_WASM" "$MOD_DIR/ui.wasm"
+    cp "$DIST_DIR/mod.ini" "$MOD_DIR/mod.ini"
     echo "==> Installed:"
-    ls -lh "$MOD_DIR/rules.wasm" "$MOD_DIR/ui.wasm"
+    ls -lh "$MOD_DIR/rules.wasm" "$MOD_DIR/ui.wasm" "$MOD_DIR/mod.ini"
 else
     echo "==> Built:"
     ls -lh "$DIST_DIR/rules.wasm" "$DIST_DIR/ui.wasm"

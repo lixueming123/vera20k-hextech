@@ -1,22 +1,24 @@
-//! Augment draft scheduler v1.0: tier plan roll, weighted 3-card offers,
-//! conditional eligibility (`G19`), bitwise pairwise mutual exclusion (`excl_mask`),
-//! `G17` Alchemy Transmute dual-bit rolling, dynamic AI weights (`G14`/`G16`),
-//! per-card independent rerolls, bonus 4th-round encore, and timeout fallback.
+//! Augment draft scheduler v2.0: tier plan roll, weighted 3-card offers,
+//! conditional eligibility (`S19`/`G19`/`G24`/`G29`), bitwise pairwise mutual exclusion
+//! (`excl_mask`), `G17` Alchemy Transmute, `P29` Wheel of Fate (2 random any-tier sub-augments),
+//! dynamic AI weights (`S20`/`G14`/`G16`/`G24`), per-card independent rerolls, bonus 4th-round
+//! encore, and timeout fallback.
 
 use core::sync::atomic::Ordering::Relaxed;
 
 use hextech_data::{
     AUGMENTS, AugmentDef, AugmentMask, BASE_ROUNDS, DICE_MANIAC_BONUS_REROLLS,
     FREE_REROLLS_PER_SLOT, Faction, Line, MAX_ROUNDS, PICK_WINDOW_FRAMES, ROUND_FRAMES, Tier,
-    by_id, id, pack_offer, pack_rerolls, pack_tier_plan, tier_name, unpack_offer, unpack_rerolls,
+    by_id, id, pack_fate_sub, pack_offer, pack_rerolls, pack_tier_plan, tier_name, unpack_offer,
+    unpack_rerolls,
 };
 use vera20k_sdk::get;
 use vera20k_sdk::prelude::*;
 
 use crate::state::{self, HouseSlot, Side};
 use crate::{
-    HEX_OFFER, HEX_PICKED, HEX_REROLLED, OFFER_CARDS, OFFER_DEADLINE, OFFER_ROUND, PICKED, REROLLS,
-    ROUND, TIER_PLAN, effects,
+    FATE_SUB, HEX_OFFER, HEX_PICKED, HEX_REROLLED, OFFER_CARDS, OFFER_DEADLINE, OFFER_ROUND,
+    PICKED, REROLLS, ROUND, TIER_PLAN, effects, effects_b3,
 };
 
 /// Rolls the 3-round tier plan once at scenario start:
@@ -43,7 +45,7 @@ pub fn roll_tier_plan() {
     let _ = TIER_PLAN.set(packed);
 
     let mut line = Line::<160>::new();
-    line.text("【海克斯协议 v1.0】本局三轮品质：")
+    line.text("【海克斯协议 v2.0】本局三轮品质：")
         .text(tier_name(plan[0]))
         .text(" → ")
         .text(tier_name(plan[1]))
@@ -303,6 +305,137 @@ fn resolve_alchemy_transmute(slot: &HouseSlot, round_num: u8) -> (u8, bool) {
     }
 }
 
+/// Resolves `P29_WHEEL_OF_FATE` into 2 random augments of ANY tier (Silver / Gold / Prismatic),
+/// sequentially respecting `min_round`, faction, conditional eligibility, and pairwise `excl_mask`.
+fn resolve_wheel_of_fate(slot: &HouseSlot, round_num: u8) {
+    let house = slot.house();
+    let for_ai = !slot.is_human();
+    let ctx = DraftCtx::compute_all_tiers(round_num, slot, for_ai);
+    let mut subs = [0u8; 2];
+
+    for sub in &mut subs {
+        let owned = slot.mask();
+        let excluded = excluded_bits_of(owned);
+        if let Some(rolled) = weighted_pick_any_tier(slot, &ctx, owned, excluded, for_ai) {
+            *sub = rolled;
+            slot.add_mask_bit(rolled);
+        } else {
+            let _ = Action::add_money(house, 2000);
+        }
+    }
+
+    let packed_sub = pack_fate_sub(subs[0], subs[1]);
+    slot.p29_fate_sub.store(packed_sub as u32, Relaxed);
+    let _ = FATE_SUB.set(house, packed_sub);
+
+    for &sub_id in &subs {
+        if sub_id != 0 {
+            state::enable_lazy_trigger_for(sub_id);
+            effects::on_augment_picked(slot, sub_id);
+        }
+    }
+
+    let mut line = Line::<192>::new();
+    line.text("【命运之轮】");
+    if slot.is_human() {
+        line.text("玩家#");
+    } else {
+        line.text("电脑#");
+    }
+    line.num(i64::from(slot.house_index.load(Relaxed) + 1))
+        .text(" 随机激活：");
+    let mut any = false;
+    for &sub_id in &subs {
+        if let Some(def) = by_id(sub_id) {
+            if any {
+                line.text(" + ");
+            }
+            line.text("[")
+                .text(tier_name(def.tier))
+                .text("]")
+                .text(def.name);
+            any = true;
+        }
+    }
+    if !any {
+        line.text("卡池耗尽补贴 $4000");
+    }
+    log(line.as_str());
+}
+
+fn is_excluded_from_wheel_of_fate(aug_id: u8, round: u8) -> bool {
+    matches!(
+        aug_id,
+        id::S17_QUEST_TYCOON
+            | id::G18_QUEST_SLAYER
+            | id::G27_QUEST_DEMOLITION
+            | id::P26_QUEST_LEGEND_LEGION
+            | id::S22_WAR_LOAN
+            | id::G17_ALCHEMY_TRANSMUTE
+            | id::P15_ENCORE_DRAFT
+            | id::P29_WHEEL_OF_FATE
+    ) || (round >= 3 && aug_id == id::S10_DICE_MANIAC)
+}
+
+fn weighted_pick_any_tier(
+    slot: &HouseSlot,
+    ctx: &DraftCtx,
+    chosen_mask: AugmentMask,
+    excluded_bits: u16,
+    for_ai: bool,
+) -> Option<u8> {
+    let faction = slot.side().to_faction();
+    let mut total: i32 = 0;
+    for def in &AUGMENTS {
+        if def.faction != Faction::Any && def.faction != faction {
+            continue;
+        }
+        if chosen_mask.has(def.id) {
+            continue;
+        }
+        if (def.excl_mask & excluded_bits) != 0 {
+            continue;
+        }
+        if is_excluded_from_wheel_of_fate(def.id, ctx.round) {
+            continue;
+        }
+        if !eligible(def, ctx) {
+            continue;
+        }
+        total += i32::from(effective_weight(def, slot, ctx, for_ai));
+    }
+    if total <= 0 {
+        return None;
+    }
+    let mut roll = random(0, total - 1);
+    for def in &AUGMENTS {
+        if def.faction != Faction::Any && def.faction != faction {
+            continue;
+        }
+        if chosen_mask.has(def.id) {
+            continue;
+        }
+        if (def.excl_mask & excluded_bits) != 0 {
+            continue;
+        }
+        if is_excluded_from_wheel_of_fate(def.id, ctx.round) {
+            continue;
+        }
+        if !eligible(def, ctx) {
+            continue;
+        }
+        let w = i32::from(effective_weight(def, slot, ctx, for_ai));
+        if w <= 0 {
+            continue;
+        }
+        if roll < w {
+            return Some(def.id);
+        }
+        roll -= w;
+    }
+    None
+}
+
 fn commit_pick(house: House, round_num: u8, slot_idx: usize, auto_picked: bool) {
     let Some(slot) = state::slot_of(house) else {
         return;
@@ -334,6 +467,9 @@ fn commit_pick(house: House, round_num: u8, slot_idx: usize, auto_picked: bool) 
     let _ = PICKED.set(house, packed);
     state::enable_lazy_trigger_for(aug_id);
     effects::on_augment_picked(slot, aug_id);
+    if aug_id == id::P29_WHEEL_OF_FATE {
+        resolve_wheel_of_fate(slot, round_num);
+    }
 
     if slot.is_human() {
         let payload = [round_num, aug_id, u8::from(auto_picked)];
@@ -404,6 +540,9 @@ pub fn handle_debug_grant(sender: House, target_house_idx: u8, requested_id: u8)
     let _ = PICKED.set(target_house, packed);
     state::enable_lazy_trigger_for(aug_id);
     effects::on_augment_picked(target, aug_id);
+    if aug_id == id::P29_WHEEL_OF_FATE {
+        resolve_wheel_of_fate(target, (slot_idx + 1) as u8);
+    }
 
     let mode_tag = if target_house == sender { 2 } else { 3 };
     let payload = [(slot_idx + 1) as u8, aug_id, mode_tag];
@@ -460,44 +599,99 @@ fn effective_round(round_num: u8) -> u8 {
 /// `weighted_pick` inner loop, avoiding O(N^2) host queries on 32-player maps!).
 struct DraftCtx {
     round: u8,
+    map_has_oil: bool,
     owns_shipyard: bool,
+    can_use_sw_overload: bool,
+    owns_sw_building: bool,
+    has_living_ally: bool,
+    enemy_has_air_supremacy: bool,
     has_yuri_enemy: bool,
     is_behind_assets: bool,
 }
 
 impl DraftCtx {
     fn compute(tier: Tier, round_num: u8, slot: &HouseSlot, for_ai: bool) -> Self {
+        let is_silver = tier == Tier::Silver;
         let is_gold = tier == Tier::Gold;
+        let round = effective_round(round_num);
+        let map_has_oil = is_silver && state::MAP_HAS_CASH_TECH_BLDG.load(Relaxed) != 0;
         let owns_shipyard = is_gold && effects::house_owns_shipyard(slot.house());
+        let owns_sw_building = is_gold && round >= 2 && effects_b3::house_owns_sw_building(slot.house());
+        let can_use_sw_overload = is_gold
+            && round >= 2
+            && (owns_sw_building || effects_b3::house_has_sw_augment(slot.mask()));
+        let has_living_ally = is_gold && effects_b3::has_living_ally(slot.house());
+        let enemy_has_air_supremacy =
+            is_silver && for_ai && effects_b3::enemy_has_air_supremacy(slot.house());
         let has_yuri_enemy =
             is_gold && for_ai && slot.side() != Side::Yuri && has_living_yuri_enemy(slot.house());
         let is_behind_assets = is_gold && for_ai && effects::is_house_behind_fast(slot);
         Self {
-            round: effective_round(round_num),
+            round,
+            map_has_oil,
             owns_shipyard,
+            can_use_sw_overload,
+            owns_sw_building,
+            has_living_ally,
+            enemy_has_air_supremacy,
+            has_yuri_enemy,
+            is_behind_assets,
+        }
+    }
+
+    fn compute_all_tiers(round_num: u8, slot: &HouseSlot, for_ai: bool) -> Self {
+        let round = effective_round(round_num);
+        let map_has_oil = state::MAP_HAS_CASH_TECH_BLDG.load(Relaxed) != 0;
+        let owns_shipyard = effects::house_owns_shipyard(slot.house());
+        let owns_sw_building = round >= 2 && effects_b3::house_owns_sw_building(slot.house());
+        let can_use_sw_overload =
+            round >= 2 && (owns_sw_building || effects_b3::house_has_sw_augment(slot.mask()));
+        let has_living_ally = effects_b3::has_living_ally(slot.house());
+        let enemy_has_air_supremacy = for_ai && effects_b3::enemy_has_air_supremacy(slot.house());
+        let has_yuri_enemy =
+            for_ai && slot.side() != Side::Yuri && has_living_yuri_enemy(slot.house());
+        let is_behind_assets = for_ai && effects::is_house_behind_fast(slot);
+        Self {
+            round,
+            map_has_oil,
+            owns_shipyard,
+            can_use_sw_overload,
+            owns_sw_building,
+            has_living_ally,
+            enemy_has_air_supremacy,
             has_yuri_enemy,
             is_behind_assets,
         }
     }
 }
 
-/// Round-gate and conditional eligibility check (`min_round` + `G19` shipyard).
+/// Round-gate and conditional eligibility check (`min_round` + `S19`/`G19`/`G24`/`G29`).
 fn eligible(def: &AugmentDef, ctx: &DraftCtx) -> bool {
     if ctx.round < def.min_round {
         return false;
     }
     match def.id {
+        id::S19_OIL_TYCOON => ctx.map_has_oil,
         id::G19_NAVAL_SUPREMACY => ctx.owns_shipyard,
+        id::G24_SUPERWEAPON_OVERLOAD => ctx.can_use_sw_overload,
+        id::G29_BROTHERS_IN_ARMS => ctx.has_living_ally,
         _ => true,
     }
 }
 
-/// Dynamic draft weight supporting context-aware AI choices for `G14` and `G16`.
+/// Dynamic draft weight supporting context-aware AI choices for `S20`, `G14`, `G16`, and `G24`.
 fn effective_weight(def: &AugmentDef, slot: &HouseSlot, ctx: &DraftCtx, for_ai: bool) -> u16 {
     if !for_ai {
         return def.weight;
     }
     match def.id {
+        id::S20_FLAK_NETWORK => {
+            if ctx.enemy_has_air_supremacy {
+                140
+            } else {
+                90
+            }
+        }
         id::G14_COUNTER_PROTOCOL => {
             if slot.side() == Side::Yuri {
                 50
@@ -512,6 +706,13 @@ fn effective_weight(def: &AugmentDef, slot: &HouseSlot, ctx: &DraftCtx, for_ai: 
                 140
             } else {
                 20
+            }
+        }
+        id::G24_SUPERWEAPON_OVERLOAD => {
+            if ctx.owns_sw_building {
+                140
+            } else {
+                70
             }
         }
         _ => def.ai_weight,
