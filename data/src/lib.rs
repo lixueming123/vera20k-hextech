@@ -320,6 +320,7 @@ pub mod var {
     /// Object Private: G20 Tesla Paralysis immunity expiry frame.
     pub const EMP_CD: &str = "HexEmpCd";
     pub const FLAGSHIP_HUD: &str = "HexB4FlagHud";
+    pub const FLAGSHIP_OBJ: &str = "HexB4FlagObj";
     pub const MOBILIZATION: &str = "HexB4Mobil";
     pub const GOLDEN_CARDS: &str = "HexGoldenCards";
     pub const GOLDEN_STATE: &str = "HexGoldenState";

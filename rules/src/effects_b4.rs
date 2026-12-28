@@ -18,8 +18,8 @@ use crate::effects_b2::{HERO_TYPES, has_build_limit, is_enemy_house, is_producti
 use crate::rules_patch::{HEX_B4_DELAY_WH, HEX_B4_OVERFLOW_WH, HEX_B4_SPLASH_WH};
 use crate::state::{self, HouseSlot};
 use crate::{
-    B4_DELAYED, B4_FLAGSHIP, B4_FLAGSHIP_HUD, B4_KINETIC, B4_KINETIC_ON, B4_MOBILIZATION,
-    B4_PLATES, B4_PLATES_ON, B4_SHIELD, B4_SHIELD_MAX,
+    B4_DELAYED, B4_FLAGSHIP, B4_FLAGSHIP_HUD, B4_FLAGSHIP_OBJ, B4_KINETIC, B4_KINETIC_ON,
+    B4_MOBILIZATION, B4_PLATES, B4_PLATES_ON, B4_SHIELD, B4_SHIELD_MAX,
 };
 
 const GRP_S26_SPEED: i32 = 700;
@@ -29,7 +29,6 @@ const GRP_G33_BUILD: i32 = 703;
 const GRP_G34_ROF: i32 = 704;
 const GRP_P35_ARMOR: i32 = 705;
 const GRP_P35_FIRE: i32 = 706;
-const GRP_P35_TINT: i32 = 707;
 const GRP_P35_AURA_FIRE: i32 = 708;
 const GRP_P35_AURA_ARMOR: i32 = 709;
 
@@ -1906,7 +1905,6 @@ fn remove_flagship_mods(obj: Techno) {
     if alive(obj) {
         let _ = Action::remove_modifiers(obj, GRP_P35_ARMOR, None);
         let _ = Action::remove_modifiers(obj, GRP_P35_FIRE, None);
-        let _ = Action::remove_modifiers(obj, GRP_P35_TINT, None);
         let _ = B4_FLAGSHIP.set(obj, 0);
     }
 }
@@ -2275,16 +2273,9 @@ fn appoint(house: House, obj: Techno, now: i32) {
     let _ = Action::remove_modifiers(obj, GRP_P35_AURA_ARMOR, None);
     modify(obj, Prop::ArmorMultiplier, 2.50, -1, GRP_P35_ARMOR);
     modify(obj, Prop::FirepowerMultiplier, 1.50, -1, GRP_P35_FIRE);
-    let _ = Modifier::new(
-        obj,
-        Prop::TintColor,
-        ModifierOp::Override,
-        0xFFD700,
-        -1,
-        0,
-        GRP_P35_TINT,
-    );
     let _ = B4_FLAGSHIP.set(obj, 1);
+    let _ = B4_FLAGSHIP_OBJ.set(house, obj.0);
+    anim(obj, &["RING1", "WARPAWAY"]);
 }
 
 fn update_flagship(house: House, now: i32) {
@@ -2370,6 +2361,10 @@ fn sync_flagship_hud(house: House, now: i32) {
     };
     if B4_FLAGSHIP_HUD.get(house).ok() != Some(value) {
         let _ = B4_FLAGSHIP_HUD.set(house, value);
+    }
+    let obj_val = if h.flagship != 0 { h.flagship } else { 0 };
+    if B4_FLAGSHIP_OBJ.get(house).ok() != Some(obj_val) {
+        let _ = B4_FLAGSHIP_OBJ.set(house, obj_val);
     }
 }
 

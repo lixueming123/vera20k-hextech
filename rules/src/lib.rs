@@ -65,6 +65,7 @@ vera20k_sdk::vars! {
     pub static B4_DELAYED: ObjectVar = ("HexB4Delayed", InSight, 0);
     pub static B4_FLAGSHIP: ObjectVar = ("HexB4Flagship", InSight, 0);
     pub static B4_FLAGSHIP_HUD: HouseVar = ("HexB4FlagHud", Public, 0);
+    pub static B4_FLAGSHIP_OBJ: HouseVar = ("HexB4FlagObj", Private, 0);
     pub static B4_MOBILIZATION: HouseVar = ("HexB4Mobil", Private, 0);
     pub static GOLDEN_CARDS: HouseVar = ("HexGoldenCards", Private, 0);
     pub static GOLDEN_STATE: HouseVar = ("HexGoldenState", Private, 0);

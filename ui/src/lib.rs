@@ -219,7 +219,10 @@ static LAST_GOLDEN_STATE: AtomicI64 = AtomicI64::new(0);
 static VAR_GOLDEN_CARDS: ClientVar = ClientVar::new(var::GOLDEN_CARDS);
 static VAR_GOLDEN_STATE: ClientVar = ClientVar::new(var::GOLDEN_STATE);
 static VAR_FLAGSHIP_HUD: ClientVar = ClientVar::new(var::FLAGSHIP_HUD);
+static VAR_FLAGSHIP_OBJ: ClientVar = ClientVar::new(var::FLAGSHIP_OBJ);
 static VAR_MOBILIZATION: ClientVar = ClientVar::new(var::MOBILIZATION);
+static FLAGSHIP_RING: NodeSlot = NodeSlot::new();
+static FLAGSHIP_RING_ANCHOR: AtomicI64 = AtomicI64::new(NO_HANDLE);
 static HK_PICK4: AtomicI32 = AtomicI32::new(-1);
 static HK_PICK5: AtomicI32 = AtomicI32::new(-1);
 static MINIMIZE_BTN: Item = Item::NEW;
@@ -816,6 +819,21 @@ fn start() {
         }
         slot.set(node);
     }
+
+    // 6-cell golden aura ring + radar dot anchored to viewer's own `P35_FLAGSHIP`.
+    let ring = Ui::create_with(
+        NodeKind::MapMarker,
+        root,
+        &[
+            (Prop::Visible, 0),
+            (Prop::Hold, 0),
+            (Prop::Width, 6 * 256),
+            (Prop::Tint, 0xFFD700),
+        ],
+    )
+    .unwrap_or(Node(NO_HANDLE));
+    FLAGSHIP_RING.set(ring);
+    FLAGSHIP_RING_ANCHOR.store(NO_HANDLE, Relaxed);
 
     INTEL_BTN.create(
         NodeKind::Button,
@@ -1491,6 +1509,7 @@ fn render(_dt: f32, _alpha: f32) {
     let is_spec = Client::is_spectator() || me.is_none();
 
     render_hud(now, me, is_spec);
+    render_flagship_ring(me, is_spec);
     render_miss_popups(now);
     render_debug_picker(me, is_spec);
     render_target_inspector(now, me, is_spec);
@@ -1734,16 +1753,50 @@ fn layout_cards(golden: bool) {
 /// Battlefield indicators for batch 4 shields, armor plates, kinetic charges,
 /// delayed damage and flagships.
 fn register_status_templates() {
-    const TEMPLATES: [&str; 5] = [
-        "Name=HexShield\nCategory=Vehicle,Infantry,Aircraft\nWhen1=AtLeast,Var:HexB4ShieldMax/1,1\nElement1=Bar,-16,-8,32,4,Var:HexB4Shield/Var:HexB4ShieldMax,#001018CC,0:#35C8FF\nElement2=Number,18,-12,Var:HexB4Shield/Var:HexB4ShieldMax,#35C8FF",
-        "Name=HexPlates\nCategory=Vehicle\nWhen1=AtLeast,Var:HexB4PlatesOn/1,1\nElement1=Bar,-16,12,20,4,Var:HexB4Plates/2,#101010CC,0:#D8D8D8\nElement2=Number,7,8,Var:HexB4Plates/2,#E8E8E8",
-        "Name=HexKinetic\nCategory=Vehicle\nWhen1=AtLeast,Var:HexB4KineticOn/1,1\nElement1=Bar,-16,20,20,4,Var:HexB4Kinetic/2,#101010CC,0:#C070FF\nElement2=Number,7,16,Var:HexB4Kinetic/2,#C070FF",
+    const TEMPLATES: [&str; 6] = [
+        // P32 Energy Shield — Vehicle/Aircraft (36x4 outer / 34x2 fill, exact pixel match to PIPBRD0 -17..+18,-28..-25; shown like vanilla HP bar).
+        "Name=HexShieldVeh\nCategory=Vehicle,Aircraft\nState=Selected,Hovered\nWhen1=AtLeast,Var:HexB4ShieldMax/1,1\nElement1=Bar,-17,-32,36,4,Var:HexB4ShieldMax/1,none,0:#04101AE6\nElement2=Bar,-16,-31,34,2,Var:HexB4Shield/Var:HexB4ShieldMax,#081A28E8,60:#38D6FF,25:#1E9CE6,0:#F0A830\nElement3=Bar,-16,-31,34,1,Var:HexB4Shield/Var:HexB4ShieldMax,none,60:#D8F8FF77,25:#AEE6FF66,0:#FFE2A077",
+        // P32 Energy Shield — Infantry (18x4 outer / 16x2 fill, exact pixel match to PIPBRD1 -7..+10,-27..-24; shown like vanilla HP bar).
+        "Name=HexShieldInf\nCategory=Infantry\nState=Selected,Hovered\nWhen1=AtLeast,Var:HexB4ShieldMax/1,1\nElement1=Bar,-7,-31,18,4,Var:HexB4ShieldMax/1,none,0:#04101AE6\nElement2=Bar,-6,-30,16,2,Var:HexB4Shield/Var:HexB4ShieldMax,#081A28E8,60:#38D6FF,25:#1E9CE6,0:#F0A830\nElement3=Bar,-6,-30,16,1,Var:HexB4Shield/Var:HexB4ShieldMax,none,60:#D8F8FF77,25:#AEE6FF66,0:#FFE2A077",
+        // G31 Reactive Armor — 2 steel ERA plate pips mirrored on the left of the HP/shield cluster.
+        "Name=HexPlates\nCategory=Vehicle\nWhen1=AtLeast,Var:HexB4PlatesOn/1,1\nElement1=Segments,-36,-33,8,10,9,0,2,Var:HexB4Plates/2,hex_plate_on.png,hex_plate_off.png",
+        // P37 Kinetic Shell — 2 AP shell pips docked beside the HP/shield cluster (no bar/number clutter).
+        "Name=HexKinetic\nCategory=Vehicle\nWhen1=AtLeast,Var:HexB4KineticOn/1,1\nElement1=Segments,21,-33,8,10,9,0,2,Var:HexB4Kinetic/2,hex_kinetic_on.png,hex_kinetic_off.png",
         "Name=HexDelayed\nCategory=Vehicle,Infantry,Aircraft\nWhen1=AtLeast,Var:HexB4Delayed,1\nElement1=Number,-16,-24,Var:HexB4Delayed,#FF9A20",
-        "Name=HexFlagship\nCategory=Vehicle\nWhen1=AtLeast,Var:HexB4Flagship/1,1\nElement1=Bar,-20,-36,40,4,Var:HexB4Flagship/1,#302000CC,0:#FFD700\nElement2=Icon,-10,-56,20,20,hex_micro_ally.png",
+        // P35 Flagship — high-contrast golden crown floating above the health/shield bar.
+        "Name=HexFlagship\nCategory=Vehicle\nWhen1=AtLeast,Var:HexB4Flagship/1,1\nElement1=Icon,-12,-53,24,18,hex_flagship_crown.png",
     ];
     for t in TEMPLATES {
         if client::StatusTemplates::set(t).is_err() {
             vera20k_sdk::client::log("Hextech: failed to register battlefield status template");
+        }
+    }
+}
+
+fn render_flagship_ring(me: House, is_spec: bool) {
+    let node = FLAGSHIP_RING.get();
+    if node.is_none() {
+        return;
+    }
+    let anchor = if is_spec || me.is_none() {
+        NO_HANDLE
+    } else {
+        let raw = VAR_FLAGSHIP_OBJ.get_house(me).unwrap_or(0);
+        if raw != 0 && client::get(Techno(raw), Prop::Health).is_ok() {
+            raw
+        } else {
+            NO_HANDLE
+        }
+    };
+    let prev = FLAGSHIP_RING_ANCHOR.load(Relaxed);
+    if anchor != prev {
+        FLAGSHIP_RING_ANCHOR.store(anchor, Relaxed);
+        if anchor == NO_HANDLE {
+            let _ = node.set_visible(false);
+            let _ = node.set(Prop::Anchor, 0);
+        } else {
+            let _ = node.set(Prop::Anchor, anchor);
+            let _ = node.set_visible(true);
         }
     }
 }

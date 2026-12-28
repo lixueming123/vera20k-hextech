@@ -1004,10 +1004,219 @@ def build_preview(
     bg.save(PREVIEW_PATH, format="PNG")
 
 
+def _save_badge(img: Image.Image, name: str) -> None:
+    out = DIST_DIR / name
+    img.save(out, format="PNG")
+    if MOD_DIR.exists():
+        img.save(MOD_DIR / name, format="PNG")
+
+
+def build_flagship_crown() -> None:
+    """Crisp dark-outlined royal gold crown icon (24x18) for P35 flagship."""
+    scale = 4
+    w, h = 24, 18
+    im = Image.new("RGBA", (w * scale, h * scale), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+
+    def pt(x: float, y: float) -> tuple[float, float]:
+        return (x * scale, y * scale)
+
+    crown_outer = [
+        pt(2.0, 14.8),
+        pt(1.2, 4.6),
+        pt(6.9, 8.6),
+        pt(12.0, 1.8),
+        pt(17.1, 8.6),
+        pt(22.8, 4.6),
+        pt(22.0, 14.8),
+    ]
+    d.polygon(crown_outer, fill=(24, 14, 4, 255))
+    d.line(crown_outer + [crown_outer[0]], fill=(16, 10, 2, 255), width=scale * 2, joint="curve")
+    d.rounded_rectangle([pt(2.0, 12.2), pt(22.0, 16.4)], radius=scale * 1.2, fill=(20, 12, 2, 255))
+
+    crown_fill = [
+        pt(3.2, 13.4),
+        pt(2.7, 6.2),
+        pt(7.2, 9.8),
+        pt(12.0, 3.3),
+        pt(16.8, 9.8),
+        pt(21.3, 6.2),
+        pt(20.8, 13.4),
+    ]
+    d.polygon(crown_fill, fill=(242, 178, 36, 255))
+    d.polygon([pt(3.5, 13.0), pt(2.9, 6.6), pt(7.2, 9.8), pt(12.0, 3.6), pt(12.0, 13.0)], fill=(255, 224, 88, 255))
+    d.rounded_rectangle([pt(3.1, 12.6), pt(20.9, 15.2)], radius=scale * 0.8, fill=(255, 212, 68, 255))
+    d.line([pt(3.6, 13.1), pt(20.4, 13.1)], fill=(255, 248, 196, 235), width=scale)
+    d.line([pt(3.6, 14.8), pt(20.4, 14.8)], fill=(176, 104, 12, 255), width=scale)
+    for tx, ty in [(2.6, 5.2), (12.0, 2.5), (21.4, 5.2)]:
+        r = 1.65 * scale
+        d.ellipse([tx * scale - r, ty * scale - r, tx * scale + r, ty * scale + r], fill=(255, 244, 172, 255), outline=(28, 16, 4, 255), width=int(scale * 0.7))
+    d.polygon([pt(12.0, 7.6), pt(14.0, 10.1), pt(12.0, 12.2), pt(10.0, 10.1)], fill=(224, 42, 52, 255), outline=(255, 228, 196, 255))
+    for jx in (6.6, 17.4):
+        jr = 1.15 * scale
+        d.ellipse([jx * scale - jr, 13.9 * scale - jr, jx * scale + jr, 13.9 * scale + jr], fill=(80, 220, 255, 255))
+
+    _save_badge(im.resize((w, h), Image.Resampling.LANCZOS), "hex_flagship_crown.png")
+
+
+def build_kinetic_shells() -> None:
+    """Crisp upright AP kinetic shell pips (8x10) for P37 Segments indicator."""
+    scale = 4
+    w, h = 8, 10
+
+    def draw_shell(charged: bool) -> Image.Image:
+        im = Image.new("RGBA", (w * scale, h * scale), (0, 0, 0, 0))
+        d = ImageDraw.Draw(im)
+
+        def pt(x: float, y: float) -> tuple[float, float]:
+            return (x * scale, y * scale)
+
+        # Outer dark silhouette (bullet/AP shell profile: ogive tip + cylindrical body + base rim)
+        outer = [
+            pt(4.0, 0.5),
+            pt(6.2, 3.0),
+            pt(6.6, 5.2),
+            pt(6.6, 7.6),
+            pt(7.2, 8.2),
+            pt(7.2, 9.5),
+            pt(0.8, 9.5),
+            pt(0.8, 8.2),
+            pt(1.4, 7.6),
+            pt(1.4, 5.2),
+            pt(1.8, 3.0),
+        ]
+        if charged:
+            # Subtle warm outline for strong silhouette against both grass & sand
+            d.polygon(outer, fill=(28, 14, 4, 255))
+            d.line(outer + [outer[0]], fill=(18, 9, 2, 255), width=scale, joint="curve")
+
+            # Warhead body: hot amber-orange gradient bands
+            body = [
+                pt(4.0, 1.5),
+                pt(5.5, 3.6),
+                pt(5.7, 7.2),
+                pt(2.3, 7.2),
+                pt(2.5, 3.6),
+            ]
+            d.polygon(body, fill=(238, 106, 20, 255))
+            # Mid bright amber band
+            d.polygon(
+                [pt(4.0, 1.6), pt(5.3, 3.7), pt(5.4, 6.0), pt(2.6, 6.0), pt(2.7, 3.7)],
+                fill=(255, 178, 42, 255),
+            )
+            # Incandescent nose tip & vertical specular core
+            d.polygon(
+                [pt(4.0, 1.8), pt(4.9, 3.7), pt(4.5, 5.4), pt(3.2, 5.4), pt(3.1, 3.7)],
+                fill=(255, 246, 198, 255),
+            )
+            # Brass casing base rim
+            d.rectangle([pt(1.7, 7.5), pt(6.3, 8.9)], fill=(232, 182, 68, 255))
+            d.line([pt(1.8, 7.7), pt(6.2, 7.7)], fill=(255, 232, 152, 255), width=int(scale * 0.7))
+            d.line([pt(1.8, 8.8), pt(6.2, 8.8)], fill=(142, 88, 18, 255), width=int(scale * 0.7))
+        else:
+            # Recessed empty steel socket — low visual noise when uncharged
+            d.polygon(outer, fill=(10, 14, 20, 225))
+            d.line(outer + [outer[0]], fill=(8, 12, 18, 235), width=scale, joint="curve")
+            inner = [
+                pt(4.0, 1.9),
+                pt(5.2, 3.7),
+                pt(5.4, 7.2),
+                pt(2.6, 7.2),
+                pt(2.8, 3.7),
+            ]
+            d.polygon(inner, fill=(40, 50, 62, 195))
+            d.line([pt(3.1, 3.8), pt(4.0, 2.3)], fill=(88, 104, 122, 155), width=int(scale * 0.6))
+            d.rectangle([pt(2.0, 7.6), pt(6.0, 8.7)], fill=(58, 70, 84, 205))
+
+        return im.resize((w, h), Image.Resampling.LANCZOS)
+
+    _save_badge(draw_shell(True), "hex_kinetic_on.png")
+    _save_badge(draw_shell(False), "hex_kinetic_off.png")
+
+
+def build_armor_plates() -> None:
+    """Crisp beveled reactive armor plate pips (8x10) for G31 Segments indicator."""
+    scale = 4
+    w, h = 8, 10
+
+    def draw_plate(intact: bool) -> Image.Image:
+        im = Image.new("RGBA", (w * scale, h * scale), (0, 0, 0, 0))
+        d = ImageDraw.Draw(im)
+
+        def pt(x: float, y: float) -> tuple[float, float]:
+            return (x * scale, y * scale)
+
+        # Classic angled ERA heater-shield armor plate silhouette
+        outer = [
+            pt(1.0, 0.8),
+            pt(7.0, 0.8),
+            pt(7.4, 1.8),
+            pt(7.4, 6.2),
+            pt(4.0, 9.4),
+            pt(0.6, 6.2),
+            pt(0.6, 1.8),
+        ]
+        if intact:
+            d.polygon(outer, fill=(14, 22, 32, 255))
+            d.line(outer + [outer[0]], fill=(10, 16, 24, 255), width=scale, joint="curve")
+
+            inner = [
+                pt(1.8, 1.7),
+                pt(6.2, 1.7),
+                pt(6.5, 2.3),
+                pt(6.5, 5.8),
+                pt(4.0, 8.2),
+                pt(1.5, 5.8),
+                pt(1.5, 2.3),
+            ]
+            # Base brushed steel plate
+            d.polygon(inner, fill=(116, 142, 168, 255))
+            # Left/top lit bevel facet
+            d.polygon(
+                [pt(1.8, 1.7), pt(6.2, 1.7), pt(4.0, 4.9), pt(1.5, 5.8), pt(1.5, 2.3)],
+                fill=(208, 226, 244, 255),
+            )
+            # Crisp specular diagonal highlight bar
+            d.line([pt(1.9, 2.2), pt(6.0, 2.2)], fill=(246, 252, 255, 255), width=int(scale * 0.8))
+            d.line([pt(2.0, 2.4), pt(2.0, 5.5)], fill=(236, 246, 255, 225), width=int(scale * 0.6))
+            # Right/bottom cool shadow ridge
+            d.line([pt(6.3, 5.8), pt(4.0, 8.0)], fill=(68, 90, 114, 255), width=int(scale * 0.7))
+            # Center ridge vertical accent (reactive block seam)
+            d.line([pt(4.0, 2.4), pt(4.0, 7.6)], fill=(78, 102, 128, 190), width=int(scale * 0.6))
+            # Corner bolts
+            for bx, by in [(2.6, 3.3), (5.4, 3.3)]:
+                r = 0.45 * scale
+                d.ellipse([bx * scale - r, by * scale - r, bx * scale + r, by * scale + r], fill=(42, 58, 76, 255))
+        else:
+            # Recessed empty steel socket matching hex_kinetic_off.png
+            d.polygon(outer, fill=(10, 14, 20, 225))
+            d.line(outer + [outer[0]], fill=(8, 12, 18, 235), width=scale, joint="curve")
+            inner = [
+                pt(1.9, 1.9),
+                pt(6.1, 1.9),
+                pt(6.3, 2.4),
+                pt(6.3, 5.7),
+                pt(4.0, 8.0),
+                pt(1.7, 5.7),
+                pt(1.7, 2.4),
+            ]
+            d.polygon(inner, fill=(38, 48, 60, 195))
+            d.line([pt(2.1, 2.3), pt(5.9, 2.3)], fill=(86, 102, 120, 150), width=int(scale * 0.6))
+            d.line([pt(4.0, 2.6), pt(4.0, 7.2)], fill=(58, 70, 84, 155), width=int(scale * 0.5))
+
+        return im.resize((w, h), Image.Resampling.LANCZOS)
+
+    _save_badge(draw_plate(True), "hex_plate_on.png")
+    _save_badge(draw_plate(False), "hex_plate_off.png")
+
+
 def main() -> None:
     DIST_DIR.mkdir(parents=True, exist_ok=True)
     if MOD_DIR.exists():
         MOD_DIR.mkdir(parents=True, exist_ok=True)
+    build_flagship_crown()
+    build_kinetic_shells()
+    build_armor_plates()
 
     header = build_header()
     hud = build_hud_panel()
