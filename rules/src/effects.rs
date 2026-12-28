@@ -642,14 +642,20 @@ pub fn on_birth(event: BirthEvent) {
 
 /// Polls recently queued in-limbo factory objects and finalizes them as soon as
 /// they enter the map (`OnMap == 1`). Cancelled/deleted limbo objects are dropped.
+/// Defers remaining queued units to the next 5-frame tick if frame budget runs low.
 pub fn poll_limbo_births() {
-    state::retain_limbo(|obj| match get(obj, Prop::OnMap) {
-        Ok(1) => {
-            on_object_entered_map(obj, Techno(NO_HANDLE), true);
-            false
+    state::retain_limbo(|obj| {
+        if budget_left() < 120_000 {
+            return true;
         }
-        Ok(_) => true,
-        Err(_) => false,
+        match get(obj, Prop::OnMap) {
+            Ok(1) => {
+                on_object_entered_map(obj, Techno(NO_HANDLE), true);
+                false
+            }
+            Ok(_) => true,
+            Err(_) => false,
+        }
     });
 }
 
@@ -859,34 +865,54 @@ fn handle_killed(event: KilledEvent, kind: KillKind) {
         let refund = (victim_cost / 4).clamp(20, 1000);
         let _ = Action::add_money(victim_house, refund);
     }
-    // G02: Enemy-only high-energy radiation blast (never harms allies!).
-    if victim_is_vehicle && has(victim_mask, id::G02_RAD_MARTYRDOM) {
-        if let Some(anim) = first_anim(&["RING1", "TWLT070", "S_BANG48"]) {
-            let _ = Action::spawn_anim(cell, anim);
-        }
-        if let Some(wh) = first_warhead(&[HEX_RAD_DEATH_WH, "HE", "AP"]) {
-            let mut near_buf = [0i64; 32];
-            if let Ok((n, _)) = Find::objects()
-                .near(cell, 768)
-                .seen_by(victim_house)
-                .where_prop(Prop::Relation, Op::Eq, Relation::Enemy as i64)
-                .where_prop(Prop::OnMap, Op::Eq, 1)
-                .page(&mut near_buf, 0)
-            {
-                for &raw in &near_buf[..n] {
-                    let _ = Action::damage(Techno(raw), 220, wh);
-                }
-            }
-        }
-    }
-
-    // Resolve killer house (if any) before Batch 2 kill hooks so G22 runs even on
-    // sourceless kills (radiation/superweapons) while G18 tracks killer-side progress.
+    // Resolve killer house (if any) before G02 / Batch 2 kill hooks so G02 can
+    // scan the killer's house first via indexed `owned_by` without a full-map scan.
     let killer_house_opt = if killer.is_none() {
         None
     } else {
         killer.owner().ok().filter(|&kh| kh != victim_house)
     };
+
+    // G02: Enemy-only high-energy radiation blast (never harms allies!).
+    if victim_is_vehicle && has(victim_mask, id::G02_RAD_MARTYRDOM) {
+        if let Some(anim) = first_anim(&["RING1", "TWLT070", "S_BANG48"]) {
+            let _ = Action::spawn_anim(cell, anim);
+        }
+        if budget_left() >= 120_000 {
+            if let Some(wh) = first_warhead(&[HEX_RAD_DEATH_WH, "HE", "AP"]) {
+                let mut near_buf = [0i64; 32];
+                let mut hit_count = 0usize;
+                let mut enemies = [House(NO_HANDLE); hextech_data::MAX_HOUSES];
+                let ecount = collect_living_related_houses(victim_house, Relation::Enemy, &mut enemies);
+                // Prioritize killer's house first (most likely standing next to the wreck).
+                if let Some(kh) = killer_house_opt {
+                    if let Some(pos) = enemies[..ecount].iter().position(|&h| h == kh) {
+                        enemies.swap(0, pos);
+                    }
+                }
+                for &eh in &enemies[..ecount] {
+                    if hit_count >= 32 || budget_left() < 100_000 {
+                        break;
+                    }
+                    if let Ok((n, _)) = Find::objects()
+                        .owned_by(eh)
+                        .near(cell, 768)
+                        .where_prop(Prop::OnMap, Op::Eq, 1)
+                        .page(&mut near_buf, 0)
+                    {
+                        for &raw in &near_buf[..n] {
+                            if hit_count >= 32 {
+                                break;
+                            }
+                            let _ = Action::damage(Techno(raw), 220, wh);
+                            hit_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     effects_b2::on_killed_b2(
         victim_is_paid_infantry,
         victim_house,
@@ -1511,16 +1537,21 @@ pub fn flush_same_frame() {
 /// Runs once per second (`frame % 15 == 0`) for timed augment effects.
 pub fn tick_periodic(now: i32) {
     // Strip P07 Berserker Blood modifiers from units healed back >= 50% HP.
-    state::retain_berserk(|unit| match get(unit, Prop::HealthPercent) {
-        Ok(pct) if pct > 0 && pct < 50 => true,
-        Ok(_) => {
-            let _ = Action::remove_modifiers(unit, GRP_P07_FIRE, None);
-            let _ = Action::remove_modifiers(unit, GRP_P07_ROF, None);
-            let _ = Action::remove_modifiers(unit, GRP_P07_SPEED, None);
-            let _ = Action::remove_modifiers(unit, GRP_P07_TINT, None);
-            false
+    state::retain_berserk(|unit| {
+        if budget_left() < 120_000 {
+            return true;
         }
-        Err(_) => false,
+        match get(unit, Prop::HealthPercent) {
+            Ok(pct) if pct > 0 && pct < 50 => true,
+            Ok(_) => {
+                let _ = Action::remove_modifiers(unit, GRP_P07_FIRE, None);
+                let _ = Action::remove_modifiers(unit, GRP_P07_ROF, None);
+                let _ = Action::remove_modifiers(unit, GRP_P07_SPEED, None);
+                let _ = Action::remove_modifiers(unit, GRP_P07_TINT, None);
+                false
+            }
+            Err(_) => false,
+        }
     });
 
     // Apply normal 4..5-captive overload damage to non-P09 stock `MIND` units.
@@ -2562,10 +2593,57 @@ pub(crate) fn notify_spawn(slot: &HouseSlot, aug_id: u8, count: u8, cell: Cell) 
     let _ = HEX_SPAWN.send(slot.house(), &payload);
 }
 
-/// Precision anti-army orbital strike: locks onto up to 3 distinct visible enemy
+/// Collects living houses having `rel` (`Ally` or `Enemy`) with `house`, excluding `house`.
+/// For `Ally`, restricts to combatant slots (`state::slot_of`); for `Enemy`, includes all
+/// living enemy houses so map-placed enemy factions are also covered.
+pub(crate) fn collect_living_related_houses(
+    house: House,
+    rel: Relation,
+    out: &mut [House; hextech_data::MAX_HOUSES],
+) -> usize {
+    let mut count = 0usize;
+    let mut buf = [NO_HANDLE; hextech_data::MAX_HOUSES];
+    let mut after = 0;
+    let require_slot = rel == Relation::Ally;
+    for _ in 0..2 {
+        let Ok((n, next)) = Find::houses()
+            .seen_by(house)
+            .where_prop(Prop::Relation, Op::Eq, rel as i64)
+            .page(&mut buf, after)
+        else {
+            break;
+        };
+        for &raw in &buf[..n] {
+            if count >= out.len() {
+                return count;
+            }
+            let h = House(raw);
+            if h == house {
+                continue;
+            }
+            if require_slot && state::slot_of(h).is_none() {
+                continue;
+            }
+            if get(h, Prop::IsDefeated) != Ok(1) {
+                out[count] = h;
+                count += 1;
+            }
+        }
+        if next == 0 {
+            break;
+        }
+        after = next;
+    }
+    count
+}
+
+/// Precision anti-army orbital strike: locks onto up to 4 distinct visible enemy
 /// mobile units (never targets buildings/ConYards, never strikes shrouded fog,
 /// never double-stacks the same cell). Returns `true` if at least 1 strike fired.
 fn run_orbital_strike(slot: &HouseSlot) -> bool {
+    if budget_left() < 140_000 {
+        return false;
+    }
     let house = slot.house();
     let Some(wh) = first_warhead(&[HEX_ORBITAL_WH, "AP", "SA"]) else {
         return false;
@@ -2576,59 +2654,70 @@ fn run_orbital_strike(slot: &HouseSlot) -> bool {
     let blast_anim = first_anim(&["EXPLOLB", "TWLT070", "S_BANG48"]);
     let ring_anim = first_anim(&["RING1", "TWLT070"]);
 
-    // Collect distinct, well-separated enemy mobile unit cells currently IN VISION.
+    let mut enemies = [House(NO_HANDLE); hextech_data::MAX_HOUSES];
+    let ecount = collect_living_related_houses(house, Relation::Enemy, &mut enemies);
+    if ecount == 0 {
+        return false;
+    }
+    let start = random(0, (ecount - 1) as i32) as usize;
+
+    // Collect distinct, well-separated enemy mobile unit cells currently IN VISION,
+    // querying each enemy via indexed `owned_by(eh)` (never a full-map scan).
     let mut targets = [Cell(NO_HANDLE); 24];
     let mut tcount = 0usize;
     let mut buf = [0i64; 64];
-    let mut after = 0;
-    for _ in 0..4 {
-        let Ok((n, next)) = Find::objects()
-            .seen_by(house)
-            .where_prop(Prop::Visible, Op::Eq, 1)
-            .where_prop(Prop::Relation, Op::Eq, Relation::Enemy as i64)
-            .where_prop(Prop::OnMap, Op::Eq, 1)
-            .page(&mut buf, after)
-        else {
+    for offset in 0..ecount {
+        if tcount >= targets.len() || budget_left() < 120_000 {
             break;
-        };
-        for &raw in &buf[..n] {
-            if tcount >= targets.len() {
+        }
+        let eh = enemies[(start + offset) % ecount];
+        let mut after = 0;
+        for _ in 0..2 {
+            if tcount >= targets.len() || budget_left() < 110_000 {
                 break;
             }
-            let obj = Techno(raw);
-            // Strictly skip buildings so orbital strikes can never snipe ConYards or bases.
-            let Some(cat) = object_category(obj) else {
-                continue;
+            let Ok((n, next)) = Find::objects()
+                .owned_by(eh)
+                .seen_by(house)
+                .where_prop(Prop::Visible, Op::Eq, 1)
+                .where_prop(Prop::Category, Op::Ne, Category::Building as i64)
+                .where_prop(Prop::OnMap, Op::Eq, 1)
+                .page(&mut buf, after)
+            else {
+                break;
             };
-            if cat == Category::Building {
-                continue;
-            }
-            let Ok(cell_raw) = get(obj, Prop::Cell) else {
-                continue;
-            };
-            let cell = Cell(cell_raw);
-            if cell.is_none() {
-                continue;
-            }
-            // Enforce >= 2-cell spacing between candidate cells so blasts don't stack.
-            let mut too_close = false;
-            for &prev in &targets[..tcount] {
-                let dx = (i32::from(prev.x()) - i32::from(cell.x())).abs();
-                let dy = (i32::from(prev.y()) - i32::from(cell.y())).abs();
-                if dx <= 2 && dy <= 2 {
-                    too_close = true;
+            for &raw in &buf[..n] {
+                if tcount >= targets.len() {
                     break;
                 }
+                let obj = Techno(raw);
+                let Ok(cell_raw) = get(obj, Prop::Cell) else {
+                    continue;
+                };
+                let cell = Cell(cell_raw);
+                if cell.is_none() {
+                    continue;
+                }
+                // Enforce >= 2-cell spacing between candidate cells so blasts don't stack.
+                let mut too_close = false;
+                for &prev in &targets[..tcount] {
+                    let dx = (i32::from(prev.x()) - i32::from(cell.x())).abs();
+                    let dy = (i32::from(prev.y()) - i32::from(cell.y())).abs();
+                    if dx <= 2 && dy <= 2 {
+                        too_close = true;
+                        break;
+                    }
+                }
+                if !too_close {
+                    targets[tcount] = cell;
+                    tcount += 1;
+                }
             }
-            if !too_close {
-                targets[tcount] = cell;
-                tcount += 1;
+            if next == 0 {
+                break;
             }
+            after = next;
         }
-        if next == 0 || tcount >= targets.len() {
-            break;
-        }
-        after = next;
     }
 
     if tcount == 0 {
@@ -2795,9 +2884,15 @@ pub(crate) fn spawn_unit_for_house(
     kind: TypeRef,
     prefer_frontline: bool,
 ) -> Option<(Techno, Cell)> {
+    if budget_left() < 110_000 {
+        return None;
+    }
     let mut anchors = [Cell(NO_HANDLE); 12];
     let n = collect_spawn_anchors(house, prefer_frontline, &mut anchors);
     for &anchor in &anchors[..n] {
+        if budget_left() < 100_000 {
+            return None;
+        }
         if let Some(res) = spawn_near_wide(anchor, kind, house) {
             return Some(res);
         }
@@ -2810,9 +2905,10 @@ pub(crate) fn spawn_unit_for_house(
 fn spawn_near_wide(center: Cell, kind: TypeRef, house: House) -> Option<(Techno, Cell)> {
     let cx = i32::from(center.x());
     let cy = i32::from(center.y());
+    let mut tries = 0u32;
 
     for r in 1..=14i32 {
-        if budget_left() < 80_000 {
+        if budget_left() < 100_000 {
             return None;
         }
         // Check perimeter of square ring at Chebyshev distance `r`.
@@ -2822,6 +2918,10 @@ fn spawn_near_wide(center: Cell, kind: TypeRef, house: House) -> Option<(Techno,
                 let ny = cy + dy;
                 if nx < 2 || ny < 2 || nx > 509 || ny > 509 {
                     continue;
+                }
+                tries += 1;
+                if (tries & 7) == 0 && budget_left() < 100_000 {
+                    return None;
                 }
                 let cell = Cell::at(nx as u16, ny as u16);
                 if let Ok(unit) = Action::create_object(cell, kind, house) {
@@ -2835,6 +2935,10 @@ fn spawn_near_wide(center: Cell, kind: TypeRef, house: House) -> Option<(Techno,
                 let ny = cy + dy;
                 if nx < 2 || ny < 2 || nx > 509 || ny > 509 {
                     continue;
+                }
+                tries += 1;
+                if (tries & 7) == 0 && budget_left() < 100_000 {
+                    return None;
                 }
                 let cell = Cell::at(nx as u16, ny as u16);
                 if let Ok(unit) = Action::create_object(cell, kind, house) {
@@ -2856,8 +2960,9 @@ pub(crate) fn spawn_near_compact(center: Cell, kind: TypeRef, house: House, max_
             return Some(unit);
         }
     }
+    let mut tries = 0u32;
     for r in 1..=max_r {
-        if budget_left() < 80_000 {
+        if budget_left() < 100_000 {
             return None;
         }
         for dx in -r..=r {
@@ -2866,6 +2971,10 @@ pub(crate) fn spawn_near_compact(center: Cell, kind: TypeRef, house: House, max_
                 let ny = cy + dy;
                 if nx < 2 || ny < 2 || nx > 509 || ny > 509 {
                     continue;
+                }
+                tries += 1;
+                if (tries & 7) == 0 && budget_left() < 100_000 {
+                    return None;
                 }
                 let cell = Cell::at(nx as u16, ny as u16);
                 if let Ok(unit) = Action::create_object(cell, kind, house) {
@@ -2879,6 +2988,10 @@ pub(crate) fn spawn_near_compact(center: Cell, kind: TypeRef, house: House, max_
                 let ny = cy + dy;
                 if nx < 2 || ny < 2 || nx > 509 || ny > 509 {
                     continue;
+                }
+                tries += 1;
+                if (tries & 7) == 0 && budget_left() < 100_000 {
+                    return None;
                 }
                 let cell = Cell::at(nx as u16, ny as u16);
                 if let Ok(unit) = Action::create_object(cell, kind, house) {

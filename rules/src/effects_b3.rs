@@ -10,10 +10,10 @@ use vera20k_sdk::{
 };
 
 use crate::effects::{
-    GRP_PICK_FLASH, SwRef, apply_passive_modifiers, collect_owned_of_type, first_anim,
-    first_warhead, has_deploys_into, is_free_slave_unit, is_free_unit,
-    is_non_combat_utility_vehicle, is_trainable, mark_free_unit, matches_any_type, notify_spawn,
-    object_category, spawn_near_compact, spawn_unit_for_house,
+    GRP_PICK_FLASH, SwRef, apply_passive_modifiers, collect_living_related_houses,
+    collect_owned_of_type, first_anim, first_warhead, has_deploys_into, is_free_slave_unit,
+    is_free_unit, is_non_combat_utility_vehicle, is_trainable, mark_free_unit, matches_any_type,
+    notify_spawn, object_category, spawn_near_compact, spawn_unit_for_house,
 };
 use crate::effects_b2::{
     HERO_TYPES, SUPERWEAPON_BUILDINGS, broadcast_quest_done, has_build_limit, is_defense_building,
@@ -1201,6 +1201,7 @@ pub fn flush_same_frame_b3(now: i32) {
         {
             trigger_p24_detonation(
                 s.killer_house,
+                s.victim_house,
                 s.killer_unit,
                 s.cell,
                 s.strength,
@@ -1296,25 +1297,48 @@ fn apply_g28_vengeance_pulse(
 
 fn trigger_p24_detonation(
     killer_house: House,
+    victim_house: House,
     killer_unit: Techno,
     cell: Cell,
     victim_strength: i32,
     victim_is_air: bool,
     victim_handle: i64,
 ) {
+    if let Some(anim) = first_anim(&["S_BANG48", "TWLT070", "EXPLOLB"]) {
+        let _ = Action::spawn_anim(cell, anim);
+    }
+    if budget_left() < 120_000 {
+        return;
+    }
     let Some(burst_wh) = first_warhead(&[HEX_BURST_WH, "AP"]) else {
         return;
     };
     let dmg = ((victim_strength * 30) / 100).clamp(25, 300);
+
+    // Query `victim_house` first (indexed `owned_by`), then other living enemies while budget allows.
+    let mut enemies = [House(NO_HANDLE); hextech_data::MAX_HOUSES];
+    let ecount = collect_living_related_houses(killer_house, Relation::Enemy, &mut enemies);
+    if let Some(pos) = enemies[..ecount].iter().position(|&h| h == victim_house) {
+        enemies.swap(0, pos);
+    }
     let mut near_buf = [0i64; 32];
-    if let Ok((n, _)) = Find::objects()
-        .near(cell, 512)
-        .seen_by(killer_house)
-        .where_prop(Prop::Relation, Op::Eq, Relation::Enemy as i64)
-        .where_prop(Prop::OnMap, Op::Eq, 1)
-        .page(&mut near_buf, 0)
-    {
+    let mut hit_count = 0usize;
+    for (idx, &eh) in enemies[..ecount].iter().enumerate() {
+        if hit_count >= 32 || budget_left() < if idx == 0 { 100_000 } else { 140_000 } {
+            break;
+        }
+        let Ok((n, _)) = Find::objects()
+            .owned_by(eh)
+            .near(cell, 512)
+            .where_prop(Prop::OnMap, Op::Eq, 1)
+            .page(&mut near_buf, 0)
+        else {
+            continue;
+        };
         for &raw in &near_buf[..n] {
+            if hit_count >= 32 {
+                break;
+            }
             if raw == victim_handle {
                 continue;
             }
@@ -1333,10 +1357,8 @@ fn trigger_p24_detonation(
             } else {
                 let _ = Action::damage(target, dmg, burst_wh);
             }
+            hit_count += 1;
         }
-    }
-    if let Some(anim) = first_anim(&["S_BANG48", "TWLT070", "EXPLOLB"]) {
-        let _ = Action::spawn_anim(cell, anim);
     }
 }
 
@@ -1851,11 +1873,15 @@ fn distribute_g29_ally_funds(house: House) {
     }
 }
 
+/// Staggered `G29_BROTHERS_IN_ARMS` ally aura: caches up to 64 own mobile units' coords + AABB,
+/// then scans each living ally house's mobile units via indexed `owned_by(ally_house)` + batched
+/// `get_many` (zero un-owned full-map scans!).
 fn tick_g29_ally_aura_staggered() {
     let slots = state::active_slots();
     if slots.is_empty() {
         return;
     }
+    let now = frame();
     let start = (state::G29_HOUSE_IDX.fetch_add(1, Relaxed) as usize) % slots.len();
     for offset in 0..slots.len() {
         let slot = &slots[(start + offset) % slots.len()];
@@ -1863,80 +1889,171 @@ fn tick_g29_ally_aura_staggered() {
         if !has(slot.mask(), id::G29_BROTHERS_IN_ARMS) || get(house, Prop::IsDefeated) == Ok(1) {
             continue;
         }
-        if !has_living_ally(house) {
+        let mut allies = [House(NO_HANDLE); hextech_data::MAX_HOUSES];
+        let ally_count = collect_living_related_houses(house, Relation::Ally, &mut allies);
+        if ally_count == 0 {
             continue;
         }
+
         let cursor = slot.g29_cursor.load(Relaxed);
-        let mut buf = [0i64; 64];
+        let mut own_buf = [0i64; 64];
         let Ok((n, next)) = Find::objects()
             .owned_by(house)
+            .where_prop(Prop::Category, Op::Ne, Category::Building as i64)
             .where_prop(Prop::OnMap, Op::Eq, 1)
-            .page(&mut buf, cursor)
+            .page(&mut own_buf, cursor)
         else {
             slot.g29_cursor.store(0, Relaxed);
             return;
         };
         slot.g29_cursor.store(next, Relaxed);
+        if n == 0 {
+            return;
+        }
 
-        let mut near_buf = [0i64; 16];
-        for &raw in &buf[..n] {
-            if budget_left() < 110_000 {
+        let dur = if cursor != 0 || next != 0 {
+            90
+        } else {
+            G29_AURA_FRAMES
+        };
+        let xy_props = [Prop::X.0, Prop::Y.0];
+        let mut own_xy = [0i64; 128];
+        let own_batch_ok = vera20k_sdk::get_many(&own_buf[..n], &xy_props, &mut own_xy).is_ok();
+
+        let mut own_units = [Techno(NO_HANDLE); 64];
+        let mut own_coords = [(0i64, 0i64); 64];
+        let mut own_buffed = [false; 64];
+        let mut own_len = 0usize;
+        let mut min_x = i64::MAX;
+        let mut max_x = i64::MIN;
+        let mut min_y = i64::MAX;
+        let mut max_y = i64::MIN;
+
+        for i in 0..n {
+            let u = Techno(own_buf[i]);
+            let (ux, uy) = if own_batch_ok {
+                (own_xy[i * 2], own_xy[i * 2 + 1])
+            } else {
+                let (Ok(x), Ok(y)) = (get(u, Prop::X), get(u, Prop::Y)) else {
+                    continue;
+                };
+                (x, y)
+            };
+            own_units[own_len] = u;
+            own_coords[own_len] = (ux, uy);
+            own_len += 1;
+            if ux < min_x {
+                min_x = ux;
+            }
+            if ux > max_x {
+                max_x = ux;
+            }
+            if uy < min_y {
+                min_y = uy;
+            }
+            if uy > max_y {
+                max_y = uy;
+            }
+        }
+        if own_len == 0 {
+            return;
+        }
+
+        // 5 cells = 1280 leptons.
+        const RADIUS: i64 = 1280;
+        const RADIUS_SQ: i64 = RADIUS * RADIUS;
+        let pad_min_x = min_x - RADIUS;
+        let pad_max_x = max_x + RADIUS;
+        let pad_min_y = min_y - RADIUS;
+        let pad_max_y = max_y + RADIUS;
+
+        let ally_start = ((now / 15).max(0) as usize) % ally_count;
+        let mut ally_buf = [0i64; 64];
+        let mut ally_xy = [0i64; 128];
+
+        for aoff in 0..ally_count {
+            if budget_left() < 120_000 {
                 break;
             }
-            let unit = Techno(raw);
-            let Some(cat) = object_category(unit) else {
-                continue;
-            };
-            if !matches!(cat, Category::Infantry | Category::Vehicle | Category::Aircraft) {
-                continue;
-            }
-            let Ok(cell_raw) = get(unit, Prop::Cell) else {
-                continue;
-            };
-            let cell = Cell(cell_raw);
-            let Ok((m, _)) = Find::objects()
-                .near(cell, 1280) // 5 cells
-                .seen_by(house)
-                .where_prop(Prop::Relation, Op::Eq, Relation::Ally as i64)
-                .where_prop(Prop::OnMap, Op::Eq, 1)
-                .page(&mut near_buf, 0)
-            else {
-                continue;
-            };
-            let mut found_ally = false;
-            for &araw in &near_buf[..m] {
-                let ally_u = Techno(araw);
-                if ally_u.owner() == Ok(house) {
-                    continue;
+            let ah = allies[(ally_start + aoff) % ally_count];
+            let mut aafter = 0;
+            for _ in 0..2 {
+                if budget_left() < 110_000 {
+                    break;
                 }
-                if !matches!(
-                    object_category(ally_u),
-                    Some(Category::Infantry | Category::Vehicle | Category::Aircraft)
-                ) {
-                    continue;
+                let Ok((m, anext)) = Find::objects()
+                    .owned_by(ah)
+                    .where_prop(Prop::Category, Op::Ne, Category::Building as i64)
+                    .where_prop(Prop::OnMap, Op::Eq, 1)
+                    .page(&mut ally_buf, aafter)
+                else {
+                    break;
+                };
+                if m == 0 {
+                    break;
                 }
-                found_ally = true;
-                let _ = Modifier::new(
-                    ally_u,
-                    Prop::FirepowerMultiplier,
-                    ModifierOp::Multiply,
-                    fixed(1.18),
-                    G29_AURA_FRAMES,
-                    0,
-                    GRP_G29_ALLY_FIRE,
-                );
+                let ally_batch_ok =
+                    vera20k_sdk::get_many(&ally_buf[..m], &xy_props, &mut ally_xy).is_ok();
+                for j in 0..m {
+                    let ally_u = Techno(ally_buf[j]);
+                    let (ax, ay) = if ally_batch_ok {
+                        (ally_xy[j * 2], ally_xy[j * 2 + 1])
+                    } else {
+                        let (Ok(x), Ok(y)) = (get(ally_u, Prop::X), get(ally_u, Prop::Y)) else {
+                            continue;
+                        };
+                        (x, y)
+                    };
+                    if ax < pad_min_x || ax > pad_max_x || ay < pad_min_y || ay > pad_max_y {
+                        continue;
+                    }
+                    let mut matched = false;
+                    for i in 0..own_len {
+                        let dx = own_coords[i].0 - ax;
+                        let dy = own_coords[i].1 - ay;
+                        if dx * dx + dy * dy <= RADIUS_SQ {
+                            own_buffed[i] = true;
+                            matched = true;
+                        }
+                    }
+                    if matched {
+                        if budget_left() < 95_000 {
+                            break;
+                        }
+                        let _ = Modifier::new(
+                            ally_u,
+                            Prop::FirepowerMultiplier,
+                            ModifierOp::Multiply,
+                            fixed(1.18),
+                            dur,
+                            0,
+                            GRP_G29_ALLY_FIRE,
+                        );
+                    }
+                }
+                if anext == 0 {
+                    break;
+                }
+                aafter = anext;
             }
-            if found_ally {
-                let _ = Modifier::new(
-                    unit,
-                    Prop::FirepowerMultiplier,
-                    ModifierOp::Multiply,
-                    fixed(1.18),
-                    G29_AURA_FRAMES,
-                    0,
-                    GRP_G29_ALLY_FIRE,
-                );
+        }
+
+        for i in 0..own_len {
+            if !own_buffed[i] {
+                continue;
             }
+            if budget_left() < 90_000 {
+                break;
+            }
+            let _ = Modifier::new(
+                own_units[i],
+                Prop::FirepowerMultiplier,
+                ModifierOp::Multiply,
+                fixed(1.18),
+                dur,
+                0,
+                GRP_G29_ALLY_FIRE,
+            );
         }
         return;
     }

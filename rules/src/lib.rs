@@ -596,16 +596,25 @@ fn is_normal_multiplayer_type(ty: TypeRef) -> bool {
 fn tick() {
     effects::flush_same_frame();
 
+    // 3-lane staggered schedule across `now % 15` so heavy periodic passes,
+    // AI draft picks/offers, and factory limbo polls never collide in the same frame:
+    //   0           -> scheduled rounds (`tick_draft`) + periodic ticks (`tick_periodic`)
+    //   5, 10       -> staggered AI draft offers & auto-picks (`tick_draft_staggered`)
+    //   2, 7, 12    -> 5-frame factory limbo birth poll (`poll_limbo_births`)
     let now = frame();
-    if now % 5 == 0 {
-        effects::poll_limbo_births();
-        draft::tick_draft_staggered(now);
+    match now % 15 {
+        0 => {
+            draft::tick_draft(now);
+            effects::tick_periodic(now);
+        }
+        5 | 10 => {
+            draft::tick_draft_staggered(now);
+        }
+        2 | 7 | 12 => {
+            effects::poll_limbo_births();
+        }
+        _ => {}
     }
-    if now % 15 != 0 {
-        return;
-    }
-    draft::tick_draft(now);
-    effects::tick_periodic(now);
 }
 
 fn handle_message(sender: House, data: &[u8]) {

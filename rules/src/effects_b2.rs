@@ -12,10 +12,11 @@ use vera20k_sdk::{
 };
 
 use crate::effects::{
-    GRP_PICK_FLASH, apply_passive_modifiers, collect_owned_of_type, first_anim, first_techno,
-    first_warhead, has_deploys_into, is_free_slave_unit, is_free_unit, is_naval_vehicle,
-    is_non_combat_utility_vehicle, is_trainable, mark_free_unit, matches_any_type, notify_spawn,
-    object_category, preserve_unit_state, spawn_near_compact, spawn_unit_for_house,
+    GRP_PICK_FLASH, apply_passive_modifiers, collect_living_related_houses, collect_owned_of_type,
+    first_anim, first_techno, first_warhead, has_deploys_into, is_free_slave_unit, is_free_unit,
+    is_naval_vehicle, is_non_combat_utility_vehicle, is_trainable, mark_free_unit,
+    matches_any_type, notify_spawn, object_category, preserve_unit_state, spawn_near_compact,
+    spawn_unit_for_house,
 };
 use crate::rules_patch::{
     GAPOWR2_TYPE, HEX_BURST_WH, HEX_CHAIN_WH, HEX_ORBITAL_WH, HEX_RAD_DEATH_WH, HEX_REFLECT_WH,
@@ -1013,7 +1014,9 @@ pub fn on_hit_damage(event: TakeDamageEvent) {
 
     // P19: Chain Lightning — 35% chance (5-frame per-attacker CD) to arc to up to 3 enemies
     // within 4 cells (1024 leptons) for 60% / 40% / 25% damage.
+    // Scans victim's house first via indexed `owned_by` to avoid full-map scans on 32p maps.
     if has(att_mask, id::P19_CHAIN_LIGHTNING)
+        && budget_left() >= 120_000
         && state::allow_chain_lightning(attacker, now, CHAIN_CD_FRAMES)
         && random(0, 99) < 35
     {
@@ -1023,27 +1026,51 @@ pub fn on_hit_damage(event: TakeDamageEvent) {
             (pos[1] / 256).clamp(1, 511) as u16,
         );
         if let Some(chain_wh) = first_warhead(&[HEX_CHAIN_WH, "AP"]) {
+            let mut enemies = [House(NO_HANDLE); hextech_data::MAX_HOUSES];
+            let ecount = collect_living_related_houses(att_house, Relation::Enemy, &mut enemies);
+            if let Ok(vh) = victim.owner() {
+                if let Some(p) = enemies[..ecount].iter().position(|&h| h == vh) {
+                    enemies.swap(0, p);
+                }
+            }
+            let mut best1 = (Techno(NO_HANDLE), i64::MAX);
+            let mut best2 = (Techno(NO_HANDLE), i64::MAX);
+            let mut best3 = (Techno(NO_HANDLE), i64::MAX);
             let mut near_buf = [0i64; 24];
-            if let Ok((n, _)) = Find::objects()
-                .near(vcell, 1024)
-                .seen_by(att_house)
-                .where_prop(Prop::Relation, Op::Eq, Relation::Enemy as i64)
-                .where_prop(Prop::OnMap, Op::Eq, 1)
-                .page(&mut near_buf, 0)
-            {
-                let mut best1 = (Techno(NO_HANDLE), i64::MAX);
-                let mut best2 = (Techno(NO_HANDLE), i64::MAX);
-                let mut best3 = (Techno(NO_HANDLE), i64::MAX);
-                for &raw in &near_buf[..n] {
-                    let cand = Techno(raw);
+            let mut xy_buf = [0i64; 48];
+            let xy_props = [Prop::X.0, Prop::Y.0];
+
+            for (idx, &eh) in enemies[..ecount].iter().enumerate() {
+                if idx > 0 && (!best3.0.is_none() || budget_left() < 130_000) {
+                    break;
+                }
+                if budget_left() < 100_000 {
+                    break;
+                }
+                let Ok((n, _)) = Find::objects()
+                    .owned_by(eh)
+                    .near(vcell, 1024)
+                    .where_prop(Prop::OnMap, Op::Eq, 1)
+                    .page(&mut near_buf, 0)
+                else {
+                    continue;
+                };
+                if n == 0 {
+                    continue;
+                }
+                let batch_ok = vera20k_sdk::get_many(&near_buf[..n], &xy_props, &mut xy_buf).is_ok();
+                for i in 0..n {
+                    let cand = Techno(near_buf[i]);
                     if cand == victim {
                         continue;
                     }
-                    let Ok(cx) = get(cand, Prop::X) else {
-                        continue;
-                    };
-                    let Ok(cy) = get(cand, Prop::Y) else {
-                        continue;
+                    let (cx, cy) = if batch_ok {
+                        (xy_buf[i * 2], xy_buf[i * 2 + 1])
+                    } else {
+                        let (Ok(x), Ok(y)) = (get(cand, Prop::X), get(cand, Prop::Y)) else {
+                            continue;
+                        };
+                        (x, y)
                     };
                     let dx = cx - i64::from(pos[0]);
                     let dy = cy - i64::from(pos[1]);
@@ -1059,14 +1086,14 @@ pub fn on_hit_damage(event: TakeDamageEvent) {
                         best3 = (cand, d2);
                     }
                 }
-                let spark = first_anim(&["TWLT036", "IRONFX", "S_BANG16"]);
-                for (target, pct) in [(best1.0, 60i64), (best2.0, 40), (best3.0, 25)] {
-                    if !target.is_none() {
-                        let cd = ((dmg * pct + 50) / 100).max(1) as i32;
-                        let _ = Action::damage_from(target, cd, chain_wh, attacker);
-                        if let Some(a) = spark {
-                            let _ = Action::spawn_anim(target, a);
-                        }
+            }
+            let spark = first_anim(&["TWLT036", "IRONFX", "S_BANG16"]);
+            for (target, pct) in [(best1.0, 60i64), (best2.0, 40), (best3.0, 25)] {
+                if !target.is_none() {
+                    let cd = ((dmg * pct + 50) / 100).max(1) as i32;
+                    let _ = Action::damage_from(target, cd, chain_wh, attacker);
+                    if let Some(a) = spark {
+                        let _ = Action::spawn_anim(target, a);
                     }
                 }
             }
@@ -2237,15 +2264,20 @@ fn tick_stasis_field_staggered() {
     }
 }
 
-/// Inverted stasis aura: caches up to 64 completed non-wall building coords, then
-/// scans enemy ground mobile units in a single Find pass using integer squared distance.
+/// Inverted stasis aura: caches up to 64 completed non-wall building coords + AABB,
+/// then scans each living enemy house's mobile units via indexed `owned_by(eh)` +
+/// batched `get_many` (zero un-owned full-map scans!).
 fn run_stasis_field_for_house(house: House) {
     let mut bcoords = [(0i64, 0i64); 64];
     let mut bcount = 0usize;
+    let mut bmin_x = i64::MAX;
+    let mut bmax_x = i64::MIN;
+    let mut bmin_y = i64::MAX;
+    let mut bmax_y = i64::MIN;
     let mut buf = [0i64; 64];
     let mut after = 0;
     for _ in 0..4 {
-        if bcount >= bcoords.len() {
+        if bcount >= bcoords.len() || budget_left() < 120_000 {
             break;
         }
         let Ok((n, next)) = Find::objects()
@@ -2268,6 +2300,18 @@ fn run_stasis_field_for_house(house: House) {
             if let (Ok(bx), Ok(by)) = (get(b, Prop::X), get(b, Prop::Y)) {
                 bcoords[bcount] = (bx, by);
                 bcount += 1;
+                if bx < bmin_x {
+                    bmin_x = bx;
+                }
+                if bx > bmax_x {
+                    bmax_x = bx;
+                }
+                if by < bmin_y {
+                    bmin_y = by;
+                }
+                if by > bmax_y {
+                    bmax_y = by;
+                }
             }
         }
         if next == 0 {
@@ -2279,84 +2323,122 @@ fn run_stasis_field_for_house(house: House) {
         return;
     }
 
+    let mut enemies = [House(NO_HANDLE); hextech_data::MAX_HOUSES];
+    let ecount = collect_living_related_houses(house, Relation::Enemy, &mut enemies);
+    if ecount == 0 {
+        return;
+    }
+
     // 7 cells = 1792 leptons.
-    const RADIUS_SQ: i64 = 1792 * 1792;
-    let mut eafter = 0;
-    for _ in 0..4 {
+    const RADIUS: i64 = 1792;
+    const RADIUS_SQ: i64 = RADIUS * RADIUS;
+    let pad_min_x = bmin_x - RADIUS;
+    let pad_max_x = bmax_x + RADIUS;
+    let pad_min_y = bmin_y - RADIUS;
+    let pad_max_y = bmax_y + RADIUS;
+
+    let start = ((frame() / 15).max(0) as usize) % ecount;
+    let mut props_buf = [0i64; 64 * 4];
+    let unit_props = [Prop::Category.0, Prop::Layer.0, Prop::X.0, Prop::Y.0];
+
+    for offset in 0..ecount {
         if budget_left() < 120_000 {
-            break;
+            return;
         }
-        let Ok((n, next)) = Find::objects()
-            .seen_by(house)
-            .where_prop(Prop::Relation, Op::Eq, Relation::Enemy as i64)
-            .where_prop(Prop::OnMap, Op::Eq, 1)
-            .page(&mut buf, eafter)
-        else {
-            break;
-        };
-        for &raw in &buf[..n] {
-            if budget_left() < 100_000 {
+        let eh = enemies[(start + offset) % ecount];
+        let mut eafter = 0;
+        for _ in 0..2 {
+            if budget_left() < 110_000 {
                 return;
             }
-            let u = Techno(raw);
-            let Some(cat) = object_category(u) else {
-                continue;
+            let Ok((n, next)) = Find::objects()
+                .owned_by(eh)
+                .where_prop(Prop::Category, Op::Ne, Category::Building as i64)
+                .where_prop(Prop::OnMap, Op::Eq, 1)
+                .page(&mut buf, eafter)
+            else {
+                break;
             };
-            if cat == Category::Building || cat == Category::Aircraft {
-                continue;
+            if n == 0 {
+                break;
             }
-            if matches!(
-                get(u, Prop::Layer),
-                Ok(x) if x == Layer::Air as i64 || x == Layer::Top as i64
-            ) {
-                continue;
-            }
-            let (Ok(ux), Ok(uy)) = (get(u, Prop::X), get(u, Prop::Y)) else {
-                continue;
-            };
-            let mut in_field = false;
-            for &(bx, by) in &bcoords[..bcount] {
-                let dx = ux - bx;
-                let dy = uy - by;
-                if dx * dx + dy * dy <= RADIUS_SQ {
-                    in_field = true;
-                    break;
+            let batch_ok = vera20k_sdk::get_many(&buf[..n], &unit_props, &mut props_buf).is_ok();
+            for i in 0..n {
+                let u = Techno(buf[i]);
+                let (cat, layer, ux, uy) = if batch_ok {
+                    (
+                        props_buf[i * 4],
+                        props_buf[i * 4 + 1],
+                        props_buf[i * 4 + 2],
+                        props_buf[i * 4 + 3],
+                    )
+                } else {
+                    let (Ok(c), Ok(l), Ok(x), Ok(y)) = (
+                        get(u, Prop::Category),
+                        get(u, Prop::Layer),
+                        get(u, Prop::X),
+                        get(u, Prop::Y),
+                    ) else {
+                        continue;
+                    };
+                    (c, l, x, y)
+                };
+                if cat == Category::Building as i64 || cat == Category::Aircraft as i64 {
+                    continue;
+                }
+                if layer == Layer::Air as i64 || layer == Layer::Top as i64 {
+                    continue;
+                }
+                if ux < pad_min_x || ux > pad_max_x || uy < pad_min_y || uy > pad_max_y {
+                    continue;
+                }
+                let mut in_field = false;
+                for &(bx, by) in &bcoords[..bcount] {
+                    let dx = ux - bx;
+                    let dy = uy - by;
+                    if dx * dx + dy * dy <= RADIUS_SQ {
+                        in_field = true;
+                        break;
+                    }
+                }
+                if in_field {
+                    if budget_left() < 95_000 {
+                        return;
+                    }
+                    let _ = Modifier::new(
+                        u,
+                        Prop::SpeedMultiplier,
+                        ModifierOp::Multiply,
+                        fixed(0.55),
+                        45,
+                        0,
+                        GRP_P21_SPEED,
+                    );
+                    let _ = Modifier::new(
+                        u,
+                        Prop::ROFMultiplier,
+                        ModifierOp::Multiply,
+                        fixed(1.43),
+                        45,
+                        0,
+                        GRP_P21_ROF,
+                    );
+                    let _ = Modifier::new(
+                        u,
+                        Prop::TintColor,
+                        ModifierOp::Override,
+                        0x40A0FF,
+                        45,
+                        0,
+                        GRP_P21_TINT,
+                    );
                 }
             }
-            if in_field {
-                let _ = Modifier::new(
-                    u,
-                    Prop::SpeedMultiplier,
-                    ModifierOp::Multiply,
-                    fixed(0.55),
-                    45,
-                    0,
-                    GRP_P21_SPEED,
-                );
-                let _ = Modifier::new(
-                    u,
-                    Prop::ROFMultiplier,
-                    ModifierOp::Multiply,
-                    fixed(1.43),
-                    45,
-                    0,
-                    GRP_P21_ROF,
-                );
-                let _ = Modifier::new(
-                    u,
-                    Prop::TintColor,
-                    ModifierOp::Override,
-                    0x40A0FF,
-                    45,
-                    0,
-                    GRP_P21_TINT,
-                );
+            if next == 0 {
+                break;
             }
+            eafter = next;
         }
-        if next == 0 {
-            break;
-        }
-        eafter = next;
     }
 }
 
