@@ -5,9 +5,11 @@
 #![no_std]
 
 mod draft;
+mod golden;
 mod effects;
 mod effects_b2;
 mod effects_b3;
+mod effects_b4;
 mod rules_patch;
 mod state;
 
@@ -54,6 +56,18 @@ vera20k_sdk::vars! {
     pub static P26_COUNTED: ObjectVar = ("HexP26Cnt", Private, 0);
     pub static P30_CAPTURED: ObjectVar = ("HexP30Cap", Private, 0);
     pub static P31_BUFFED: ObjectVar = ("HexP31Buf", Private, 0);
+    pub static B4_SHIELD: ObjectVar = ("HexB4Shield", InSight, 0);
+    pub static B4_SHIELD_MAX: ObjectVar = ("HexB4ShieldMax", InSight, 0);
+    pub static B4_PLATES: ObjectVar = ("HexB4Plates", InSight, 0);
+    pub static B4_PLATES_ON: ObjectVar = ("HexB4PlatesOn", InSight, 0);
+    pub static B4_KINETIC: ObjectVar = ("HexB4Kinetic", InSight, 0);
+    pub static B4_KINETIC_ON: ObjectVar = ("HexB4KineticOn", InSight, 0);
+    pub static B4_DELAYED: ObjectVar = ("HexB4Delayed", InSight, 0);
+    pub static B4_FLAGSHIP: ObjectVar = ("HexB4Flagship", InSight, 0);
+    pub static B4_FLAGSHIP_HUD: HouseVar = ("HexB4FlagHud", Public, 0);
+    pub static B4_MOBILIZATION: HouseVar = ("HexB4Mobil", Private, 0);
+    pub static GOLDEN_CARDS: HouseVar = ("HexGoldenCards", Private, 0);
+    pub static GOLDEN_STATE: HouseVar = ("HexGoldenState", Private, 0);
 }
 
 vera20k_sdk::notify_names! {
@@ -96,6 +110,8 @@ const DEC_DEFEAT: i32 = 20;
 const DEC_FATAL_BLDG: i32 = 23;
 const DEC_PROD_ALLOWED: i32 = 28;
 const DEC_FATAL_UNIT: i32 = 29;
+const DEC_B4_FIRE: i32 = 30;
+const EV_B4_FIRE: i32 = 31;
 
 // ------------------------------------------------------------- Lifecycle
 
@@ -103,6 +119,7 @@ fn start() {
     state::init_houses();
     state::init_econ_scale();
     init_superweapon_warheads();
+    effects_b4::init();
     effects_b3::scan_map_tech_buildings();
     draft::roll_tier_plan();
     setup_triggers();
@@ -338,6 +355,22 @@ fn setup_triggers() {
         state::TRIG_FATAL_UNIT.store(t.0, Relaxed);
     }
 
+    let b4_fire_dec = Trigger::on(Event::FIRE)
+        .disabled()
+        .decide_sync(DEC_B4_FIRE)
+        .ok();
+    if let Some(t) = b4_fire_dec {
+        effects_b4::TRIG_FIRE_DECIDE.store(t.0, Relaxed);
+    }
+    let b4_fire_ev = Trigger::on(Event::FIRE)
+        .disabled()
+        .enqueue(EV_B4_FIRE)
+        .done()
+        .ok();
+    if let Some(t) = b4_fire_ev {
+        effects_b4::TRIG_FIRE_EVENT.store(t.0, Relaxed);
+    }
+
     // Bind every TechnoType once during scenario start (generous 5M one-time budget).
     let mut buf = [0i64; 64];
     let mut after = 0;
@@ -369,6 +402,12 @@ fn setup_triggers() {
             match cat {
                 // Vehicle
                 1 => {
+                    if let Some(t) = b4_fire_dec {
+                        let _ = t.bind(ty);
+                    }
+                    if let Some(t) = b4_fire_ev {
+                        let _ = t.bind(ty);
+                    }
                     if type_rule_truthy(ty, "Naval") {
                         if let Some(t) = kill_veh_naval {
                             let _ = t.bind(ty);
@@ -596,16 +635,14 @@ fn is_normal_multiplayer_type(ty: TypeRef) -> bool {
 fn tick() {
     effects::flush_same_frame();
 
-    // 3-lane staggered schedule across `now % 15` so heavy periodic passes,
-    // AI draft picks/offers, and factory limbo polls never collide in the same frame:
-    //   0           -> scheduled rounds (`tick_draft`) + periodic ticks (`tick_periodic`)
+    // On large maps per-house timers are spread across the non-draft frames.
+    //   0           -> scheduled rounds (`tick_draft`)
     //   5, 10       -> staggered AI draft offers & auto-picks (`tick_draft_staggered`)
     //   2, 7, 12    -> 5-frame factory limbo birth poll (`poll_limbo_births`)
     let now = frame();
     match now % 15 {
         0 => {
             draft::tick_draft(now);
-            effects::tick_periodic(now);
         }
         5 | 10 => {
             draft::tick_draft_staggered(now);
@@ -615,6 +652,9 @@ fn tick() {
         }
         _ => {}
     }
+    effects::tick_periodic(now);
+    // Batch 4 can resume its queues next frame; leave the fixed lanes first.
+    effects_b4::tick(now);
 }
 
 fn handle_message(sender: House, data: &[u8]) {
@@ -624,6 +664,9 @@ fn handle_message(sender: House, data: &[u8]) {
     match op {
         msg::OP_PICK if data.len() == 3 => {
             draft::handle_pick_msg(sender, data[1], data[2]);
+        }
+        msg::OP_GOLDEN_PICK if data.len() == 4 => {
+            golden::handle_pick(sender, data[1], data[2], data[3]);
         }
         msg::OP_REROLL if data.len() == 3 => {
             draft::handle_reroll_msg(sender, data[1], data[2]);
@@ -666,6 +709,7 @@ vera20k_sdk::on_events!(
     EV_SPIED_BY => effects_b3::on_building_spied,
     EV_TRANSPORT_EXIT => effects_b3::on_transport_exited,
     EV_SW_LAUNCHED => effects_b3::on_superweapon_launched,
+    EV_B4_FIRE => effects_b4::on_fire,
 );
 vera20k_sdk::on_decide!(
     shared_delivery:
@@ -674,5 +718,6 @@ vera20k_sdk::on_decide!(
     DEC_FATAL_BLDG => effects_b2::decide_fatal_building,
     DEC_PROD_ALLOWED => effects_b3::decide_production_allowed,
     DEC_FATAL_UNIT => effects_b3::decide_fatal_unit,
+    DEC_B4_FIRE => effects_b4::decide_fire,
 );
 vera20k_sdk::on_message!(shared_delivery: handle_message);

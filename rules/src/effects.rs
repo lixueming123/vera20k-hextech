@@ -309,6 +309,7 @@ pub fn on_augment_picked(slot: &HouseSlot, aug_id: u8) {
         };
         for &raw in &page_buf[..n] {
             if budget_left() < 90_000 {
+                crate::effects_b4::on_picked(slot, aug_id);
                 return;
             }
             let obj = Techno(raw);
@@ -335,6 +336,7 @@ pub fn on_augment_picked(slot: &HouseSlot, aug_id: u8) {
         after = next;
         pages += 1;
     }
+    crate::effects_b4::on_picked(slot, aug_id);
 }
 
 /// Applies all passive modifiers implied by `mask` to `obj` of `cat`.
@@ -605,6 +607,7 @@ pub fn apply_passive_modifiers(obj: Techno, cat: Category, mask: AugmentMask) {
         if let Some(slot) = state::slot_of(owner) {
             effects_b2::apply_passive_modifiers_b2(obj, cat, slot, mask);
             effects_b3::apply_passive_modifiers_b3(obj, cat, slot, mask);
+            crate::effects_b4::track(obj, cat, owner, mask);
         }
     }
 }
@@ -707,6 +710,7 @@ fn on_object_entered_map(obj: Techno, producer: Techno, from_limbo: bool) {
         spawn_g05_bonus_infantry(obj, producer, house, slot.side(), mask);
     }
 
+    crate::effects_b4::on_entered_map(obj, cat, slot, mask, producer, from_limbo);
     // Batch 2 & Batch 3 birth hooks.
     effects_b2::on_object_entered_map_b2(obj, cat, slot, mask, producer, from_limbo);
     effects_b3::on_object_entered_map_b3(obj, cat, slot, mask, producer, from_limbo);
@@ -855,8 +859,9 @@ fn handle_killed(event: KilledEvent, kind: KillKind) {
         }
     };
 
-    let victim_is_free = is_free_unit(victim) || victim_is_slave;
-    state::clear_free_unit(victim);
+    // Delivered kills may have lost their object variables. Consume the mirror
+    // once here, rather than scanning it on every live-unit query.
+    let victim_is_free = state::take_free_unit(victim) || victim_is_slave || FREE_UNIT.get(victim) == Ok(1);
 
     // Victim-side augments: S08 (Salvage) and G02 (Rad Martyrdom).
     let victim_mask = state::house_mask(victim_house);
@@ -1045,6 +1050,7 @@ pub fn on_take_damage_reflect(event: TakeDamageEvent) {
     let chain_id = lookup(NameKind::Warhead, HEX_CHAIN_WH).unwrap_or(-3);
     let burst_id = lookup(NameKind::Warhead, HEX_BURST_WH).unwrap_or(-4);
     if event.warhead() == reflect_id
+        || crate::effects_b4::is_b4_warhead(event.warhead())
         || event.warhead() == chain_id
         || event.warhead() == burst_id
     {
@@ -1189,19 +1195,28 @@ pub fn decide_take_damage(mut d: TakeDamageDecision) {
         return;
     }
 
+    let exempt = effects_b3::is_exempt_hex_warhead(wh);
+    let attacker_house = if attacker.is_none() { None } else { attacker.owner().ok() };
+    let att_slot = attacker_house.filter(|&h| h != victim_house).and_then(state::slot_of);
+    let att_mask = att_slot.map_or(AugmentMask::EMPTY, HouseSlot::mask);
+    let mut b4 = crate::effects_b4::begin_hit(
+        victim, victim_house, victim_mask, attacker, attacker_house.unwrap_or(House(NO_HANDLE)),
+        att_mask, wh, exempt,
+    );
+    if let Some(exact) = crate::effects_b4::exact_delayed(victim, wh) {
+        dmg = exact;
+    }
+
     // 0b. Victim-side P18 (Micro Dodge): 25% dodge against non-superweapon attacks on non-buildings.
     // Returning 0 short-circuits `object_health::commit` (Unaffected), skipping damage, execute,
     // reflect, paralysis and chain lightning.
     if victim_cat != Some(Category::Building)
         && has(victim_mask, id::P18_MICRO_DODGE)
         && !is_sw
+        && !b4.delayed
         && random(0, 99) < 25
     {
-        let att_house = if !attacker.is_none() {
-            attacker.owner().unwrap_or(House(NO_HANDLE))
-        } else {
-            House(NO_HANDLE)
-        };
+        let att_house = attacker_house.unwrap_or(House(NO_HANDLE));
         state::queue_miss_dodge(victim, victim_house, att_house);
         d.set_result(0);
         return;
@@ -1219,88 +1234,88 @@ pub fn decide_take_damage(mut d: TakeDamageDecision) {
 
     // 1. Attacker-side damage augments (ignore self-damage, friendly fire, and exempt Hextech WHs).
     let mut collector_exec: Option<(House, Cell)> = None;
-    if !attacker.is_none() && !effects_b3::is_exempt_hex_warhead(wh) {
-        if let Ok(att_house) = attacker.owner() {
-            if att_house != victim_house {
-                let att_slot = state::slot_of(att_house);
-                let att_mask = att_slot.map_or(AugmentMask::EMPTY, HouseSlot::mask);
-                if !att_mask.is_empty() {
-                    // Batch 3 attacker-side transforms: S20 anti-air, G27 demolition, G25 sharpshooter.
-                    dmg = effects_b3::apply_attacker_damage_b3(
-                        dmg,
-                        attacker,
-                        att_mask,
-                        att_slot,
-                        victim,
-                        victim_cat,
-                        victim_hp,
-                        victim_strength,
-                        wh,
-                        sw_active,
-                        now,
-                    );
-                    // G10: Giant Slayer — infantry & light vehicles (<400 HP) deal +40% vs heavy units (>=400 HP).
-                    if has(att_mask, id::G10_GIANT_SLAYER)
-                        && victim_cat != Some(Category::Building)
-                        && victim_strength >= 400
-                    {
-                        let att_cat = object_category(attacker);
-                        let att_str = get(attacker, Prop::Strength).unwrap_or(999);
-                        if matches!(att_cat, Some(Category::Infantry))
-                            || (att_cat == Some(Category::Vehicle) && att_str < 400)
-                        {
-                            dmg = (dmg * 140 + 50) / 100;
-                        }
-                    }
-
-                    // G12: Armor Piercer — +20% bonus damage vs buildings and heavy units (>=400 HP).
-                    if has(att_mask, id::G12_ARMOR_PIERCER)
-                        && (victim_cat == Some(Category::Building) || victim_strength >= 400)
-                    {
-                        dmg = (dmg * 120 + 50) / 100;
-                    }
-
-                    // Crits: S09 (+20%, 1.5x), G12 (+15%, 1.5x), P13 (+30%, 1.75x).
-                    let mut crit_chance = 0i32;
-                    if has(att_mask, id::S09_JEWELED_ROUNDS) {
-                        crit_chance += 20;
-                    }
-                    if has(att_mask, id::G12_ARMOR_PIERCER) {
-                        crit_chance += 15;
-                    }
-                    if has(att_mask, id::P13_THE_COLLECTOR) {
-                        crit_chance += 30;
-                    }
-                    if crit_chance > 0 && random(0, 99) < crit_chance.min(65) {
-                        let mult = if has(att_mask, id::P13_THE_COLLECTOR) {
-                            175
-                        } else {
-                            150
-                        };
-                        dmg = (dmg * mult + 50) / 100;
-                    }
-
-                    // P13: Collector Execute — execute non-building enemies that are already
-                    // under 15% HP or brought under 15% HP by this hit, awarding $150.
-                    // Never triggers against Unkillable targets (e.g. active P03 Second Wind).
-                    let already_below = victim_hp * 100 < victim_strength * 15;
-                    let drops_below =
-                        dmg < victim_hp && (victim_hp - dmg) * 100 < victim_strength * 15;
-                    if has(att_mask, id::P13_THE_COLLECTOR)
-                        && victim_cat != Some(Category::Building)
-                        && victim_strength > 0
-                        && victim_hp > 0
-                        && (already_below || drops_below)
-                        && !sw_active
-                        && get(victim, Prop::Unkillable).unwrap_or(0) == 0
-                    {
-                        dmg = dmg.max(victim_hp + 10);
-                        let cell = get(victim, Prop::Cell).map(Cell).unwrap_or(Cell(NO_HANDLE));
-                        collector_exec = Some((att_house, cell));
-                    }
-                }
+    if !exempt && !att_mask.is_empty() {
+        // Batch 3 attacker-side transforms: S20 anti-air, G27 demolition, G25 sharpshooter.
+        dmg = effects_b3::apply_attacker_damage_b3(
+            dmg, attacker, att_mask, att_slot, victim, victim_cat, victim_hp,
+            victim_strength, wh, sw_active, now,
+        );
+        // G10: Giant Slayer — infantry & light vehicles (<400 HP) deal +40% vs heavy units (>=400 HP).
+        if has(att_mask, id::G10_GIANT_SLAYER)
+            && victim_cat != Some(Category::Building)
+            && victim_strength >= 400
+        {
+            let att_cat = object_category(attacker);
+            let att_str = get(attacker, Prop::Strength).unwrap_or(999);
+            if matches!(att_cat, Some(Category::Infantry))
+                || (att_cat == Some(Category::Vehicle) && att_str < 400)
+            {
+                dmg = (dmg * 140 + 50) / 100;
             }
         }
+
+        // G12: Armor Piercer — +20% bonus damage vs buildings and heavy units (>=400 HP).
+        if has(att_mask, id::G12_ARMOR_PIERCER)
+            && (victim_cat == Some(Category::Building) || victim_strength >= 400)
+        {
+            dmg = (dmg * 120 + 50) / 100;
+        }
+
+        // Crits: S09 (+20%, 1.5x), G12 (+15%, 1.5x), P13 (+30%, 1.75x).
+        let mut crit_chance = 0i32;
+        if has(att_mask, id::S09_JEWELED_ROUNDS) {
+            crit_chance += 20;
+        }
+        if has(att_mask, id::G12_ARMOR_PIERCER) {
+            crit_chance += 15;
+        }
+        if has(att_mask, id::P13_THE_COLLECTOR) {
+            crit_chance += 30;
+        }
+        if crit_chance > 0 && random(0, 99) < crit_chance.min(65) {
+            let mult = if has(att_mask, id::P13_THE_COLLECTOR) {
+                175
+            } else {
+                150
+            };
+            dmg = (dmg * mult + 50) / 100;
+        }
+    }
+
+    if b4.active {
+        if !b4.execute {
+            b4.execute = crate::effects_b3::take_g25_execute();
+        }
+        dmg = crate::effects_b4::attack(&mut b4, dmg, wh);
+    } else {
+        let _ = crate::effects_b3::take_g25_execute();
+    }
+
+    // P13: Collector Execute — execute non-building enemies that are already
+    // under 15% HP or brought under 15% HP by this hit, awarding $150.
+    // Never triggers against Unkillable targets (e.g. active P03 Second Wind).
+    if !exempt && has(att_mask, id::P13_THE_COLLECTOR) {
+        if let Some(att_house) = attacker_house {
+            let already_below = victim_hp * 100 < victim_strength * 15;
+            let drops_below = dmg < victim_hp && (victim_hp - dmg) * 100 < victim_strength * 15;
+            if victim_cat != Some(Category::Building)
+                && victim_strength > 0
+                && victim_hp > 0
+                && (already_below || drops_below)
+                && !sw_active
+                && get(victim, Prop::Unkillable).unwrap_or(0) == 0
+            {
+                dmg = dmg.max(victim_hp + 10);
+                b4.execute = true;
+                let cell = get(victim, Prop::Cell).map(Cell).unwrap_or(Cell(NO_HANDLE));
+                collector_exec = Some((att_house, cell));
+            }
+        }
+    }
+
+    dmg = crate::effects_b4::defend(&mut b4, dmg, is_sw);
+    if !exempt {
+        crate::effects_b4::record_secondary(&b4);
     }
 
     // 2. Victim-side P03 (Second Wind) for all mobile combat units (Infantry, Vehicle, Aircraft,
@@ -1317,12 +1332,14 @@ pub fn decide_take_damage(mut d: TakeDamageDecision) {
     {
         if sw_active {
             d.set_result((victim_hp - 1).max(0));
+            crate::effects_b4::finish_hit(&b4, (victim_hp - 1).max(0), true);
             return;
         }
         let sw_ready = sw_until == 0 || now >= sw_until + SECOND_WIND_COOLDOWN_FRAMES;
         if sw_ready {
             d.set_result((victim_hp - 1).max(0));
             state::queue_second_wind(victim);
+            crate::effects_b4::finish_hit(&b4, (victim_hp - 1).max(0), true);
             return;
         }
     }
@@ -1349,20 +1366,29 @@ pub fn decide_take_damage(mut d: TakeDamageDecision) {
                 {
                     d.set_result((victim_hp - 1).max(0));
                     state::queue_p30_requisition(victim, att_house);
+                    crate::effects_b4::finish_hit(&b4, (victim_hp - 1).max(0), true);
                     return;
                 }
             }
         }
     }
 
+    crate::effects_b4::finish_hit(&b4, dmg, false);
+
     // Only grant Collector execute bounty when the hit actually kills (not saved by Second Wind).
     if let Some((att_house, cell)) = collector_exec {
-        state::queue_collector_exec(att_house, cell);
+        if dmg >= victim_hp {
+            state::queue_collector_exec(att_house, cell);
+        }
     }
 
     if dmg != orig_dmg {
         d.set_result(dmg);
     }
+}
+
+pub(crate) fn salvo_extra_shots_b4(obj: Techno, mask: AugmentMask) -> u8 {
+    salvo_extra_shots(obj, Category::Vehicle, mask)
 }
 
 fn salvo_extra_shots(obj: Techno, cat: Category, mask: AugmentMask) -> u8 {
@@ -1534,8 +1560,7 @@ pub fn flush_same_frame() {
 
 // ------------------------------------------------------------ Periodic ticks
 
-/// Runs once per second (`frame % 15 == 0`) for timed augment effects.
-pub fn tick_periodic(now: i32) {
+fn tick_combat_cleanup(now: i32) {
     // Strip P07 Berserker Blood modifiers from units healed back >= 50% HP.
     state::retain_berserk(|unit| {
         if budget_left() < 120_000 {
@@ -1556,15 +1581,22 @@ pub fn tick_periodic(now: i32) {
 
     // Apply normal 4..5-captive overload damage to non-P09 stock `MIND` units.
     tick_stock_mind_overload(now);
+}
 
-    let slots = state::active_slots();
+/// One visit per house per game second, distributed over the frame cycle.
+pub fn tick_periodic(now: i32) {
+    if budget_left() < 120_000 {
+        return;
+    }
+    if state::periodic_phase(now, 1) {
+        tick_combat_cleanup(now);
+    }
+    let slots = state::periodic_slots(now, 0);
     if !slots.is_empty() {
-        let start = (state::PERIODIC_HOUSE_IDX.fetch_add(1, Relaxed) as usize) % slots.len();
-        for offset in 0..slots.len() {
+        for slot in slots {
             if budget_left() < 120_000 {
                 break;
             }
-            let slot = &slots[(start + offset) % slots.len()];
             let house = slot.house();
             let mask = slot.mask();
             if mask.is_empty() || get(house, Prop::IsDefeated) == Ok(1) {
@@ -1680,8 +1712,12 @@ pub fn tick_periodic(now: i32) {
         }
     }
 
-    effects_b2::tick_periodic_b2(now);
-    effects_b3::tick_periodic_b3(now);
+    if budget_left() >= 120_000 {
+        effects_b2::tick_periodic_b2(now);
+    }
+    if budget_left() >= 120_000 {
+        effects_b3::tick_periodic_b3(now);
+    }
     sync_native_sw_timer_count();
 }
 
@@ -1985,6 +2021,7 @@ fn upgrade_existing_psychic_assets(house: House, mask: AugmentMask) {
         if let Ok(ty) = TypeRef::techno_type(name) {
             let n = collect_owned_of_type(house, ty, &mut buf);
             for &raw in &buf[..n] {
+                if budget_left() < 100_000 { return; }
                 let _ = try_upgrade_yuri_unit(Techno(raw), house, mask);
             }
         }
@@ -1992,6 +2029,7 @@ fn upgrade_existing_psychic_assets(house: House, mask: AugmentMask) {
     if let Ok(ty) = TypeRef::techno_type("MIND") {
         let n = collect_owned_of_type(house, ty, &mut buf);
         for &raw in &buf[..n] {
+            if budget_left() < 100_000 { return; }
             let _ = try_upgrade_mastermind(Techno(raw), house, mask);
         }
     }
@@ -2021,6 +2059,7 @@ fn heal_soviet_heavy(house: House) {
         };
         for &raw in &buf[..n] {
             let obj = Techno(raw);
+            if budget_left() < 80_000 { return; }
             if matches_any_type(obj, SOVIET_HEAVY) {
                 if let Ok(strength) = get(obj, Prop::Strength) {
                     let amount = ((strength * 5) / 100).max(15) as i32;
@@ -2051,7 +2090,10 @@ pub(crate) fn mark_free_unit(unit: Techno) {
 }
 
 pub(crate) fn is_free_unit(unit: Techno) -> bool {
-    FREE_UNIT.get(unit) == Ok(1) || state::is_free_unit_cached(unit)
+    match FREE_UNIT.get(unit) {
+        Ok(value) => value == 1,
+        Err(_) => state::is_free_unit_cached(unit),
+    }
 }
 
 pub(crate) fn is_naval_vehicle(obj: Techno) -> bool {

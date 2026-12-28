@@ -19,8 +19,7 @@ use vera20k_wasm_ext::{
 
 use crate::harness::{MAP_LAND, Match, mod_dir, retail_dir};
 
-#[test]
-fn stress_32_players_gold_round_and_periodic_never_exceed_budget() {
+fn stress_match(map: &str, seed: u32, count: usize, difficulty: AiDifficulty) -> Match {
     let countries = [
         LaunchCountry::America,
         LaunchCountry::Korea,
@@ -34,8 +33,8 @@ fn stress_32_players_gold_round_and_periodic_never_exceed_budget() {
         LaunchCountry::Yuri,
     ];
 
-    let mut ai_slots = Vec::with_capacity(31);
-    for i in 0..31usize {
+    let mut ai_slots = Vec::with_capacity(count);
+    for i in 0..count {
         ai_slots.push(SkirmishAiSlot {
             raw_slot_index: (i + 1) as u8,
             country: countries[i % countries.len()],
@@ -44,7 +43,7 @@ fn stress_32_players_gold_round_and_periodic_never_exceed_budget() {
             color_random: false,
             start_position: LaunchStartPosition::Auto,
             team: LaunchTeam::None,
-            difficulty: AiDifficulty::Easy,
+            difficulty,
         });
     }
 
@@ -53,7 +52,7 @@ fn stress_32_players_gold_round_and_periodic_never_exceed_budget() {
 
     let session = SkirmishLaunchSession::from_rows(
         SkirmishLaunchMode::stock(BATTLE_MODE_ID).expect("stock Battle row"),
-        Some(MAP_LAND.to_string()),
+        Some(map.to_string()),
         vec![SkirmishHumanSlot {
             raw_slot_index: Some(0),
             name: "Player".to_string(),
@@ -72,9 +71,8 @@ fn stress_32_players_gold_round_and_periodic_never_exceed_budget() {
         opts,
     );
 
-    // Seed 2 produces Round 2 = Gold (verified below so G14/G16/G19 draft checks all fire).
-    let mut scene = load_with_mod_folder(&retail_dir(), MAP_LAND, 2, session, &mod_dir())
-        .expect("load 32-player retail scenario with Hextech mod");
+    let mut scene = load_with_mod_folder(&retail_dir(), map, seed, session, &mod_dir())
+        .expect("load stress scenario with Hextech mod");
     scene.tick();
     scene.tick();
 
@@ -83,7 +81,7 @@ fn stress_32_players_gold_round_and_periodic_never_exceed_budget() {
     let human_idx = scene.sim().houses().index_of(human).expect("Player idx");
     let enemy_idx = scene.sim().houses().index_of(enemy).expect("Enemy idx");
 
-    let mut m = Match {
+    let m = Match {
         scene,
         human,
         human_idx,
@@ -91,6 +89,86 @@ fn stress_32_players_gold_round_and_periodic_never_exceed_budget() {
         enemy_idx,
     };
     m.assert_no_fault();
+    m
+}
+
+/// Continuous combat rather than advancing the clock to the draft windows.
+/// Use a human seat for the single-player debug grants; this is not a replay.
+#[test]
+#[ignore = "requires HEXTECH_STRESS_MAP and a long retail simulation"]
+fn stress_far_north_30_ai_60000_frames() {
+    let map = std::env::var("HEXTECH_STRESS_MAP").expect("path to 30_Far_North_Riches.map");
+    let mut m = stress_match(&map, 803711093, 30, AiDifficulty::Hard);
+    let start = m.scene.sim().session().binary_frame();
+    let pairs = [
+        [id::G28_BLOOD_VENGEANCE, id::P34_DELAYED_DAMAGE],
+        [id::G31_ARMOR_PLATES, id::P32_ENERGY_SHIELD],
+        [id::G34_AMMO_RECOVERY, id::P37_KINETIC_SHELL],
+        [id::G30_FOCUS_FIRE, id::P33_DUAL_FIRE_CONTROL],
+        [id::G32_SHARED_GLORY, id::P35_FLAGSHIP],
+        [id::G33_MOBILIZATION, id::G35_OVERKILL],
+    ];
+    for i in 1..=30 {
+        let sim = m.scene.sim();
+        let house = sim.interner().get(&format!("Computer{i}")).unwrap();
+        let idx = sim.houses().index_of(house).unwrap();
+        let pair = pairs[(i - 1) % pairs.len()];
+        for card in pair {
+            m.grant(idx, card);
+        }
+        let picked = unpack_picked(m.house_var(idx, "HexPicked"));
+        assert!(pair.iter().all(|c| picked.contains(c)), "AI {i}: {picked:?}");
+    }
+    // Use the engine's passive benchmark seat after the debug grants. The
+    // test driver must not end the skirmish when its unattended MCV dies.
+    m.scene
+        .runtime
+        .simulation
+        .houses_mut_for_test()
+        .get_mut(&m.human)
+        .unwrap()
+        .make_multiplay_passive();
+    let mut frame = m.scene.sim().session().binary_frame();
+    assert_eq!(frame - start, 30 * 2 * 4);
+    let mut peak = (0, 0);
+    while frame - start < 60_000 {
+        m.scene.tick();
+        // test-support records every object lifecycle notification. This test
+        // reads module faults, not the cumulative native diagnostic trace.
+        m.scene.runtime.simulation.clear_lifecycle_test_events_for_test();
+        let next = m.scene.sim().session().binary_frame();
+        let modules = m.scene.sim().ext_modules();
+        let ops = modules.last_frame_ops();
+        for ((source, fault), used) in modules.status().into_iter().zip(ops) {
+            assert!(fault.is_none(), "{source:?} at frame {next}: {fault:?}");
+            if source == vera20k_sim::sim::ext_state::ModuleSource::Mod && used > peak.0 {
+                peak = (used, next);
+            }
+        }
+        assert_eq!(next, frame + 1, "simulation stalled at frame {frame}, player defeated: {}, pending outcome: {:?}",
+            m.scene.sim().local_player_defeated(), m.scene.sim().pending_outcome_wait());
+        frame = next;
+        if (frame - start) % 5000 == 0 {
+            let sim = m.scene.sim();
+            let live = sim.entities().iter_sorted()
+                .filter(|(id, _)| sim.entities().is_object_alive(*id)).count();
+            let active = sim.houses().values()
+                .filter(|h| !h.is_defeated() && !h.multiplay_passive()).count();
+            eprintln!(
+                "{} frames, round {}, {active} combatants, {live} live objects, peak {} ops at {}",
+                frame - start, m.global_var("HexRound"), peak.0, peak.1
+            );
+        }
+    }
+    m.assert_no_fault();
+    assert!(peak.0 > 0 && peak.0 <= 500_000, "invalid mod frame peak {peak:?}");
+    assert_eq!(m.global_var("HexRound"), 4);
+}
+
+#[test]
+fn stress_32_players_gold_round_and_periodic_never_exceed_budget() {
+    // Seed 2 produces Round 2 = Gold.
+    let mut m = stress_match(MAP_LAND, 2, 31, AiDifficulty::Easy);
 
     // Collect all 31 AI house indices.
     let mut ai_houses = Vec::new();
@@ -147,9 +225,9 @@ fn stress_32_players_gold_round_and_periodic_never_exceed_budget() {
         .simulation
         .session_mut_for_test()
         .set_binary_frame_for_test(295);
-    m.tick_n(200);
+    m.tick_n(280);
     assert!(
-        m.scene.sim().session().binary_frame() >= 450,
+        m.scene.sim().session().binary_frame() >= 530,
         "match must still be advancing after Round 1 (frame={})",
         m.scene.sim().session().binary_frame()
     );
@@ -198,7 +276,7 @@ fn stress_32_players_gold_round_and_periodic_never_exceed_budget() {
         .simulation
         .session_mut_for_test()
         .set_binary_frame_for_test(3595);
-    m.tick_n(220);
+    m.tick_n(300);
 
     m.assert_no_fault();
     assert_eq!(m.global_var("HexRound"), 2, "Round 2 must have fired");
@@ -226,7 +304,7 @@ fn stress_32_players_gold_round_and_periodic_never_exceed_budget() {
         .simulation
         .session_mut_for_test()
         .set_binary_frame_for_test(8995);
-    m.tick_n(220);
+    m.tick_n(300);
 
     m.assert_no_fault();
     assert_eq!(m.global_var("HexRound"), 3, "Round 3 must have fired");

@@ -16,6 +16,8 @@ mod tests_prismatic;
 #[cfg(test)]
 mod tests_batch3;
 #[cfg(test)]
+mod tests_batch4;
+#[cfg(test)]
 mod tests_stress;
 
 #[cfg(test)]
@@ -112,6 +114,25 @@ fn all_83_augments_are_accounted_for_in_sim_test_suite() {
         id::P29_WHEEL_OF_FATE,
         id::P30_FORCE_REQUISITION,
         id::P31_ORBITAL_SUPPLY,
+        // Batch 4
+        id::S26_NARROW_ESCAPE,
+        id::S27_FIRST_STRIKE,
+        id::S28_PROTOTYPE,
+        id::S29_FRONTLINE_EXPRESS,
+        id::S30_SPARE_PARTS,
+        id::S31_CLOSE_QUARTERS,
+        id::G30_FOCUS_FIRE,
+        id::G31_ARMOR_PLATES,
+        id::G32_SHARED_GLORY,
+        id::G33_MOBILIZATION,
+        id::G34_AMMO_RECOVERY,
+        id::G35_OVERKILL,
+        id::P32_ENERGY_SHIELD,
+        id::P33_DUAL_FIRE_CONTROL,
+        id::P34_DELAYED_DAMAGE,
+        id::P35_FLAGSHIP,
+        id::P36_GOLDEN_AGE,
+        id::P37_KINETIC_SHELL,
     ];
     assert_eq!(COVERED.len(), AUGMENTS.len(), "every augment must be in sim-tests");
     for def in &AUGMENTS {

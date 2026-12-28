@@ -213,7 +213,15 @@ static BADGE_BAR: Item = Item::NEW;
 static DRAFT_HEADER_BG: Item = Item::NEW;
 static DRAFT_TITLE: Item = Item::NEW;
 static DRAFT_BAR: Item = Item::NEW;
-static CARDS: [OfferCard; 3] = [const { OfferCard::NEW }; 3];
+static CARDS: [OfferCard; 5] = [const { OfferCard::NEW }; 5];
+static CARD_LAYOUT: AtomicI32 = AtomicI32::new(-1);
+static LAST_GOLDEN_STATE: AtomicI64 = AtomicI64::new(0);
+static VAR_GOLDEN_CARDS: ClientVar = ClientVar::new(var::GOLDEN_CARDS);
+static VAR_GOLDEN_STATE: ClientVar = ClientVar::new(var::GOLDEN_STATE);
+static VAR_FLAGSHIP_HUD: ClientVar = ClientVar::new(var::FLAGSHIP_HUD);
+static VAR_MOBILIZATION: ClientVar = ClientVar::new(var::MOBILIZATION);
+static HK_PICK4: AtomicI32 = AtomicI32::new(-1);
+static HK_PICK5: AtomicI32 = AtomicI32::new(-1);
 static MINIMIZE_BTN: Item = Item::NEW;
 static MINIMIZE_LBL: Item = Item::NEW;
 
@@ -1447,6 +1455,11 @@ fn start() {
     register_hotkey("HexPick1", "Alt+1", &HK_PICK1);
     register_hotkey("HexPick2", "Alt+2", &HK_PICK2);
     register_hotkey("HexPick3", "Alt+3", &HK_PICK3);
+    register_hotkey("HexPick4", "Alt+4", &HK_PICK4);
+    register_hotkey("HexPick5", "Alt+5", &HK_PICK5);
+    register_status_templates();
+    CARD_LAYOUT.store(-1, Relaxed);
+    LAST_GOLDEN_STATE.store(0, Relaxed);
     register_hotkey("HexReroll1", "Shift+1", &HK_REROLL1);
     register_hotkey("HexReroll2", "Shift+2", &HK_REROLL2);
     register_hotkey("HexReroll3", "Shift+3", &HK_REROLL3);
@@ -1503,6 +1516,16 @@ fn render(_dt: f32, _alpha: f32) {
         EXPANDED.store(true, Relaxed);
     }
 
+    let golden_state = VAR_GOLDEN_STATE.get_house(me).unwrap_or(0);
+    let golden_stage = (golden_state & 0xFF) as u8;
+    if LAST_GOLDEN_STATE.swap(golden_state, Relaxed) != golden_state {
+        PENDING_LOCK_ROUND.store(0, Relaxed);
+        if golden_stage != 0 {
+            EXPANDED.store(true, Relaxed);
+        }
+    }
+    layout_cards(golden_stage != 0);
+
     let packed_cards = VAR_OFFER_CARDS.get_house(me).unwrap_or(0);
     let packed_rerolls = VAR_REROLLS.get_house(me).unwrap_or(0);
     let cards_changed = LAST_OFFER_PACKED.swap(packed_cards as u32, Relaxed) != (packed_cards as u32);
@@ -1525,7 +1548,9 @@ fn render(_dt: f32, _alpha: f32) {
     // Minimized top-center badge: ONLY visible while minimized (numeric countdown lives in bottom-right).
     if !expanded {
         let mut badge_text = Line::<160>::new();
-        if offer_round > BASE_ROUNDS as i32 {
+        if golden_stage != 0 {
+            badge_text.text("◆ 黄金时代 · 选择第 ").num(i64::from(golden_stage)).text("/2 张黄金海克斯 · 展开 [F6]");
+        } else if offer_round > BASE_ROUNDS as i32 {
             badge_text
                 .text("◆ 额外奖励【")
                 .text(tier_name(tier))
@@ -1555,7 +1580,14 @@ fn render(_dt: f32, _alpha: f32) {
     DRAFT_BAR.show(expanded);
     if expanded {
         let mut title = Line::<160>::new();
-        if offer_round > BASE_ROUNDS as i32 {
+        if golden_stage == 1 {
+            title.text("黄金时代 · 从以下黄金海克斯中选择第 1 张（共 2 张）");
+        } else if golden_stage == 2 {
+            title.text("黄金时代 · 选择第 2 张");
+            if let Some(first) = by_id((golden_state >> 40) as u8) {
+                title.text("  ·  已选【").text(first.name).text("】");
+            }
+        } else if offer_round > BASE_ROUNDS as i32 {
             title
                 .text("额外奖励 · 选择一件【")
                 .text(tier_name(tier))
@@ -1580,14 +1612,24 @@ fn render(_dt: f32, _alpha: f32) {
     }
 
     for (idx, card) in CARDS.iter().enumerate() {
-        let aug_id = cards[idx];
+        let aug_id = if golden_stage != 0 {
+            hextech_data::unpack_golden(VAR_GOLDEN_CARDS.get_house(me).unwrap_or(0))[idx]
+        } else if idx < 3 {
+            cards[idx]
+        } else {
+            0
+        };
         let show_card = expanded && aug_id != 0;
         if !show_card {
             card.hide_all();
             continue;
         }
         if let Some(def) = by_id(aug_id) {
-            card.card_btn.art(card_frame_art(def.tier));
+            if golden_stage != 0 {
+                card.card_btn.art("hex_card_gold_compact.png");
+            } else {
+                card.card_btn.art(card_frame_art(def.tier));
+            }
             card.emblem.art(augment_icon(def.id));
             card.header.label(def.name);
 
@@ -1605,11 +1647,16 @@ fn render(_dt: f32, _alpha: f32) {
             card.desc1.label(d1.as_str());
             card.desc2.label(d2.as_str());
 
+            let disabled = golden_stage != 0 && ((golden_state >> 32) & (1 << idx)) != 0;
             let mut hint = Line::<48>::new();
-            hint.text("点击选择 [Alt+").num((idx + 1) as i64).text("]");
+            if disabled {
+                hint.text("与已选海克斯不兼容");
+            } else {
+                hint.text("点击选择 [Alt+").num((idx + 1) as i64).text("]");
+            }
             card.hint.label(hint.as_str());
 
-            let rem = rerolls[idx];
+            let rem = if idx < 3 && golden_stage == 0 { rerolls[idx] } else { 0 };
             let mut r_lbl = Line::<48>::new();
             if rem > 0 {
                 r_lbl
@@ -1623,13 +1670,121 @@ fn render(_dt: f32, _alpha: f32) {
             }
             card.reroll_lbl.label(r_lbl.as_str());
 
-            card.card_btn.button(true, !locked);
-            card.reroll_btn.button(true, !locked && rem > 0);
+            card.card_btn.button(true, !locked && !disabled);
             card.show_overlay(true);
+            if golden_stage != 0 {
+                card.reroll_btn.button(false, false);
+                card.reroll_lbl.show(false);
+            } else {
+                card.reroll_btn.button(true, !locked && rem > 0);
+            }
         } else {
             card.hide_all();
         }
     }
+}
+
+fn layout_cards(golden: bool) {
+    let mode = i32::from(golden);
+    if CARD_LAYOUT.load(Relaxed) == mode {
+        return;
+    }
+    let size = |item: &Item, w: i64, h: i64| {
+        let n = item.node();
+        if !n.is_none() {
+            let _ = client::set(n, Prop::Width, w);
+            let _ = client::set(n, Prop::Height, h);
+        }
+    };
+    for (idx, card) in CARDS.iter().enumerate() {
+        if golden {
+            let (cx, cy) = if idx < 3 {
+                ((idx as i64 - 1) * 270, -96)
+            } else {
+                ((idx as i64 - 3) * 270 - 135, 98)
+            };
+            card.card_btn.pos(cx, cy);
+            size(&card.card_btn, 260, 184);
+            card.emblem.pos(cx - 94, cy - 40);
+            size(&card.emblem, 40, 40);
+            card.header.pos(cx + 20, cy - 52);
+            card.tag.pos(cx + 20, cy - 29);
+            card.desc1.pos(cx, cy + 4);
+            card.desc2.pos(cx, cy + 30);
+            card.hint.pos(cx, cy + 66);
+        } else {
+            let cx = (idx as i64 - 1) * CARD_STEP;
+            card.card_btn.pos(cx, CARD_CY);
+            size(&card.card_btn, 256, 356);
+            card.emblem.pos(cx, CARD_TOP + 92);
+            size(&card.emblem, 60, 60);
+            card.header.pos(cx, CARD_TOP + 156);
+            card.tag.pos(cx, CARD_TOP + 178);
+            card.desc1.pos(cx, CARD_TOP + 238);
+            card.desc2.pos(cx, CARD_TOP + 264);
+            card.hint.pos(cx, CARD_TOP + 318);
+        }
+    }
+    let hide_y = if golden { CARD_CY + 220 } else { CARD_CY + 240 };
+    MINIMIZE_BTN.pos(0, hide_y);
+    MINIMIZE_LBL.pos(0, hide_y);
+    CARD_LAYOUT.store(mode, Relaxed);
+}
+
+/// Battlefield indicators for batch 4 shields, armor plates, kinetic charges,
+/// delayed damage and flagships.
+fn register_status_templates() {
+    const TEMPLATES: [&str; 5] = [
+        "Name=HexShield\nCategory=Vehicle,Infantry,Aircraft\nWhen1=AtLeast,Var:HexB4ShieldMax/1,1\nElement1=Bar,-16,-8,32,4,Var:HexB4Shield/Var:HexB4ShieldMax,#001018CC,0:#35C8FF\nElement2=Number,18,-12,Var:HexB4Shield/Var:HexB4ShieldMax,#35C8FF",
+        "Name=HexPlates\nCategory=Vehicle\nWhen1=AtLeast,Var:HexB4PlatesOn/1,1\nElement1=Bar,-16,12,20,4,Var:HexB4Plates/2,#101010CC,0:#D8D8D8\nElement2=Number,7,8,Var:HexB4Plates/2,#E8E8E8",
+        "Name=HexKinetic\nCategory=Vehicle\nWhen1=AtLeast,Var:HexB4KineticOn/1,1\nElement1=Bar,-16,20,20,4,Var:HexB4Kinetic/2,#101010CC,0:#C070FF\nElement2=Number,7,16,Var:HexB4Kinetic/2,#C070FF",
+        "Name=HexDelayed\nCategory=Vehicle,Infantry,Aircraft\nWhen1=AtLeast,Var:HexB4Delayed,1\nElement1=Number,-16,-24,Var:HexB4Delayed,#FF9A20",
+        "Name=HexFlagship\nCategory=Vehicle\nWhen1=AtLeast,Var:HexB4Flagship/1,1\nElement1=Bar,-20,-36,40,4,Var:HexB4Flagship/1,#302000CC,0:#FFD700\nElement2=Icon,-10,-56,20,20,hex_micro_ally.png",
+    ];
+    for t in TEMPLATES {
+        if client::StatusTemplates::set(t).is_err() {
+            vera20k_sdk::client::log("Hextech: failed to register battlefield status template");
+        }
+    }
+}
+
+fn flagship_label(value: i64) -> Line<16> {
+    let mut l = Line::<16>::new();
+    if value < 0 {
+        l.num(-value).text("s");
+    } else if value > 0 {
+        let mut buf = [0u8; 48];
+        let ty = TypeRef(value);
+        if let Ok(name) = client::name_of(NameKind::TechnoType, ty.id(), &mut buf) {
+            let short = match name.trim_ascii() {
+                "HTNK" => "犀牛",
+                "MTNK" => "灰熊",
+                "APOC" => "天启",
+                "LTNK" => "狂风",
+                "TTNK" => "磁暴",
+                "SREF" => "光棱",
+                "HTK" => "防空",
+                "FV" => "IFV",
+                "MGTK" => "幻影",
+                "V3" => "V3",
+                "SENGINEER" => "工程师",
+                "YTNK" => "加特林",
+                "CAOS" => "混沌",
+                "BFRT" => "堡垒",
+                "TNKD" => "歼击",
+                "SMCV" | "AMCV" | "PCV" => "基地",
+                "ROBO" => "遥控",
+                "SCHP" => "直升机",
+                other => other,
+            };
+            l.text(short);
+        } else {
+            l.text("旗舰");
+        }
+    } else {
+        l.text("待任命");
+    }
+    l
 }
 
 fn hide_draft_ui() {
@@ -1714,6 +1869,20 @@ fn render_hud(now: i32, me: House, is_spec: bool) {
                         HUD_SLOT_QLBLS[i].label(ql.as_str());
                         HUD_SLOT_QLBLS[i].show(true);
                     }
+                } else if aug_id == id::P35_FLAGSHIP {
+                    HUD_SLOT_QBARS[i].show(false);
+                    let l = flagship_label(VAR_FLAGSHIP_HUD.get_house(me).unwrap_or(0));
+                    HUD_SLOT_QLBLS[i].label(l.as_str());
+                    HUD_SLOT_QLBLS[i].show(true);
+                } else if aug_id == id::G33_MOBILIZATION {
+                    let cur = VAR_MOBILIZATION.get_house(me).unwrap_or(0).max(0);
+                    let target = i64::from(hextech_data::scale_cash(2000, econ_scale())).max(1);
+                    HUD_SLOT_QBARS[i].fill((cur * 100 / target) as i32);
+                    HUD_SLOT_QBARS[i].show(true);
+                    let mut l = Line::<16>::new();
+                    l.num(cur * 100 / target).text("%");
+                    HUD_SLOT_QLBLS[i].label(l.as_str());
+                    HUD_SLOT_QLBLS[i].show(true);
                 } else {
                     HUD_SLOT_QBARS[i].show(false);
                     HUD_SLOT_QLBLS[i].show(false);
@@ -3305,6 +3474,10 @@ fn on_hotkey(e: &ClientEventRecord) {
         send_pick(1);
     } else if id == HK_PICK3.load(Relaxed) {
         send_pick(2);
+    } else if id == HK_PICK4.load(Relaxed) {
+        send_pick(3);
+    } else if id == HK_PICK5.load(Relaxed) {
+        send_pick(4);
     } else if id == HK_REROLL1.load(Relaxed) {
         send_reroll(0);
     } else if id == HK_REROLL2.load(Relaxed) {
@@ -3342,7 +3515,9 @@ fn on_notify(e: &ClientEventRecord) {
     } else if NOTIFY_PICKED.is(e) && data.len() >= 3 {
         let mode = data[2];
         if mode < 2 {
-            EXPANDED.store(false, Relaxed);
+            let me = Client::viewer();
+            let golden = !me.is_none() && VAR_GOLDEN_STATE.get_house(me).unwrap_or(0) & 0xFF != 0;
+            EXPANDED.store(golden, Relaxed);
             PENDING_LOCK_ROUND.store(0, Relaxed);
         }
         let _ = Local::play_speech("EVA_UnitReady");
@@ -3612,8 +3787,20 @@ fn send_pick(slot: u8) {
     if round <= 0 || PENDING_LOCK_ROUND.load(Relaxed) == round {
         return;
     }
-    let packet = [msg::OP_PICK, round as u8, slot];
-    if Client::send_message(&packet).is_ok() {
+    let golden_state = VAR_GOLDEN_STATE.get_house(me).unwrap_or(0);
+    let stage = (golden_state & 0xFF) as u8;
+    let sent = if stage != 0 {
+        if slot >= 5 || (golden_state >> 32) & (1 << slot) != 0 {
+            return;
+        }
+        Client::send_message(&[msg::OP_GOLDEN_PICK, round as u8, slot, stage])
+    } else {
+        if slot >= 3 {
+            return;
+        }
+        Client::send_message(&[msg::OP_PICK, round as u8, slot])
+    };
+    if sent.is_ok() {
         PENDING_LOCK_ROUND.store(round, Relaxed);
     }
 }
@@ -3623,7 +3810,7 @@ fn send_reroll(slot: u8) {
     if me.is_none() || Client::is_spectator() {
         return;
     }
-    if slot >= 3 {
+    if slot >= 3 || VAR_GOLDEN_STATE.get_house(me).unwrap_or(0) & 0xFF != 0 {
         return;
     }
     let round = VAR_OFFER_ROUND.get_house(me).unwrap_or(0) as i32;

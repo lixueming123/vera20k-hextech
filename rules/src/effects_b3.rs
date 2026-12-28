@@ -608,6 +608,9 @@ pub fn is_p27_shielded(victim: Techno, now: i32) -> bool {
 
 /// Returns `true` if `wh` is any dedicated Hextech warhead exempt from procs/crits/leech/plunder.
 pub fn is_exempt_hex_warhead(wh: i32) -> bool {
+    if crate::effects_b4::is_b4_warhead(wh) {
+        return true;
+    }
     for name in [
         HEX_CHAIN_WH,
         HEX_BURST_WH,
@@ -626,6 +629,12 @@ pub fn is_exempt_hex_warhead(wh: i32) -> bool {
 /// - `S20_FLAK_NETWORK`: +35% vs Aircraft / Jumpjet / SiegeChopper / FloatingDisc
 /// - `G25_SHARPSHOOTER`: +50% infantry vs infantry, plus 20% execute (<50% HP non-hero, 15f CD)
 /// - `G27_QUEST_DEMOLITION` (completed): +35% vs buildings
+static G25_EXECUTED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+pub fn take_g25_execute() -> bool {
+    G25_EXECUTED.swap(0, Relaxed) != 0
+}
+
 pub fn apply_attacker_damage_b3(
     mut dmg: i64,
     attacker: Techno,
@@ -673,6 +682,7 @@ pub fn apply_attacker_damage_b3(
             && random(0, 99) < 20
         {
             dmg = dmg.max(victim_hp + 10);
+            G25_EXECUTED.store(1, Relaxed);
         }
     }
 
@@ -778,19 +788,34 @@ pub fn decide_fatal_unit(mut d: FatalDamageDecision) {
         || has(v_mask, id::G28_BLOOD_VENGEANCE)
         || has(v_mask, id::P23_TIME_REWIND);
     let need_killer = has(k_mask, id::P24_CHAIN_DETONATION);
-    if !need_victim && !need_killer {
+    // Both batches run in the same 20k decision. Sample disappearing data
+    // once and leave type classification and rewards to the frame callback.
+    crate::effects_b4::forget_unit(victim, victim_house, v_mask);
+    let need_b3 = need_victim || need_killer;
+    let mobilize = has(v_mask, id::G33_MOBILIZATION);
+    let need_b4 = !killer_house.is_none() && killer_house != victim_house
+        && (mobilize || has(k_mask, id::G32_SHARED_GLORY)
+            || has(k_mask, id::G34_AMMO_RECOVERY) || has(k_mask, id::P34_DELAYED_DAMAGE));
+    if !need_b3 && !need_b4 {
         return;
     }
 
     let Ok(ty) = victim.type_ref() else {
         return;
     };
-    let cat = object_category(victim);
     let cost = get(ty, Prop::Cost).unwrap_or(0).max(0) as u32;
+    let free = (need_b3 || mobilize) && (is_free_unit(victim) || is_free_slave_unit(victim));
+    if need_b4 {
+        crate::effects_b4::queue_death(ty, victim_house, killer, killer_house, cost as i32, free);
+    }
+    if !need_b3 {
+        return;
+    }
+    let cat = object_category(victim);
     let rank = get(victim, Prop::Rank).unwrap_or(0).clamp(0, 2) as u32;
     let strength = get(victim, Prop::Strength).unwrap_or(0).max(0) as i32;
     let mut flags = 0u32;
-    if is_free_unit(victim) || is_free_slave_unit(victim) {
+    if free {
         flags |= UF_FREE;
     }
     let is_air = cat == Some(Category::Aircraft)
@@ -917,6 +942,7 @@ pub fn on_building_spied(event: StockEvent) {
 
 /// `G23_MOBILE_ASSAULT`: passenger exited a non-garrison transport (`garrison == 0`).
 pub fn on_transport_exited(event: TransportExitedEvent) {
+    crate::effects_b4::on_transport_exit(event.passenger());
     if event.garrison() != 0 {
         return;
     }
@@ -1076,6 +1102,9 @@ pub fn flush_same_frame_b3(now: i32) {
             }
         }
         let _ = set(victim, Prop::Mission, Mission::Guard as i64);
+        if crate::effects_b4::any_active() {
+            crate::effects_b4::transfer_unit(victim, new_owner);
+        }
         apply_passive_modifiers(victim, Category::Vehicle, nslot.mask());
         let _ = Modifier::new(
             victim,
@@ -1364,19 +1393,12 @@ fn trigger_p24_detonation(
 
 // ------------------------------------------------------------ Periodic ticks
 
-/// Runs once per second (`frame % 15 == 0`) from `effects::tick_periodic`.
+/// Each house runs once per game second, offset from batches 1 and 2.
 pub fn tick_periodic_b3(now: i32) {
-    let slots = state::active_slots();
-    if slots.is_empty() {
-        return;
-    }
-
-    let start = (state::PERIODIC_B3_HOUSE_IDX.fetch_add(1, Relaxed) as usize) % slots.len();
-    for offset in 0..slots.len() {
+    for slot in state::periodic_slots(now, 8) {
         if budget_left() < 120_000 {
             break;
         }
-        let slot = &slots[(start + offset) % slots.len()];
         let house = slot.house();
         let mask = slot.mask();
         if mask.is_empty() || get(house, Prop::IsDefeated) == Ok(1) {
@@ -1441,7 +1463,7 @@ pub fn tick_periodic_b3(now: i32) {
         // `on_unit_promoted_b3` on `Event::PROMOTED`, deduplicated via `HexP26Cnt`).
         if has(mask, id::P26_QUEST_LEGEND_LEGION)
             && slot.p26_done.load(Relaxed) == 0
-            && now % 30 == 0
+            && (now / 15) % 2 == 0
         {
             seed_p26_existing_elites(slot);
         }
@@ -1489,7 +1511,7 @@ pub fn tick_periodic_b3(now: i32) {
     }
 
     // G29: Staggered Brothers in Arms aura scan (1 holding house per 15-frame tick, max 64 units).
-    if budget_left() >= 150_000 {
+    if state::periodic_phase(now, 14) && budget_left() >= 150_000 {
         tick_g29_ally_aura_staggered();
     }
 }
@@ -1497,9 +1519,9 @@ pub fn tick_periodic_b3(now: i32) {
 // ------------------------------------------------------------ S19 Oil Tycoon
 
 fn tick_s19_oil_derricks(house: House, now: i32) {
-    let mut buf = [0i64; 64];
+    let mut buf = [0i64; 16];
     let mut after = 0;
-    for _ in 0..4 {
+    for _ in 0..16 {
         if budget_left() < 100_000 {
             break;
         }
@@ -1805,9 +1827,9 @@ fn try_pay_g26_completion(house: House, bldg: Techno) {
 }
 
 fn tick_g26_defenses(house: House, do_heal: bool) {
-    let mut buf = [0i64; 64];
+    let mut buf = [0i64; 16];
     let mut after = 0;
-    for _ in 0..4 {
+    for _ in 0..16 {
         if budget_left() < 100_000 {
             break;
         }
@@ -1922,6 +1944,14 @@ fn tick_g29_ally_aura_staggered() {
 
         let mut own_units = [Techno(NO_HANDLE); 64];
         let mut own_coords = [(0i64, 0i64); 64];
+        // One bit per unit on this page. The coarse 5-cell strips discard
+        // distant pairs; wrapped strip indices can only add false positives,
+        // which the exact squared-distance check removes.
+        const RADIUS: i64 = 1280;
+        const RADIUS_SQ: i64 = RADIUS * RADIUS;
+        let strip = |v: i64| (v / RADIUS) as usize & 63;
+        let mut xs = [0u64; 64];
+        let mut ys = [0u64; 64];
         let mut own_buffed = [false; 64];
         let mut own_len = 0usize;
         let mut min_x = i64::MAX;
@@ -1941,6 +1971,11 @@ fn tick_g29_ally_aura_staggered() {
             };
             own_units[own_len] = u;
             own_coords[own_len] = (ux, uy);
+            let bit = 1u64 << own_len;
+            for delta in [-RADIUS, 0, RADIUS] {
+                xs[strip(ux + delta)] |= bit;
+                ys[strip(uy + delta)] |= bit;
+            }
             own_len += 1;
             if ux < min_x {
                 min_x = ux;
@@ -1959,9 +1994,6 @@ fn tick_g29_ally_aura_staggered() {
             return;
         }
 
-        // 5 cells = 1280 leptons.
-        const RADIUS: i64 = 1280;
-        const RADIUS_SQ: i64 = RADIUS * RADIUS;
         let pad_min_x = min_x - RADIUS;
         let pad_max_x = max_x + RADIUS;
         let pad_min_y = min_y - RADIUS;
@@ -1995,6 +2027,11 @@ fn tick_g29_ally_aura_staggered() {
                 let ally_batch_ok =
                     vera20k_sdk::get_many(&ally_buf[..m], &xy_props, &mut ally_xy).is_ok();
                 for j in 0..m {
+                    // A miss used to bypass the only budget check inside
+                    // this page, so 64 distant allies could cost 64x64 tests.
+                    if budget_left() < 105_000 {
+                        break;
+                    }
                     let ally_u = Techno(ally_buf[j]);
                     let (ax, ay) = if ally_batch_ok {
                         (ally_xy[j * 2], ally_xy[j * 2 + 1])
@@ -2008,7 +2045,10 @@ fn tick_g29_ally_aura_staggered() {
                         continue;
                     }
                     let mut matched = false;
-                    for i in 0..own_len {
+                    let mut candidates = xs[strip(ax)] & ys[strip(ay)];
+                    while candidates != 0 {
+                        let i = candidates.trailing_zeros() as usize;
+                        candidates &= candidates - 1;
                         let dx = own_coords[i].0 - ax;
                         let dy = own_coords[i].1 - ay;
                         if dx * dx + dy * dy <= RADIUS_SQ {
@@ -2232,9 +2272,9 @@ fn type_is_naval(ty: TypeRef) -> bool {
 fn seed_p26_existing_elites(slot: &HouseSlot) {
     let house = slot.house();
     let mut added = 0u32;
-    let mut buf = [0i64; 64];
+    let mut buf = [0i64; 16];
     let mut after = 0;
-    for _ in 0..8 {
+    for _ in 0..32 {
         if budget_left() < 100_000 {
             break;
         }
@@ -2350,7 +2390,7 @@ fn run_p31_orbital_supply(slot: &HouseSlot) {
             break;
         };
         for &raw in &buf[..n] {
-            if mcount >= 64 {
+            if mcount >= 64 || budget_left() < 95_000 {
                 break;
             }
             let u = Techno(raw);
@@ -2378,7 +2418,7 @@ fn run_p31_orbital_supply(slot: &HouseSlot) {
         let mut promoted = 0u8;
         let mut last_cell = Cell(NO_HANDLE);
         for &u in &mobile[..mcount] {
-            if promoted >= 3 {
+            if promoted >= 3 || budget_left() < 60_000 {
                 break;
             }
             if !is_trainable(u) {
@@ -2532,7 +2572,7 @@ fn run_p27_iron_pulse(slot: &HouseSlot, now: i32) -> bool {
     // Tuple: `(unit, hp_pct, tie_cost)`. Smaller `hp_pct` wins first (wounded < full-HP);
     // on ties (e.g. full-HP units), higher `tie_cost` wins so expensive combat units are shielded first.
     let mut best: [(Techno, i64, i64); 6] = [(Techno(NO_HANDLE), i64::MAX, -1); 6];
-    let mut buf = [0i64; 64];
+    let mut buf = [0i64; 16];
     let mut after = 0;
 
     let is_better = |pct_a: i64, cost_a: i64, pct_b: i64, cost_b: i64| -> bool {
@@ -2543,7 +2583,7 @@ fn run_p27_iron_pulse(slot: &HouseSlot, now: i32) -> bool {
         }
     };
 
-    for _ in 0..8 {
+    for _ in 0..32 {
         if budget_left() < 100_000 {
             break;
         }

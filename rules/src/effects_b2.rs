@@ -905,6 +905,7 @@ pub fn on_crushed(event: CrushedEvent) {
 
 /// G14 Counter Protocol — light/medium units mind-controlled from a G14 house break free after 20s (300 frames / 5s @ 60 TPS).
 pub fn on_mind_transfer(event: HouseTransferredEvent) {
+    crate::effects_b4::on_transfer(event);
     if event.mind_control() == 0 {
         return;
     }
@@ -950,6 +951,11 @@ pub fn on_hit_damage(event: TakeDamageEvent) {
 
     // Never re-trigger off chain, burst, reflect, orbital, or radiation-martyrdom warheads.
     let wh = event.warhead();
+    if crate::effects_b4::is_b4_warhead(wh)
+        || crate::effects_b4::consume_secondary(attacker, victim)
+    {
+        return;
+    }
     let chain_id = lookup(NameKind::Warhead, HEX_CHAIN_WH).unwrap_or(-2);
     let reflect_id = lookup(NameKind::Warhead, HEX_REFLECT_WH).unwrap_or(-3);
     let rad_id = lookup(NameKind::Warhead, HEX_RAD_DEATH_WH).unwrap_or(-4);
@@ -1248,34 +1254,10 @@ pub fn flush_same_frame_b2(now: i32) {
 
 /// Runs once per second (`frame % 15 == 0`) from `effects::tick_periodic`.
 pub fn tick_periodic_b2(now: i32) {
-    let slots = state::active_slots();
-    if slots.is_empty() {
-        return;
-    }
-    let mut any_miner_tracking = false;
-    let mut any_last_stand = false;
-
-    // Quick scan (zero host calls beyond checking masks) so `any_last_stand` stays
-    // accurate even if the loop below stops early on budget.
-    for slot in slots {
-        let mask = slot.mask();
-        if has(mask, id::G16_LAST_STAND) {
-            any_last_stand = true;
-        }
-        if has(mask, id::S12_VEIN_RESONANCE)
-            || has(mask, id::S25_SLAVE_CONTRACT)
-            || (has(mask, id::S17_QUEST_TYCOON) && slot.s17_done.load(Relaxed) == 0)
-        {
-            any_miner_tracking = true;
-        }
-    }
-
-    let start = (state::PERIODIC_B2_HOUSE_IDX.fetch_add(1, Relaxed) as usize) % slots.len();
-    for offset in 0..slots.len() {
+    for slot in state::periodic_slots(now, 4) {
         if budget_left() < 120_000 {
             break;
         }
-        let slot = &slots[(start + offset) % slots.len()];
         let house = slot.house();
         let mask = slot.mask();
         if mask.is_empty() || get(house, Prop::IsDefeated) == Ok(1) {
@@ -1335,13 +1317,16 @@ pub fn tick_periodic_b2(now: i32) {
         }
     }
 
-    if any_miner_tracking {
+    if state::periodic_phase(now, 3) && budget_left() >= 100_000 {
         state::prune_stale_miners(now);
     }
 
     // G16: Evaluate assets if anyone holds G16 (incremental on >6 house maps so 32-player
     // games never spike budget; full immediate refresh on <=6 house matches every 150 frames).
-    if any_last_stand && budget_left() >= 160_000 {
+    let slots = state::active_slots();
+    if state::periodic_phase(now, 4) && budget_left() >= 160_000
+        && slots.iter().any(|s| has(s.mask(), id::G16_LAST_STAND))
+    {
         let interval = if slots.len() > 6 {
             15
         } else {
@@ -1354,12 +1339,12 @@ pub fn tick_periodic_b2(now: i32) {
     }
 
     // G13: Staggered Wolf Pack scan (1 holding house per 15-frame tick, max 64 units/tick).
-    if budget_left() >= 150_000 {
+    if state::periodic_phase(now, 8) && budget_left() >= 150_000 {
         tick_wolf_pack_staggered();
     }
 
     // P21: Staggered Stasis Field scan (1 holding house per 15-frame tick, inverted building-cache check).
-    if budget_left() >= 150_000 {
+    if state::periodic_phase(now, 11) && budget_left() >= 150_000 {
         tick_stasis_field_staggered();
     }
 }
@@ -1385,6 +1370,9 @@ fn tick_miner_unloads(slot: &HouseSlot, now: i32) {
         let n = collect_owned_of_type(house, ty, &mut buf);
         let is_slav = type_name == "SLAV";
         for &raw in &buf[..n] {
+            if budget_left() < 85_000 {
+                break;
+            }
             let unit = Techno(raw);
             if let Ok(cur) = get(unit, Prop::Storage) {
                 let delta = state::update_miner_storage(unit, cur as i32, now);
@@ -1621,6 +1609,7 @@ fn upgrade_existing_power_plants(house: House, mask: AugmentMask) {
         if let Ok(ty) = TypeRef::techno_type(src) {
             let n = collect_owned_of_type(house, ty, &mut buf);
             for &raw in &buf[..n] {
+                if budget_left() < 100_000 { return; }
                 let _ = try_upgrade_power_plant(Techno(raw), house, mask);
             }
         }
@@ -1794,9 +1783,11 @@ fn run_wolf_pack_for_house(slot: &HouseSlot) {
 
 fn compute_house_assets(house: House) -> i64 {
     let mut total = get(house, Prop::Money).unwrap_or(0).max(0);
-    let mut buf = [0i64; 64];
+    // A page includes a Slaved rules lookup per object. Bound the work
+    // between budget checks without reducing the 512-object scan limit.
+    let mut buf = [0i64; 16];
     let mut after = 0;
-    for _ in 0..8 {
+    for _ in 0..32 {
         if budget_left() < 90_000 {
             break;
         }
@@ -2364,6 +2355,7 @@ fn run_stasis_field_for_house(house: House) {
             }
             let batch_ok = vera20k_sdk::get_many(&buf[..n], &unit_props, &mut props_buf).is_ok();
             for i in 0..n {
+                if budget_left() < 90_000 { return; }
                 let u = Techno(buf[i]);
                 let (cat, layer, ux, uy) = if batch_ok {
                     (

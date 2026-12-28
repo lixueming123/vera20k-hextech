@@ -50,6 +50,8 @@ pub mod msg {
     pub const OP_PICK: u8 = 1;
     /// `[OP_REROLL, round (1..=6), slot (0..=2)]` — rerolls a single card slot (LoL style).
     pub const OP_REROLL: u8 = 2;
+    /// `[OP_GOLDEN_PICK, round (1..=6), card (0..=4), stage (1..=2)]`
+    pub const OP_GOLDEN_PICK: u8 = 3;
     /// `[OP_DEBUG_GRANT, target_house_index, aug_id]` — single-player test grant (ignored in MP).
     pub const OP_DEBUG_GRANT: u8 = 10;
     /// `[OP_DEBUG_TRIGGER_ROUND, tier_override (0=plan, 1..=3), 0]` — single-player instant draft.
@@ -95,6 +97,24 @@ pub enum IconKind {
 
 pub const fn augment_icon_kind(aug_id: u8) -> IconKind {
     match aug_id {
+        id::S26_NARROW_ESCAPE => IconKind::Defense,
+        id::S27_FIRST_STRIKE => IconKind::Crit,
+        id::S28_PROTOTYPE => IconKind::Veteran,
+        id::S29_FRONTLINE_EXPRESS => IconKind::Tactics,
+        id::S30_SPARE_PARTS => IconKind::Defense,
+        id::S31_CLOSE_QUARTERS => IconKind::Offense,
+        id::G30_FOCUS_FIRE => IconKind::Tactics,
+        id::G31_ARMOR_PLATES => IconKind::Defense,
+        id::G32_SHARED_GLORY => IconKind::Veteran,
+        id::G33_MOBILIZATION => IconKind::Tech,
+        id::G34_AMMO_RECOVERY => IconKind::Offense,
+        id::G35_OVERKILL => IconKind::Crit,
+        id::P32_ENERGY_SHIELD => IconKind::Defense,
+        id::P33_DUAL_FIRE_CONTROL => IconKind::Offense,
+        id::P34_DELAYED_DAMAGE => IconKind::Psychic,
+        id::P35_FLAGSHIP => IconKind::Ally,
+        id::P36_GOLDEN_AGE => IconKind::Dice,
+        id::P37_KINETIC_SHELL => IconKind::Prism,
         id::S01_WAR_BONDS
         | id::S08_FIELD_SALVAGE
         | id::S12_VEIN_RESONANCE
@@ -299,6 +319,20 @@ pub mod var {
     pub const FRENZY_STACKS: &str = "HexFrenzy";
     /// Object Private: G20 Tesla Paralysis immunity expiry frame.
     pub const EMP_CD: &str = "HexEmpCd";
+    pub const FLAGSHIP_HUD: &str = "HexB4FlagHud";
+    pub const MOBILIZATION: &str = "HexB4Mobil";
+    pub const GOLDEN_CARDS: &str = "HexGoldenCards";
+    pub const GOLDEN_STATE: &str = "HexGoldenState";
+}
+
+pub const fn unpack_golden(packed: i64) -> [u8; 5] {
+    let mut out = [0u8; 5];
+    let mut i = 0;
+    while i < 5 {
+        out[i] = (packed >> (8 * i)) as u8;
+        i += 1;
+    }
+    out
 }
 
 /// Packs 4 scheduled round tiers (each 1..=3) into one `i64`.
@@ -683,7 +717,7 @@ mod tests {
 
     #[test]
     fn catalog_ids_and_lookup_are_unique() {
-        assert_eq!(AUGMENTS.len(), 83);
+        assert_eq!(AUGMENTS.len(), 101);
         let mut silver = 0;
         let mut gold = 0;
         let mut prism = 0;
@@ -707,11 +741,12 @@ mod tests {
                 Tier::Prismatic => prism += 1,
             }
         }
-        assert_eq!((silver, gold, prism), (25, 28, 30));
+        assert_eq!((silver, gold, prism), (31, 34, 36));
         assert!(by_id(0).is_none());
         assert!(by_id(11).is_none()); // retired G03
         assert!(by_id(38).is_none()); // retired P15 Encore Draft
-        assert!(by_id(86).is_none());
+        assert!(by_id(86).is_some());
+        assert!(by_id(104).is_none());
     }
 
     #[test]

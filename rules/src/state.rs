@@ -318,15 +318,12 @@ pub static TRIG_FATAL_UNIT: AtomicI64 = AtomicI64::new(NO_HANDLE);
 /// Cached once at scenario start: `1` if map has at least one cash-producing tech building (`S19`).
 pub static MAP_HAS_CASH_TECH_BLDG: AtomicU32 = AtomicU32::new(0);
 
-/// Round-robin house indices for staggered periodic scans (`G13`, `G16`, `G29`, `P21`, general ticks).
+/// Round-robin house indices for staggered periodic scans (`G13`, `G16`, `G29`, `P21`).
 pub static G13_HOUSE_IDX: AtomicU32 = AtomicU32::new(0);
 pub static G29_HOUSE_IDX: AtomicU32 = AtomicU32::new(0);
 pub static P21_HOUSE_IDX: AtomicU32 = AtomicU32::new(0);
 pub static G16_LAST_EVAL: AtomicI32 = AtomicI32::new(0);
 pub static G16_ASSET_CURSOR: AtomicU32 = AtomicU32::new(0);
-pub static PERIODIC_HOUSE_IDX: AtomicU32 = AtomicU32::new(0);
-pub static PERIODIC_B2_HOUSE_IDX: AtomicU32 = AtomicU32::new(0);
-pub static PERIODIC_B3_HOUSE_IDX: AtomicU32 = AtomicU32::new(0);
 
 /// Resolved superweapon warhead IDs for `G14` / `P18` (loaded from Rules at start).
 const SW_WH_CAP: usize = 8;
@@ -617,39 +614,43 @@ const MINER_CAP: usize = 256;
 static MINER_HANDLE: [AtomicI64; MINER_CAP] = [const { AtomicI64::new(NO_HANDLE) }; MINER_CAP];
 static MINER_STORAGE: [AtomicI32; MINER_CAP] = [const { AtomicI32::new(0) }; MINER_CAP];
 static MINER_SEEN_FRAME: [AtomicI32; MINER_CAP] = [const { AtomicI32::new(0) }; MINER_CAP];
+static MINER_LEN: AtomicU32 = AtomicU32::new(0);
 
 /// Updates tracked storage for a live harvester/slave and returns the positive
 /// decrease in bales (`prev - current`) when `prev > current`.
 pub fn update_miner_storage(unit: Techno, current: i32, now: i32) -> i32 {
-    let mut empty_idx = None;
-    for i in 0..MINER_CAP {
+    let len = MINER_LEN.load(Relaxed) as usize;
+    for i in 0..len {
         let h = MINER_HANDLE[i].load(Relaxed);
         if h == unit.0 {
             let prev = MINER_STORAGE[i].swap(current, Relaxed);
             MINER_SEEN_FRAME[i].store(now, Relaxed);
             return (prev - current).max(0);
         }
-        if empty_idx.is_none() && (h == NO_HANDLE || now - MINER_SEEN_FRAME[i].load(Relaxed) > 45)
-        {
-            empty_idx = Some(i);
-        }
     }
-    if let Some(i) = empty_idx {
-        MINER_HANDLE[i].store(unit.0, Relaxed);
-        MINER_STORAGE[i].store(current, Relaxed);
-        MINER_SEEN_FRAME[i].store(now, Relaxed);
+    if len < MINER_CAP {
+        MINER_HANDLE[len].store(unit.0, Relaxed);
+        MINER_STORAGE[len].store(current, Relaxed);
+        MINER_SEEN_FRAME[len].store(now, Relaxed);
+        MINER_LEN.store((len + 1) as u32, Relaxed);
     }
     0
 }
 
 pub fn prune_stale_miners(now: i32) {
-    for i in 0..MINER_CAP {
-        let h = MINER_HANDLE[i].load(Relaxed);
-        if h != NO_HANDLE && now - MINER_SEEN_FRAME[i].load(Relaxed) > 45 {
-            MINER_HANDLE[i].store(NO_HANDLE, Relaxed);
-            MINER_STORAGE[i].store(0, Relaxed);
+    let mut len = MINER_LEN.load(Relaxed) as usize;
+    let mut i = 0;
+    while i < len {
+        if now - MINER_SEEN_FRAME[i].load(Relaxed) > 45 {
+            len -= 1;
+            MINER_HANDLE[i].store(MINER_HANDLE[len].load(Relaxed), Relaxed);
+            MINER_STORAGE[i].store(MINER_STORAGE[len].load(Relaxed), Relaxed);
+            MINER_SEEN_FRAME[i].store(MINER_SEEN_FRAME[len].load(Relaxed), Relaxed);
+        } else {
+            i += 1;
         }
     }
+    MINER_LEN.store(len as u32, Relaxed);
 }
 
 /// Queue of berserk-tracked units (P07) so we can cleanly strip the red tint
@@ -669,6 +670,7 @@ static LIMBO_LEN: AtomicU32 = AtomicU32::new(0);
 /// returns `Status::Gone` on a dead object during `Event::KILLED`.
 const FREE_CAP: usize = 512;
 static FREE_HANDLES: [AtomicI64; FREE_CAP] = [const { AtomicI64::new(NO_HANDLE) }; FREE_CAP];
+static FREE_LEN: AtomicU32 = AtomicU32::new(0);
 static FREE_CURSOR: AtomicU32 = AtomicU32::new(0);
 
 /// Cached list of non-multiplayer / unbuildable TechnoTypes for `P14_SECRET_PROTOCOL`.
@@ -785,6 +787,26 @@ pub fn active_slots() -> &'static [HouseSlot] {
     &HOUSES[..n]
 }
 
+/// Each batch visits each house once per 15 frames. On large maps use the
+/// twelve non-draft frames and offset batches so a single army's scans don't
+/// coincide. Keep the original frame boundary for small matches.
+pub fn periodic_slots(now: i32, offset: usize) -> &'static [HouseSlot] {
+    let slots = active_slots();
+    if slots.len() <= 6 {
+        return if now % 15 == 0 { slots } else { &[] };
+    }
+    let phase = now as usize % 15;
+    if phase % 5 == 0 {
+        return &[];
+    }
+    let bucket = (phase - phase / 5 - 1 + offset) % 12;
+    &slots[bucket * slots.len() / 12..(bucket + 1) * slots.len() / 12]
+}
+
+pub fn periodic_phase(now: i32, phase: i32) -> bool {
+    now % 15 == if active_slots().len() <= 6 { 0 } else { phase }
+}
+
 /// Returns `true` only in single-player skirmish matches (strictly 1 human house).
 pub fn is_single_player() -> bool {
     let mut humans = 0usize;
@@ -812,6 +834,7 @@ pub fn enable_lazy_trigger_for(aug_id: u8) {
             let _ = TriggerRef(h).set_enabled(true);
         }
     };
+    crate::effects_b4::enable_triggers(aug_id);
     match aug_id {
         id::P02_DOUBLE_SALVO | id::P10_IRON_TIDE | id::P11_PRISM_MATRIX => {
             enable(TRIG_SALVO_FIRE.load(Relaxed));
@@ -1008,32 +1031,38 @@ static UQ_CELL: [AtomicI64; B3_UNIT_Q_CAP] = [const { AtomicI64::new(NO_HANDLE) 
 static UQ_POSX: [AtomicI32; B3_UNIT_Q_CAP] = [const { AtomicI32::new(0) }; B3_UNIT_Q_CAP];
 static UQ_POSY: [AtomicI32; B3_UNIT_Q_CAP] = [const { AtomicI32::new(0) }; B3_UNIT_Q_CAP];
 static UQ_LEN: AtomicU32 = AtomicU32::new(0);
+static UQ_HEAD: AtomicU32 = AtomicU32::new(0);
 
 pub fn queue_unit_fatal(s: UnitFatalSample) {
     let len = UQ_LEN.load(Relaxed) as usize;
     if len < B3_UNIT_Q_CAP {
-        UQ_VHANDLE[len].store(s.victim_handle, Relaxed);
-        UQ_VHOUSE[len].store(s.victim_house.0, Relaxed);
-        UQ_KHOUSE[len].store(s.killer_house.0, Relaxed);
-        UQ_KUNIT[len].store(s.killer_unit.0, Relaxed);
-        UQ_TY[len].store(s.ty.0, Relaxed);
-        UQ_RANK[len].store(s.rank, Relaxed);
-        UQ_COST[len].store(s.cost, Relaxed);
-        UQ_STR[len].store(s.strength, Relaxed);
-        UQ_FLAGS[len].store(s.flags, Relaxed);
-        UQ_CELL[len].store(s.cell.0, Relaxed);
-        UQ_POSX[len].store(s.pos_x, Relaxed);
-        UQ_POSY[len].store(s.pos_y, Relaxed);
+        let i = (UQ_HEAD.load(Relaxed) as usize + len) % B3_UNIT_Q_CAP;
+        UQ_VHANDLE[i].store(s.victim_handle, Relaxed);
+        UQ_VHOUSE[i].store(s.victim_house.0, Relaxed);
+        UQ_KHOUSE[i].store(s.killer_house.0, Relaxed);
+        UQ_KUNIT[i].store(s.killer_unit.0, Relaxed);
+        UQ_TY[i].store(s.ty.0, Relaxed);
+        UQ_RANK[i].store(s.rank, Relaxed);
+        UQ_COST[i].store(s.cost, Relaxed);
+        UQ_STR[i].store(s.strength, Relaxed);
+        UQ_FLAGS[i].store(s.flags, Relaxed);
+        UQ_CELL[i].store(s.cell.0, Relaxed);
+        UQ_POSX[i].store(s.pos_x, Relaxed);
+        UQ_POSY[i].store(s.pos_y, Relaxed);
         UQ_LEN.store((len + 1) as u32, Relaxed);
     }
 }
 
 pub fn drain_unit_fatals(mut f: impl FnMut(UnitFatalSample)) {
-    let len = (UQ_LEN.swap(0, Relaxed) as usize).min(B3_UNIT_Q_CAP);
-    if len == 0 {
-        return;
-    }
-    for i in 0..len {
+    // Keep unprocessed G28/P24 effects in FIFO order after a mass casualty.
+    // Deaths caused by this batch of explosions belong to the next frame.
+    for _ in 0..UQ_LEN.load(Relaxed) {
+        if budget_left() < 165_000 {
+            break;
+        }
+        let i = UQ_HEAD.load(Relaxed) as usize;
+        UQ_HEAD.store(((i + 1) % B3_UNIT_Q_CAP) as u32, Relaxed);
+        UQ_LEN.fetch_sub(1, Relaxed);
         let vh = UQ_VHANDLE[i].swap(NO_HANDLE, Relaxed);
         let vhouse = House(UQ_VHOUSE[i].swap(NO_HANDLE, Relaxed));
         let khouse = House(UQ_KHOUSE[i].swap(NO_HANDLE, Relaxed));
@@ -1419,37 +1448,30 @@ pub fn record_free_unit(unit: Techno) {
     if unit.is_none() || is_free_unit_cached(unit) {
         return;
     }
-    for slot in &FREE_HANDLES {
-        if slot.load(Relaxed) == NO_HANDLE {
-            slot.store(unit.0, Relaxed);
-            return;
-        }
-    }
-    let idx = (FREE_CURSOR.fetch_add(1, Relaxed) as usize) % FREE_CAP;
+    let len = FREE_LEN.load(Relaxed) as usize;
+    let idx = if len < FREE_CAP {
+        FREE_LEN.store((len + 1) as u32, Relaxed);
+        len
+    } else {
+        (FREE_CURSOR.fetch_add(1, Relaxed) as usize) % FREE_CAP
+    };
     FREE_HANDLES[idx].store(unit.0, Relaxed);
 }
 
-pub fn is_free_unit_cached(unit: Techno) -> bool {
-    if unit.is_none() {
-        return false;
-    }
-    for slot in &FREE_HANDLES {
-        if slot.load(Relaxed) == unit.0 {
-            return true;
-        }
-    }
-    false
+fn free_index(unit: Techno) -> Option<usize> {
+    let len = FREE_LEN.load(Relaxed) as usize;
+    FREE_HANDLES[..len].iter().position(|slot| slot.load(Relaxed) == unit.0)
 }
 
-pub fn clear_free_unit(unit: Techno) {
-    if unit.is_none() {
-        return;
-    }
-    for slot in &FREE_HANDLES {
-        if slot.load(Relaxed) == unit.0 {
-            slot.store(NO_HANDLE, Relaxed);
-        }
-    }
+pub fn is_free_unit_cached(unit: Techno) -> bool {
+    free_index(unit).is_some()
+}
+
+pub fn take_free_unit(unit: Techno) -> bool {
+    let Some(i) = free_index(unit) else { return false };
+    let last = FREE_LEN.fetch_sub(1, Relaxed) as usize - 1;
+    FREE_HANDLES[i].store(FREE_HANDLES[last].load(Relaxed), Relaxed);
+    true
 }
 
 pub fn push_non_playable_type(ty: TypeRef) {

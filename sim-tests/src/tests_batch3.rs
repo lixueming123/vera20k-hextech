@@ -348,10 +348,16 @@ fn g27_demolition_g28_vengeance_g29_allies_p23_to_p29() {
         "P24 chain detonation damages or kills nearby enemy"
     );
 
-    // G28 Blood Vengeance + P23 Time Rewind when dying_friend is killed.
+    // P27 also shields full-health tanks for 210 frames. A blocked hit must
+    // not trigger G28/P23; deliver the fatal hit once that pulse expires.
+    let before = m.health(dying_friend);
+    m.deal_damage(dying_friend, 5000, None, "AP");
+    assert_eq!(m.health(dying_friend), before);
+    m.tick_n(215);
     let mtnk_before = m.count_type(m.human, "MTNK");
     m.deal_damage(dying_friend, 5000, None, "AP");
     m.tick_n(4);
+    assert!(!m.is_alive(dying_friend), "G28 requires a death");
     assert!(m.stat_f64(ally1, Stat::Firepower) >= 1.06, "G28 grants vengeance firepower stack");
 
     // Advance 3165 frames (210 game sec) -> P23 revives the dead MTNK!

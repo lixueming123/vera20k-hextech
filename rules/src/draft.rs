@@ -93,6 +93,25 @@ pub fn tick_draft_staggered(now: i32) {
         if pending_round <= 0 {
             continue;
         }
+        if crate::golden::active(house) {
+            if !slot.is_human() {
+                let due = slot.ai_pick_frame.load(Relaxed);
+                if due > 0 && now >= due {
+                    if ai_committed >= 2 || budget_left() < 200_000 {
+                        continue;
+                    }
+                    slot.ai_pick_frame.store(0, Relaxed);
+                    crate::golden::auto_pick(house);
+                    ai_committed += 1;
+                }
+            } else {
+                let deadline = OFFER_DEADLINE.get(house).unwrap_or(0) as i32;
+                if deadline > 0 && now >= deadline {
+                    crate::golden::auto_pick(house);
+                }
+            }
+            continue;
+        }
         if !slot.is_human() {
             let due = slot.ai_pick_frame.load(Relaxed);
             if due > 0 && now >= due {
@@ -127,6 +146,12 @@ pub fn tick_draft(now: i32) {
     }
 }
 
+/// AI auto-pick delay after an offer opens: random 1–5 game seconds.
+/// 15 logic frames = 1 game second.
+pub(crate) fn schedule_ai_pick(slot: &HouseSlot, now: i32) {
+    slot.ai_pick_frame.store(now + random(15, 75), Relaxed);
+}
+
 fn per_slot_rerolls_for(mask: AugmentMask) -> [u8; 3] {
     let base = if mask.has(id::S10_DICE_MANIAC) {
         FREE_REROLLS_PER_SLOT + DICE_MANIAC_BONUS_REROLLS
@@ -142,6 +167,7 @@ fn open_offer_for_slot(slot: &HouseSlot, round_num: u8, tier: Tier, now: i32) {
     let prev = OFFER_ROUND.get(house).unwrap_or(0);
     if prev > 0 {
         commit_pick(house, prev as u8, 0, true);
+        crate::golden::finish_all(house);
     }
     let cards = roll_three_cards(tier, round_num, slot, !slot.is_human(), [0, 0, 0]);
     let packed = pack_offer(cards, tier);
@@ -154,7 +180,7 @@ fn open_offer_for_slot(slot: &HouseSlot, round_num: u8, tier: Tier, now: i32) {
         let payload = [round_num, tier as u8, cards[0], cards[1], cards[2]];
         let _ = HEX_OFFER.send(house, &payload);
     } else {
-        slot.ai_pick_frame.store(now + random(15, 35), Relaxed);
+        schedule_ai_pick(slot, now);
     }
 }
 
@@ -191,6 +217,9 @@ fn open_round(round_num: u8, now: i32) {
 
 /// Validates and applies a player's `OP_PICK` message.
 pub fn handle_pick_msg(sender: House, round_num: u8, slot_idx: u8) {
+    if crate::golden::active(sender) {
+        return;
+    }
     if slot_idx >= 3 || round_num == 0 || (round_num as usize) > MAX_ROUNDS {
         return;
     }
@@ -205,6 +234,9 @@ pub fn handle_pick_msg(sender: House, round_num: u8, slot_idx: u8) {
 
 /// Validates and applies a player's `OP_REROLL` message for a single card slot.
 pub fn handle_reroll_msg(sender: House, round_num: u8, slot_idx: u8) {
+    if crate::golden::active(sender) {
+        return;
+    }
     if slot_idx >= 3 || round_num == 0 || (round_num as usize) > MAX_ROUNDS {
         return;
     }
@@ -391,6 +423,7 @@ fn is_excluded_from_wheel_of_fate(aug_id: u8, round: u8) -> bool {
             | id::S22_WAR_LOAN
             | id::G17_ALCHEMY_TRANSMUTE
             | id::P29_WHEEL_OF_FATE
+            | id::P36_GOLDEN_AGE
     ) || (round >= BASE_ROUNDS as u8 && aug_id == id::S10_DICE_MANIAC)
 }
 
@@ -457,6 +490,10 @@ fn commit_pick(house: House, round_num: u8, slot_idx: usize, auto_picked: bool) 
     let Some(slot) = state::slot_of(house) else {
         return;
     };
+    if crate::golden::active(house) {
+        crate::golden::finish_all(house);
+        return;
+    }
     let (cards, _) = unpack_offer(OFFER_CARDS.get(house).unwrap_or(0));
     let picked_id = cards.get(slot_idx).copied().unwrap_or(0);
     let _ = OFFER_ROUND.set(house, 0);
@@ -480,7 +517,10 @@ fn commit_pick(house: House, round_num: u8, slot_idx: usize, auto_picked: bool) 
     } else {
         existing.iter().position(|&p| p == 0).unwrap_or(preferred)
     };
-    let fate_subs = if aug_id == id::P29_WHEEL_OF_FATE {
+    let fate_subs = if aug_id == id::P36_GOLDEN_AGE {
+        crate::golden::open(slot, round_num, round_idx);
+        [0, 0]
+    } else if aug_id == id::P29_WHEEL_OF_FATE {
         apply_wheel_of_fate(slot, round_idx, round_num, true)
     } else {
         let packed = slot.record_pick(round_idx, aug_id);
@@ -546,6 +586,11 @@ pub fn handle_debug_grant(sender: House, target_house_idx: u8, requested_id: u8)
         return;
     }
 
+    if requested_id == id::P36_GOLDEN_AGE || requested_id == id::G17_ALCHEMY_TRANSMUTE {
+        if crate::golden::active(target_house) {
+            crate::golden::finish_all(target_house);
+        }
+    }
     let existing = target.picked();
     let slot_idx = existing
         .iter()
@@ -561,7 +606,20 @@ pub fn handle_debug_grant(sender: House, target_house_idx: u8, requested_id: u8)
         return;
     };
 
-    let fate_subs = if aug_id == id::P29_WHEEL_OF_FATE {
+    let fate_subs = if aug_id == id::P36_GOLDEN_AGE {
+        if OFFER_ROUND.get(target_house).unwrap_or(0) > 0 {
+            let prev = OFFER_ROUND.get(target_house).unwrap_or(0) as u8;
+            commit_pick(target_house, prev, 0, true);
+        }
+        let p = target.picked();
+        let idx = p.iter().position(|&c| c == 0).unwrap_or(MAX_ROUNDS - 1);
+        let round = (state::STARTED_ROUND.load(Relaxed) as u8).max(1);
+        crate::golden::open(target, round, idx);
+        if !target.is_human() {
+            crate::golden::finish_all(target_house);
+        }
+        [0, 0]
+    } else if aug_id == id::P29_WHEEL_OF_FATE {
         apply_wheel_of_fate(target, slot_idx, (slot_idx + 1) as u8, false)
     } else {
         let packed = target.record_pick(slot_idx, aug_id);
@@ -628,7 +686,7 @@ fn effective_round(round_num: u8) -> u8 {
 
 /// Per-house draft context computed ONCE before rolling cards (never inside the
 /// `weighted_pick` inner loop, avoiding O(N^2) host queries on 32-player maps!).
-struct DraftCtx {
+pub(crate) struct DraftCtx {
     round: u8,
     map_has_oil: bool,
     owns_shipyard: bool,
@@ -641,7 +699,7 @@ struct DraftCtx {
 }
 
 impl DraftCtx {
-    fn compute(tier: Tier, round_num: u8, slot: &HouseSlot, for_ai: bool) -> Self {
+    pub(crate) fn compute(tier: Tier, round_num: u8, slot: &HouseSlot, for_ai: bool) -> Self {
         let is_silver = tier == Tier::Silver;
         let is_gold = tier == Tier::Gold;
         let round = effective_round(round_num);
@@ -697,7 +755,7 @@ impl DraftCtx {
 }
 
 /// Round-gate and conditional eligibility check (`min_round` + `S19`/`G19`/`G24`/`G29`).
-fn eligible(def: &AugmentDef, ctx: &DraftCtx) -> bool {
+pub(crate) fn eligible(def: &AugmentDef, ctx: &DraftCtx) -> bool {
     if ctx.round < def.min_round {
         return false;
     }
@@ -711,7 +769,7 @@ fn eligible(def: &AugmentDef, ctx: &DraftCtx) -> bool {
 }
 
 /// Dynamic draft weight supporting context-aware AI choices for `S20`, `G14`, `G16`, and `G24`.
-fn effective_weight(def: &AugmentDef, slot: &HouseSlot, ctx: &DraftCtx, for_ai: bool) -> u16 {
+pub(crate) fn effective_weight(def: &AugmentDef, slot: &HouseSlot, ctx: &DraftCtx, for_ai: bool) -> u16 {
     if !for_ai {
         return def.weight;
     }
@@ -803,7 +861,7 @@ fn pick_best_for_ai(cards: [u8; 3], slot: &HouseSlot, ctx: &DraftCtx) -> usize {
 }
 
 /// Bitwise union of `excl_mask` across all augments currently owned by the house.
-fn excluded_bits_of(owned_mask: AugmentMask) -> u16 {
+pub(crate) fn excluded_bits_of(owned_mask: AugmentMask) -> u16 {
     let mut bits = 0u16;
     for def in &AUGMENTS {
         if owned_mask.has(def.id) {
@@ -876,6 +934,9 @@ fn weighted_pick(
         if def.id == avoid[0] || def.id == avoid[1] || def.id == avoid[2] {
             continue;
         }
+        if def.id == id::P36_GOLDEN_AGE && !crate::golden::available(slot) {
+            continue;
+        }
         if !eligible(def, ctx) {
             continue;
         }
@@ -899,6 +960,9 @@ fn weighted_pick(
             continue;
         }
         if def.id == avoid[0] || def.id == avoid[1] || def.id == avoid[2] {
+            continue;
+        }
+        if def.id == id::P36_GOLDEN_AGE && !crate::golden::available(slot) {
             continue;
         }
         if !eligible(def, ctx) {

@@ -952,12 +952,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
-name = "pkg-config"
-version = "0.3.34"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
-
-[[package]]
 name = "png"
 version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1471,7 +1465,6 @@ dependencies = [
  "thiserror",
  "vera20k-rules",
  "vera20k-util",
- "vera20k-values",
 ]
 
 [[package]]
@@ -1489,7 +1482,6 @@ dependencies = [
  "thiserror",
  "vera20k-assets",
  "vera20k-util",
- "vera20k-values",
 ]
 
 [[package]]
@@ -1511,7 +1503,6 @@ dependencies = [
  "vera20k-sim-execution",
  "vera20k-sim-storage",
  "vera20k-util",
- "vera20k-values",
 ]
 
 [[package]]
@@ -1524,31 +1515,6 @@ dependencies = [
  "vera20k-sim-base",
  "vera20k-sim-pathfinding",
  "vera20k-util",
-]
-
-[[package]]
-name = "vera20k-sim-combat-core"
-version = "0.1.0"
-dependencies = [
- "vera20k-assets",
- "vera20k-map",
- "vera20k-rules",
- "vera20k-sim-base",
- "vera20k-sim-bridge",
- "vera20k-sim-pathfinding",
- "vera20k-sim-storage",
- "vera20k-sim-world",
- "vera20k-util",
-]
-
-[[package]]
-name = "vera20k-sim-command"
-version = "0.1.0"
-dependencies = [
- "serde",
- "thiserror",
- "vera20k-util",
- "vera20k-values",
 ]
 
 [[package]]
@@ -1686,8 +1652,6 @@ dependencies = [
  "vera20k-rules",
  "vera20k-sim-base",
  "vera20k-sim-bridge",
- "vera20k-sim-combat-core",
- "vera20k-sim-command",
  "vera20k-sim-formations",
  "vera20k-sim-movement-core",
  "vera20k-sim-order",
@@ -1712,7 +1676,6 @@ dependencies = [
  "same-file",
  "serde",
  "serde_json",
- "tempfile",
  "thiserror",
  "vera20k-assets",
  "vera20k-map",
@@ -1724,7 +1687,6 @@ dependencies = [
  "vera20k-sim-world",
  "vera20k-skirmish-launch",
  "vera20k-util",
- "zstd",
 ]
 
 [[package]]
@@ -1774,7 +1736,6 @@ dependencies = [
  "vera20k-rules",
  "vera20k-sim-base",
  "vera20k-sim-bridge",
- "vera20k-sim-command",
  "vera20k-sim-pathfinding",
  "vera20k-sim-storage",
  "vera20k-sim-tracks",
@@ -1792,7 +1753,6 @@ dependencies = [
  "vera20k-rules",
  "vera20k-sim-base",
  "vera20k-util",
- "vera20k-values",
 ]
 
 [[package]]
@@ -1811,13 +1771,6 @@ dependencies = [
  "thiserror",
  "winapi-util",
  "zip",
-]
-
-[[package]]
-name = "vera20k-values"
-version = "0.1.0"
-dependencies = [
- "serde",
 ]
 
 [[package]]
@@ -1841,7 +1794,6 @@ name = "vera20k-wasm-ext-abi"
 version = "0.1.0"
 dependencies = [
  "serde",
- "vera20k-values",
 ]
 
 [[package]]
@@ -2284,31 +2236,3 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[package]]
-name = "zstd"
-version = "0.13.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e91ee311a569c327171651566e07972200e76fcfe2242a4fa446149a3881c08a"
-dependencies = [
- "zstd-safe",
-]
-
-[[package]]
-name = "zstd-safe"
-version = "7.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f49c4d5f0abb602a93fb8736af2a4f4dd9512e36f7f570d66e65ff867ed3b9d"
-dependencies = [
- "zstd-sys",
-]
-
-[[package]]
-name = "zstd-sys"
-version = "2.0.16+zstd.1.5.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91e19ebc2adc8f83e43039e79776e3fda8ca919132d68a1fed6a5faca2683748"
-dependencies = [
- "cc",
- "pkg-config",
-]

@@ -1,4 +1,4 @@
-//! Complete 83-card Hextech Augment catalog v2.0 (25 Silver, 28 Gold, 30 Prismatic).
+//! Complete 101-card Hextech Augment catalog v2.0 (31 Silver, 34 Gold, 36 Prismatic).
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -47,11 +47,13 @@ pub mod excl {
     pub const BASICS_SECRET: u16 = 1 << 5;
     /// `P22 Back to Basics` <-> `G24 Superweapon Overload`
     pub const BASICS_SW_OVERLOAD: u16 = 1 << 6;
+    /// `P02 Double Salvo` <-> `P33 Dual Fire Control`
+    pub const SALVO_DUAL_FIRE: u16 = 1 << 7;
     pub const BACK_TO_BASICS_ALL: u16 =
         BASICS_IRON | BASICS_AIR | BASICS_ARMS | BASICS_SECRET | BASICS_SW_OVERLOAD;
 }
 
-/// Stable numeric IDs for all 83 augments (`1..=85`; IDs 11 and 38 retired).
+/// Stable numeric IDs for all 101 augments (`1..=103`; IDs 11 and 38 retired).
 /// IDs `1..=61` are preserved verbatim for backward compatibility with v1.0 saves.
 pub mod id {
     // Batch 1 Silver (1..=8, 28..=30)
@@ -166,6 +168,26 @@ pub mod id {
     pub const P29_WHEEL_OF_FATE: u8 = 83;
     pub const P30_FORCE_REQUISITION: u8 = 84;
     pub const P31_ORBITAL_SUPPLY: u8 = 85;
+
+    // Batch 4 (86..=103)
+    pub const S26_NARROW_ESCAPE: u8 = 86;
+    pub const S27_FIRST_STRIKE: u8 = 87;
+    pub const S28_PROTOTYPE: u8 = 88;
+    pub const S29_FRONTLINE_EXPRESS: u8 = 89;
+    pub const S30_SPARE_PARTS: u8 = 90;
+    pub const S31_CLOSE_QUARTERS: u8 = 91;
+    pub const G30_FOCUS_FIRE: u8 = 92;
+    pub const G31_ARMOR_PLATES: u8 = 93;
+    pub const G32_SHARED_GLORY: u8 = 94;
+    pub const G33_MOBILIZATION: u8 = 95;
+    pub const G34_AMMO_RECOVERY: u8 = 96;
+    pub const G35_OVERKILL: u8 = 97;
+    pub const P32_ENERGY_SHIELD: u8 = 98;
+    pub const P33_DUAL_FIRE_CONTROL: u8 = 99;
+    pub const P34_DELAYED_DAMAGE: u8 = 100;
+    pub const P35_FLAGSHIP: u8 = 101;
+    pub const P36_GOLDEN_AGE: u8 = 102;
+    pub const P37_KINETIC_SHELL: u8 = 103;
 }
 
 /// Faction restriction for an augment (`Any` = all factions).
@@ -199,7 +221,7 @@ pub struct AugmentDef {
     pub excl_mask: u16,
 }
 
-pub const AUGMENTS: [AugmentDef; 83] = [
+pub const AUGMENTS: [AugmentDef; 101] = [
     // ======================== SILVER (1..=8) ========================
     AugmentDef {
         id: id::S01_WAR_BONDS,
@@ -422,7 +444,7 @@ pub const AUGMENTS: [AugmentDef; 83] = [
         tag: "规则改写",
         weight: 100,
         ai_weight: 115,
-        excl_mask: excl::NONE,
+        excl_mask: excl::SALVO_DUAL_FIRE,
     },
     AugmentDef {
         id: id::P03_SECOND_WIND,
@@ -1290,6 +1312,241 @@ pub const AUGMENTS: [AugmentDef; 83] = [
         desc_line1: "每 60 秒向前线空投 1 次原版风味补给",
         desc_line2: "3单位升1级 / 6单位永久攻防+25% / $2000~2900",
         tag: "补给",
+        weight: 100,
+        ai_weight: 100,
+        excl_mask: excl::NONE,
+    },
+    // ======================== BATCH 4 (86..=103) ========================
+    AugmentDef {
+        id: id::S26_NARROW_ESCAPE,
+        tier: Tier::Silver,
+        faction: Faction::Any,
+        min_round: 1,
+        name: "死里逃生",
+        desc_line1: "战车生命跌破 35% 时恢复 10%",
+        desc_line2: "移速 +50% 持续 12 秒，冷却 60 秒",
+        tag: "续航",
+        weight: 100,
+        ai_weight: 100,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::S27_FIRST_STRIKE,
+        tier: Tier::Silver,
+        faction: Faction::Any,
+        min_round: 1,
+        name: "首发优势",
+        desc_line1: "攻击满血敌方战斗单位",
+        desc_line2: "额外造成 8% 最大生命伤害(最多100)",
+        tag: "火力",
+        weight: 100,
+        ai_weight: 100,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::S28_PROTOTYPE,
+        tier: Tier::Silver,
+        faction: Faction::Any,
+        min_round: 1,
+        name: "试验原型",
+        desc_line1: "每种常规战斗单位首次生产",
+        desc_line2: "返还 50% 造价并晋升为老兵",
+        tag: "生产",
+        weight: 100,
+        ai_weight: 100,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::S29_FRONTLINE_EXPRESS,
+        tier: Tier::Silver,
+        faction: Faction::Any,
+        min_round: 1,
+        name: "前线速递",
+        desc_line1: "新出厂战车移速 +50%",
+        desc_line2: "护甲 +25%，持续 30 秒",
+        tag: "机动",
+        weight: 100,
+        ai_weight: 100,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::S30_SPARE_PARTS,
+        tier: Tier::Silver,
+        faction: Faction::Any,
+        min_round: 1,
+        name: "备用零件",
+        desc_line1: "战车生命低于 60% 且 12 秒未受伤",
+        desc_line2: "自动恢复 35% 最大生命，每车一次",
+        tag: "续航",
+        weight: 100,
+        ai_weight: 100,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::S31_CLOSE_QUARTERS,
+        tier: Tier::Silver,
+        faction: Faction::Any,
+        min_round: 1,
+        name: "狭路相逢",
+        desc_line1: "己方战车攻击 3 格内的敌人",
+        desc_line2: "伤害 +25%，对建筑同样生效",
+        tag: "火力",
+        weight: 100,
+        ai_weight: 100,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::G30_FOCUS_FIRE,
+        tier: Tier::Gold,
+        faction: Faction::Any,
+        min_round: 1,
+        name: "集火协议",
+        desc_line1: "6 秒内两个不同单位命中同一敌人",
+        desc_line2: "己方对其伤害 +30%，持续 10 秒",
+        tag: "协同",
+        weight: 100,
+        ai_weight: 100,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::G31_ARMOR_PLATES,
+        tier: Tier::Gold,
+        faction: Faction::Any,
+        min_round: 1,
+        name: "反应装甲",
+        desc_line1: "每辆战车 2 块装甲，抵消 70% 重击",
+        desc_line2: "每 10 秒补充 1 块(单次伤害≥40)",
+        tag: "防御",
+        weight: 100,
+        ai_weight: 100,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::G32_SHARED_GLORY,
+        tier: Tier::Gold,
+        faction: Faction::Any,
+        min_round: 1,
+        name: "战功共享",
+        desc_line1: "击杀时附近最多 5 个友军",
+        desc_line2: "各获得目标造价 40% 的经验",
+        tag: "晋升",
+        weight: 100,
+        ai_weight: 100,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::G33_MOBILIZATION,
+        tier: Tier::Gold,
+        faction: Faction::Any,
+        min_round: 1,
+        name: "战时总动员",
+        desc_line1: "每损失 $2000 战斗单位",
+        desc_line2: "建造速度 +80%，持续 30 秒",
+        tag: "运营",
+        weight: 100,
+        ai_weight: 100,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::G34_AMMO_RECOVERY,
+        tier: Tier::Gold,
+        faction: Faction::Any,
+        min_round: 1,
+        name: "弹药回收",
+        desc_line1: "战车击杀敌军后下次攻击 125% 伤害",
+        desc_line2: "该次攻击后装填缩短 60%",
+        tag: "火力",
+        weight: 100,
+        ai_weight: 100,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::G35_OVERKILL,
+        tier: Tier::Gold,
+        faction: Faction::Any,
+        min_round: 1,
+        name: "伤害溢出",
+        desc_line1: "击杀时溢出伤害转移给附近敌军",
+        desc_line2: "4 格内最近目标，最多转移 300 点",
+        tag: "火力",
+        weight: 100,
+        ai_weight: 100,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::P32_ENERGY_SHIELD,
+        tier: Tier::Prismatic,
+        faction: Faction::Any,
+        min_round: 1,
+        name: "能量护盾",
+        desc_line1: "移动战斗单位获得 35% 生命的护盾",
+        desc_line2: "连续 20 秒未受伤后每秒恢复 5%",
+        tag: "防御",
+        weight: 100,
+        ai_weight: 100,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::P33_DUAL_FIRE_CONTROL,
+        tier: Tier::Prismatic,
+        faction: Faction::Any,
+        min_round: 1,
+        name: "双重火控",
+        desc_line1: "地面战车向附近另一敌人追加 75% 攻击",
+        desc_line2: "无副目标时主目标额外受到 25%",
+        tag: "规则改写",
+        weight: 100,
+        ai_weight: 100,
+        excl_mask: excl::SALVO_DUAL_FIRE,
+    },
+    AugmentDef {
+        id: id::P34_DELAYED_DAMAGE,
+        tier: Tier::Prismatic,
+        faction: Faction::Any,
+        min_round: 2,
+        name: "延迟结算",
+        desc_line1: "移动战斗单位所受伤害减半立即结算",
+        desc_line2: "其余 12 秒内结算，击杀清除欠伤",
+        tag: "规则改写",
+        weight: 100,
+        ai_weight: 100,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::P35_FLAGSHIP,
+        tier: Tier::Prismatic,
+        faction: Faction::Any,
+        min_round: 2,
+        name: "旗舰座驾",
+        desc_line1: "最贵战车成为旗舰：耐久+150% 火力+50%",
+        desc_line2: "6 格内友军火力与护甲 +20%",
+        tag: "光环",
+        weight: 100,
+        ai_weight: 100,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::P36_GOLDEN_AGE,
+        tier: Tier::Prismatic,
+        faction: Faction::Any,
+        min_round: 1,
+        name: "黄金时代",
+        desc_line1: "从 5 张随机黄金海克斯中",
+        desc_line2: "自由选择 2 张，各占一个独立槽位",
+        tag: "规则改写",
+        weight: 100,
+        ai_weight: 100,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::P37_KINETIC_SHELL,
+        tier: Tier::Prismatic,
+        faction: Faction::Any,
+        min_round: 1,
+        name: "动能炮弹",
+        desc_line1: "战车每移动 3 格储存 1 次动能(最多2)",
+        desc_line2: "消耗后伤害 +150% 并造成 50% 溅射",
+        tag: "机动",
         weight: 100,
         ai_weight: 100,
         excl_mask: excl::NONE,

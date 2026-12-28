@@ -9,11 +9,11 @@ description = "Full end-to-end VERA20k simulation test suite covering all 82 Hex
 
 [dependencies]
 hextech-data = { path = "../data" }
-vera20k-headless = { path = "../../../../src/headless_scenario", features = ["test-support"] }
-vera20k-sim = { path = "../../../../src/sim", features = ["test-support"] }
-vera20k-sim-ext = { path = "../../../../src/sim/ext_modules", features = ["test-support"] }
-vera20k-skirmish-launch = { path = "../../../../src/skirmish_launch", features = ["test-support"] }
-vera20k-map = { path = "../../../../src/map", features = ["test-support"] }
-vera20k-rules = { path = "../../../../src/rules", features = ["test-support"] }
-vera20k-util = { path = "../../../../src/util", features = ["test-support"] }
-vera20k-wasm-ext = { path = "../../../../crates/wasm-ext" }
+vera20k-headless = { path = "../../vera20k/src/headless_scenario", features = ["test-support"] }
+vera20k-sim = { path = "../../vera20k/src/sim", features = ["test-support"] }
+vera20k-sim-ext = { path = "../../vera20k/src/sim/ext_modules", features = ["test-support"] }
+vera20k-skirmish-launch = { path = "../../vera20k/src/skirmish_launch", features = ["test-support"] }
+vera20k-map = { path = "../../vera20k/src/map", features = ["test-support"] }
+vera20k-rules = { path = "../../vera20k/src/rules", features = ["test-support"] }
+vera20k-util = { path = "../../vera20k/src/util", features = ["test-support"] }
+vera20k-wasm-ext = { path = "../../vera20k/crates/wasm-ext" }

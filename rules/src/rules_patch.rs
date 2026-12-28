@@ -33,6 +33,9 @@ pub const HEX_RAD_DEATH_WH: &str = "HexRadDeathWH";
 pub const HEX_CHAIN_WH: &str = "HexChainWH";
 /// Dedicated chain-detonation warhead for `P24_CHAIN_DETONATION` (skips crits/leech/reflect/re-chain).
 pub const HEX_BURST_WH: &str = "HexBurstWH";
+pub const HEX_B4_DELAY_WH: &str = "HexDelayWH";
+pub const HEX_B4_OVERFLOW_WH: &str = "HexOverflowWH";
+pub const HEX_B4_SPLASH_WH: &str = "HexKineticWH";
 
 /// Fast ROF cap for doubled multi-target mind-control weapons.
 const FAST_MC_ROF_CAP: i64 = 15;
@@ -419,6 +422,20 @@ pub fn apply_rules_patches() {
     register_rad_death_warhead();
     register_chain_warhead();
     register_burst_warhead();
+    for (slot, wh) in [
+        ("906", HEX_B4_DELAY_WH),
+        ("907", HEX_B4_OVERFLOW_WH),
+        ("908", HEX_B4_SPLASH_WH),
+    ] {
+        let _ = Rules::set("Warheads", slot, wh);
+        let _ = Rules::set(
+            wh,
+            "Verses",
+            "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%",
+        );
+        let _ = Rules::set(wh, "CellSpread", "0");
+        let _ = Rules::set(wh, "AffectsAllies", "no");
+    }
 }
 
 fn clone_power_plant(src: &str, dst: &str, list_slot: &str) -> bool {
