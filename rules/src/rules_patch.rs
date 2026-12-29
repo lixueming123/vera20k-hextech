@@ -35,7 +35,6 @@ pub const HEX_CHAIN_WH: &str = "HexChainWH";
 pub const HEX_BURST_WH: &str = "HexBurstWH";
 pub const HEX_B4_DELAY_WH: &str = "HexDelayWH";
 pub const HEX_B4_OVERFLOW_WH: &str = "HexOverflowWH";
-pub const HEX_B4_SPLASH_WH: &str = "HexKineticWH";
 
 /// Fast ROF cap for doubled multi-target mind-control weapons.
 const FAST_MC_ROF_CAP: i64 = 15;
@@ -425,7 +424,6 @@ pub fn apply_rules_patches() {
     for (slot, wh) in [
         ("906", HEX_B4_DELAY_WH),
         ("907", HEX_B4_OVERFLOW_WH),
-        ("908", HEX_B4_SPLASH_WH),
     ] {
         let _ = Rules::set("Warheads", slot, wh);
         let _ = Rules::set(

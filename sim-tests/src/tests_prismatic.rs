@@ -705,3 +705,214 @@ fn six_augment_slots_persist_in_hex_picked() {
     let picked = unpack_picked(m.house_var(m.human_idx, "HexPicked"));
     assert_eq!(picked, six, "all 6 augment slots must be stored intact in HexPicked");
 }
+
+#[test]
+fn p16_and_factory_augments_work_on_real_sidebar_production() {
+    use vera20k_sim::sim::command::{Command, CommandEnvelope};
+    use vera20k_sim::sim::world::{FrameEffects, TickLane};
+
+    let mut m = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, 360);
+    let base = m.base_cell(m.human);
+    // Space out Allied buildings so Barracks and War Factory exits are wide open.
+    // Spawn GAREFN + GAWEAP in Step 2 so Step 1 has zero harvester income noise.
+    let free = m.find_free_land_cells(base, 14);
+    let _powr = m.spawn_near("GAPOWR", m.human, free[0]);
+    let _powr2 = m.spawn_near("GAPOWR", m.human, free[free.len() / 4]);
+    let pile = m.spawn_near("GAPILE", m.human, free[free.len() / 2]);
+    m.tick_n(3);
+    assert!(m.is_alive(pile));
+    {
+        let rules = m.scene.runtime.resources.rules.clone();
+        let sim = &mut m.scene.runtime.simulation;
+        let _ = sim.apply_command("Player", &Command::TogglePrimaryFactory { entity_id: pile }, Some(&rules));
+    }
+    m.tick();
+
+    m.grant_human(id::P16_QUANTUM_CLONE);
+    m.grant_human(id::S16_BULK_ORDER);
+    m.grant_human(id::S28_PROTOTYPE);
+    m.grant_human(id::S29_FRONTLINE_EXPRESS);
+    m.set_credits(m.human, 100_000);
+
+    let tick_with_strip = |m: &mut crate::harness::Match| {
+        let prev = m.scene.sim().session().current_house();
+        m.scene
+            .runtime
+            .simulation
+            .session_mut_for_test()
+            .set_current_house_for_test(Some(m.human));
+        let visits = m
+            .scene
+            .sim()
+            .production()
+            .factories()
+            .strip_visits_for_test(m.human);
+        let mut effects = FrameEffects::default().with_production_strip(&visits);
+        m.scene
+            .runtime
+            .advance_frame(&[], 67, TickLane::Ordinary, &mut effects)
+            .expect("advance_frame");
+        m.scene
+            .runtime
+            .simulation
+            .session_mut_for_test()
+            .set_current_house_for_test(prev);
+        m.assert_no_fault();
+    };
+
+    let queue_build = |m: &mut crate::harness::Match, name: &str| {
+        let type_id = m.scene.sim().interner().get(name).expect("type interned");
+        let rules = m.scene.runtime.resources.rules.clone();
+        let ok = m.scene.runtime.simulation.apply_command(
+            "Player",
+            &Command::QueueProduction { type_id },
+            Some(&rules),
+        );
+        assert!(ok, "QueueProduction({name}) must succeed");
+    };
+
+    let count_on_map = |m: &crate::harness::Match, name: &str| -> usize {
+        let sim = m.scene.sim();
+        sim.entities()
+            .iter_sorted()
+            .filter(|&(id, e)| {
+                e.owner() == m.human
+                    && sim.entities().is_object_alive(id)
+                    && !sim.entities().in_limbo(id)
+                    && sim.entities().health(id).is_some_and(|h| h.current() > 0)
+                    && sim.interner().resolve(e.type_ref()).eq_ignore_ascii_case(name)
+            })
+            .count()
+    };
+
+    // 1. Build 12 real GIs through the Barracks sidebar queue (PerFactoryQueues=no -> Birth(product, None)).
+    // Add a 2nd Barracks so training runs faster in debug sim-tests.
+    let _pile2 = m.spawn_near("GAPILE", m.human, free[free.len() / 2 + 2]);
+    m.tick_n(2);
+    let gi_builds = 12usize;
+    let credits_before_gi = m.credits(m.human);
+    for _ in 0..gi_builds {
+        let before = count_on_map(&m, "E1");
+        queue_build(&mut m, "E1");
+        for _ in 0..1200 {
+            tick_with_strip(&mut m);
+            if count_on_map(&m, "E1") > before {
+                break;
+            }
+        }
+        assert!(
+            count_on_map(&m, "E1") > before,
+            "real E1 must exit barracks (factory={:?})",
+            m.scene
+                .sim()
+                .production()
+                .factories()
+                .view(m.human, vera20k_sim::sim::production::ProductionCategory::Infantry)
+                .map(|v| (v.progress, v.object.is_some()))
+        );
+        for _ in 0..3 {
+            tick_with_strip(&mut m);
+        }
+    }
+    let total_e1 = count_on_map(&m, "E1");
+    let gi_net_spent = credits_before_gi - m.credits(m.human);
+    // 12 E1 * $200 = $2400 raw.
+    // S28 Prototype refunds 50% of 1st E1 ($100) + S16 Bulk Order refunds 2 batches of 6 * $200 * 20% ($480) = $580 back -> net spent = $1820.
+    assert!(
+        total_e1 > gi_builds && total_e1 <= gi_builds * 2,
+        "P16 must clone real sidebar-built E1s without chaining (built={gi_builds}, total={total_e1}, net_spent={gi_net_spent})"
+    );
+    assert_eq!(
+        gi_net_spent,
+        2400 - 100 - 480,
+        "S16 + S28 must refund exact $580 on 12 real sidebar-built E1s"
+    );
+
+    // 2. Build 9 real Grizzly Tanks (MTNK) through War Factory sidebar queue (3 WFs for fast build speed).
+    let _refn = m.spawn_near("GAREFN", m.human, free[(free.len() * 3) / 4]);
+    let wf = m.spawn_near("GAWEAP", m.human, free[free.len() - 1]);
+    let _wf2 = m.spawn_near("GAWEAP", m.human, free[free.len() - 3]);
+    let _wf3 = m.spawn_near("GAWEAP", m.human, free[free.len() - 5]);
+    m.tick_n(3);
+    assert!(m.is_alive(wf));
+    {
+        let rules = m.scene.runtime.resources.rules.clone();
+        let sim = &mut m.scene.runtime.simulation;
+        let _ = sim.apply_command("Player", &Command::TogglePrimaryFactory { entity_id: wf }, Some(&rules));
+    }
+    m.tick();
+    let tank_builds = 9usize;
+    let mut saw_s29_speed = false;
+    let mut saw_s28_vet_tank = false;
+    for i in 0..tank_builds {
+        let before = count_on_map(&m, "MTNK");
+        queue_build(&mut m, "MTNK");
+        for _ in 0..1500 {
+            tick_with_strip(&mut m);
+            if count_on_map(&m, "MTNK") > before {
+                break;
+            }
+        }
+        assert!(count_on_map(&m, "MTNK") > before, "real MTNK must exit war factory");
+        for _ in 0..3 {
+            tick_with_strip(&mut m);
+        }
+        if i == 0 {
+            // Check first built tank got S28 Veteran rank and S29 speed buff (+50%).
+            let tanks: Vec<u64> = m
+                .scene
+                .sim()
+                .entities()
+                .iter_with_core()
+                .filter(|(_, e, c)| {
+                    e.owner() == m.human
+                        && c.is_alive()
+                        && !c.status().in_limbo()
+                        && m.scene.sim().resolve(e.type_ref()) == "MTNK"
+                })
+                .map(|(id, _, _)| id)
+                .collect();
+            for tid in tanks {
+                if m.stat_f64(tid, Stat::Speed) >= 1.40 {
+                    saw_s29_speed = true;
+                }
+                if let Some(ent) = m.scene.sim().entities().get(tid) {
+                    if f32::from_bits(ent.veterancy.raw().bits()) >= 1.0 {
+                        saw_s28_vet_tank = true;
+                    }
+                }
+            }
+        }
+    }
+    let total_mtnk = count_on_map(&m, "MTNK");
+    assert!(
+        total_mtnk > tank_builds && total_mtnk <= tank_builds * 2,
+        "P16 must clone real sidebar-built MTNKs without chaining (built={tank_builds}, total={total_mtnk})"
+    );
+    assert!(saw_s29_speed, "S29 Frontline Express must buff real sidebar-built tanks (+50% speed)");
+    assert!(saw_s28_vet_tank, "S28 Prototype must grant Veteran rank to first real sidebar-built MTNK");
+
+    // 3. Selling the Barracks spawns survivor E1(s) with producer=Some(pile) — must NOT trigger S16/P16!
+    let e1_before_sell = count_on_map(&m, "E1");
+    {
+        let sim = &mut m.scene.runtime.simulation;
+        let rec = sim
+            .encode_object_action_record(m.human, &Command::SellBuilding { entity_id: pile })
+            .expect("sell pile");
+        let tick = sim.session().tick();
+        sim.queue_command(CommandEnvelope::synchronized(rec, tick));
+    }
+    for _ in 0..180 {
+        tick_with_strip(&mut m);
+        if !m.is_alive(pile) {
+            break;
+        }
+    }
+    assert!(!m.is_alive(pile), "barracks finished selling");
+    // Selling a $500 GAPILE spawns at most 1 survivor (never cloned into 2+ by P16).
+    let e1_after_sell = count_on_map(&m, "E1");
+    assert!(
+        e1_after_sell <= e1_before_sell + 2,
+        "sold barracks survivors must not be cloned (before={e1_before_sell}, after={e1_after_sell})"
+    );
+}

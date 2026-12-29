@@ -173,6 +173,9 @@ pub fn on_augment_picked(slot: &HouseSlot, aug_id: u8) {
                 }
             }
         }
+        id::S08_FIELD_SALVAGE | id::G01_BLOOD_BOUNTY | id::G11_VETERAN_CRADLE => {
+            seed_live_unit_costs();
+        }
         id::S10_DICE_MANIAC => {
             let _ = Action::add_money(house, state::scale_cash(1000));
         }
@@ -620,6 +623,18 @@ pub fn on_birth(event: BirthEvent) {
         return;
     }
 
+    // Cache mobile unit cost at birth so `S08`/`G01`/`G11` still know exact cost
+    // even on non-damage kills (e.g. tank crushes) where `Event::KILLED` sees `Status::Gone`.
+    if let Some(cat) = object_category(obj) {
+        if matches!(cat, Category::Infantry | Category::Vehicle | Category::Aircraft) {
+            if let Ok(cost) = obj.type_ref().and_then(|ty| get(ty, Prop::Cost)) {
+                if cost > 0 {
+                    state::record_unit_cost(obj, cost as i32);
+                }
+            }
+        }
+    }
+
     // Factory-built objects fire `Event::BIRTH` while still in limbo (`OnMap == 0`,
     // `producer == NO_HANDLE`). Queue them unconditionally (even before an augment is
     // picked) so `poll_limbo_births()` finalizes passives, S03 rank, G05 bonus infantry
@@ -845,17 +860,22 @@ fn handle_killed(event: KilledEvent, kind: KillKind) {
     let victim_is_slave =
         kind == KillKind::FreeOrSlaveInfantry || is_free_slave_unit(victim);
 
+    let cached_fatal = state::take_fatal_unit_cost(victim);
+    let cached_birth = state::take_unit_cost(victim);
     let victim_cost = if victim_is_slave {
         0
+    } else if let Some(c) = cached_fatal {
+        c
+    } else if let Ok(c) = victim.type_ref().and_then(|ty| get(ty, Prop::Cost)) {
+        c.max(0) as i32
+    } else if let Some(c) = cached_birth {
+        c
     } else {
-        match victim.type_ref().and_then(|ty| get(ty, Prop::Cost)) {
-            Ok(c) => c.max(0) as i32,
-            Err(_) => match kind {
-                KillKind::LandVehicle | KillKind::NavalVehicle => 800,
-                KillKind::Aircraft => 1200,
-                KillKind::PaidInfantry => 250,
-                KillKind::FreeOrSlaveInfantry => 0,
-            },
+        match kind {
+            KillKind::LandVehicle | KillKind::NavalVehicle => 800,
+            KillKind::Aircraft => 1200,
+            KillKind::PaidInfantry => 250,
+            KillKind::FreeOrSlaveInfantry => 0,
         }
     };
 
@@ -1051,6 +1071,7 @@ pub fn on_take_damage_reflect(event: TakeDamageEvent) {
     let burst_id = lookup(NameKind::Warhead, HEX_BURST_WH).unwrap_or(-4);
     if event.warhead() == reflect_id
         || crate::effects_b4::is_b4_warhead(event.warhead())
+        || crate::effects_b4::consume_splash_hit(attacker, unit, 2)
         || event.warhead() == chain_id
         || event.warhead() == burst_id
     {
@@ -1292,28 +1313,40 @@ pub fn decide_take_damage(mut d: TakeDamageDecision) {
     }
 
     // P13: Collector Execute — execute non-building enemies that are already
-    // under 15% HP or brought under 15% HP by this hit, awarding $150.
+    // under 15% HP (bypasses G31 plates, P32 shield, and P34 delay based on HP alone)
+    // or brought under 15% HP by the post-defense damage of this hit, awarding $150.
     // Never triggers against Unkillable targets (e.g. active P03 Second Wind).
-    if !exempt && has(att_mask, id::P13_THE_COLLECTOR) {
+    let collector_eligible = !exempt
+        && has(att_mask, id::P13_THE_COLLECTOR)
+        && victim_cat != Some(Category::Building)
+        && victim_strength > 0
+        && victim_hp > 0
+        && !sw_active
+        && get(victim, Prop::Unkillable).unwrap_or(0) == 0;
+    if collector_eligible && victim_hp * 100 < victim_strength * 15 {
         if let Some(att_house) = attacker_house {
-            let already_below = victim_hp * 100 < victim_strength * 15;
-            let drops_below = dmg < victim_hp && (victim_hp - dmg) * 100 < victim_strength * 15;
-            if victim_cat != Some(Category::Building)
-                && victim_strength > 0
-                && victim_hp > 0
-                && (already_below || drops_below)
-                && !sw_active
-                && get(victim, Prop::Unkillable).unwrap_or(0) == 0
-            {
-                dmg = dmg.max(victim_hp + 10);
-                b4.execute = true;
-                let cell = get(victim, Prop::Cell).map(Cell).unwrap_or(Cell(NO_HANDLE));
-                collector_exec = Some((att_house, cell));
-            }
+            dmg = dmg.max(victim_hp + 10);
+            b4.execute = true;
+            let cell = get(victim, Prop::Cell).map(Cell).unwrap_or(Cell(NO_HANDLE));
+            collector_exec = Some((att_house, cell));
         }
     }
 
     dmg = crate::effects_b4::defend(&mut b4, dmg, is_sw);
+
+    if collector_eligible
+        && !b4.execute
+        && dmg > 0
+        && dmg < victim_hp
+        && (victim_hp - dmg) * 100 < victim_strength * 15
+    {
+        if let Some(att_house) = attacker_house {
+            dmg = victim_hp + 10;
+            b4.execute = true;
+            let cell = get(victim, Prop::Cell).map(Cell).unwrap_or(Cell(NO_HANDLE));
+            collector_exec = Some((att_house, cell));
+        }
+    }
     if !exempt {
         crate::effects_b4::record_secondary(&b4);
     }
@@ -1723,6 +1756,43 @@ pub fn tick_periodic(now: i32) {
 
 // ------------------------------------------------------------ Helpers
 
+fn seed_live_unit_costs() {
+    if state::UNIT_COSTS_SEEDED.swap(1, Relaxed) != 0 {
+        return;
+    }
+    let mut buf = [0i64; 64];
+    for slot in state::active_slots() {
+        if budget_left() < 120_000 {
+            break;
+        }
+        let mut after = 0;
+        for _ in 0..8 {
+            if budget_left() < 110_000 {
+                break;
+            }
+            let Ok((n, next)) = Find::objects()
+                .owned_by(slot.house())
+                .where_prop(Prop::Category, Op::Ne, Category::Building as i64)
+                .page(&mut buf, after)
+            else {
+                break;
+            };
+            for &raw in &buf[..n] {
+                let obj = Techno(raw);
+                if let Ok(cost) = obj.type_ref().and_then(|ty| get(ty, Prop::Cost)) {
+                    if cost > 0 {
+                        state::record_unit_cost(obj, cost as i32);
+                    }
+                }
+            }
+            if next == 0 {
+                break;
+            }
+            after = next;
+        }
+    }
+}
+
 fn has(mask: AugmentMask, aug_id: u8) -> bool {
     mask.has(aug_id)
 }
@@ -1784,6 +1854,9 @@ fn sync_yuripr_build_limit(house: House) {
 }
 
 pub(crate) fn preserve_unit_state(new_unit: Techno, rank: i64, hp: Option<i64>, facing: Option<i64>) {
+    // Prevent mod in-place replacements (`P09` upgrades, `S13` power plants & reactor crew)
+    // from re-entering `on_object_entered_map` via `Action::create_object`'s `Birth(obj, None)`.
+    let _ = BIRTH_DONE.set(new_unit, 1);
     if rank > 0 {
         let _ = set(new_unit, Prop::Rank, rank);
     }
@@ -1852,10 +1925,14 @@ fn try_upgrade_yuri_unit(obj: Techno, house: House, mask: AugmentMask) -> bool {
     let rank = get(obj, Prop::Rank).unwrap_or(0);
     let hp = get(obj, Prop::Health).ok();
     let facing = get(obj, Prop::Facing).ok();
+    let was_free = is_free_unit(obj);
     let upgraded = Action::create_object(cell, dst_ty, house)
         .ok()
         .or_else(|| spawn_near(cell, dst_ty, house));
     if let Some(new_unit) = upgraded {
+        if was_free {
+            mark_free_unit(new_unit);
+        }
         preserve_unit_state(new_unit, rank, hp, facing);
         apply_passive_modifiers(new_unit, Category::Infantry, mask);
         let _ = Modifier::new(
@@ -1907,6 +1984,7 @@ fn try_upgrade_mastermind(obj: Techno, house: House, mask: AugmentMask) -> bool 
     let rank = get(obj, Prop::Rank).unwrap_or(0);
     let hp = get(obj, Prop::Health).ok();
     let facing = get(obj, Prop::Facing).ok();
+    let was_free = is_free_unit(obj);
 
     // Remove first so `MIND2` spawns cleanly on the exact same cell.
     let _ = Action::remove(obj);
@@ -1914,6 +1992,9 @@ fn try_upgrade_mastermind(obj: Techno, house: House, mask: AugmentMask) -> bool 
         .ok()
         .or_else(|| spawn_near(cell, dst_ty, house));
     if let Some(new_unit) = upgraded {
+        if was_free {
+            mark_free_unit(new_unit);
+        }
         preserve_unit_state(new_unit, rank, hp, facing);
         apply_passive_modifiers(new_unit, Category::Vehicle, mask);
         let _ = Modifier::new(
@@ -1932,6 +2013,9 @@ fn try_upgrade_mastermind(obj: Techno, house: House, mask: AugmentMask) -> bool 
         .ok()
         .or_else(|| spawn_near(cell, ty, house))
     {
+        if was_free {
+            mark_free_unit(restored);
+        }
         preserve_unit_state(restored, rank, hp, facing);
         apply_passive_modifiers(restored, Category::Vehicle, mask);
     }

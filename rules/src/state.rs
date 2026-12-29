@@ -860,7 +860,11 @@ pub fn enable_lazy_trigger_for(aug_id: u8) {
         }
         id::P07_BERSERKER_BLOOD => enable(TRIG_BERSERK.load(Relaxed)),
         id::G04_REACTIVE_ARMOR => enable(TRIG_REFLECT.load(Relaxed)),
-        id::G11_VETERAN_CRADLE | id::P26_QUEST_LEGEND_LEGION => enable(TRIG_PROMOTED.load(Relaxed)),
+        id::G11_VETERAN_CRADLE => {
+            enable(TRIG_PROMOTED.load(Relaxed));
+            enable(TRIG_FATAL_UNIT.load(Relaxed));
+        }
+        id::P26_QUEST_LEGEND_LEGION => enable(TRIG_PROMOTED.load(Relaxed)),
         id::S14_WAR_INSURANCE => {
             enable(TRIG_FATAL_BLDG.load(Relaxed));
             enable(TRIG_FATAL_CONYARD.load(Relaxed));
@@ -905,6 +909,9 @@ pub fn enable_lazy_trigger_for(aug_id: u8) {
         id::G27_QUEST_DEMOLITION => {
             enable(TRIG_DAMAGE_DECIDE.load(Relaxed));
             enable(TRIG_FATAL_BLDG.load(Relaxed));
+        }
+        id::S08_FIELD_SALVAGE | id::G01_BLOOD_BOUNTY => {
+            enable(TRIG_FATAL_UNIT.load(Relaxed));
         }
         id::G28_BLOOD_VENGEANCE | id::P23_TIME_REWIND | id::P24_CHAIN_DETONATION => {
             enable(TRIG_FATAL_UNIT.load(Relaxed));
@@ -1465,6 +1472,99 @@ fn free_index(unit: Techno) -> Option<usize> {
 
 pub fn is_free_unit_cached(unit: Techno) -> bool {
     free_index(unit).is_some()
+}
+
+/// Exact cost cache sampled synchronously in `decide_fatal_unit` before `uninit`,
+/// consumed by `handle_killed` so `S08`/`G01`/`G11` never fall back to fake costs
+/// when the dead handle is already `Status::Gone`.
+const FATAL_COST_CAP: usize = 64;
+static FATAL_COST_HANDLE: [AtomicI64; FATAL_COST_CAP] =
+    [const { AtomicI64::new(NO_HANDLE) }; FATAL_COST_CAP];
+static FATAL_COST_VAL: [AtomicI32; FATAL_COST_CAP] = [const { AtomicI32::new(0) }; FATAL_COST_CAP];
+static FATAL_COST_CURSOR: AtomicU32 = AtomicU32::new(0);
+
+pub fn record_fatal_unit_cost(victim: Techno, cost: i32) {
+    if victim.is_none() || cost < 0 {
+        return;
+    }
+    for i in 0..FATAL_COST_CAP {
+        if FATAL_COST_HANDLE[i].load(Relaxed) == victim.0 {
+            FATAL_COST_VAL[i].store(cost, Relaxed);
+            return;
+        }
+    }
+    let idx = (0..FATAL_COST_CAP)
+        .find(|&i| FATAL_COST_HANDLE[i].load(Relaxed) == NO_HANDLE)
+        .unwrap_or_else(|| (FATAL_COST_CURSOR.fetch_add(1, Relaxed) as usize) % FATAL_COST_CAP);
+    FATAL_COST_HANDLE[idx].store(victim.0, Relaxed);
+    FATAL_COST_VAL[idx].store(cost, Relaxed);
+}
+
+pub fn take_fatal_unit_cost(victim: Techno) -> Option<i32> {
+    if victim.is_none() {
+        return None;
+    }
+    for i in 0..FATAL_COST_CAP {
+        if FATAL_COST_HANDLE[i].load(Relaxed) == victim.0 {
+            FATAL_COST_HANDLE[i].store(NO_HANDLE, Relaxed);
+            return Some(FATAL_COST_VAL[i].swap(0, Relaxed));
+        }
+    }
+    None
+}
+
+/// Birth-time cost cache for mobile units (covers non-damage kills such as tank crushes
+/// that bypass `FatalDamageDecision` and arrive in `Event::KILLED` as `Status::Gone`).
+const UNIT_COST_CAP: usize = 4096;
+const UNIT_COST_MASK: usize = UNIT_COST_CAP - 1;
+static UNIT_COST_HANDLE: [AtomicI64; UNIT_COST_CAP] =
+    [const { AtomicI64::new(NO_HANDLE) }; UNIT_COST_CAP];
+static UNIT_COST_VAL: [AtomicI32; UNIT_COST_CAP] = [const { AtomicI32::new(0) }; UNIT_COST_CAP];
+pub static UNIT_COSTS_SEEDED: AtomicU32 = AtomicU32::new(0);
+
+fn unit_cost_hash(k: i64) -> usize {
+    let mut x = (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= x >> 29;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 32;
+    (x as usize) & UNIT_COST_MASK
+}
+
+pub fn record_unit_cost(unit: Techno, cost: i32) {
+    if unit.is_none() || cost <= 0 {
+        return;
+    }
+    let start = unit_cost_hash(unit.0);
+    let mut empty = None;
+    for off in 0..8 {
+        let idx = (start + off) & UNIT_COST_MASK;
+        let cur = UNIT_COST_HANDLE[idx].load(Relaxed);
+        if cur == unit.0 {
+            UNIT_COST_VAL[idx].store(cost, Relaxed);
+            return;
+        }
+        if cur == NO_HANDLE && empty.is_none() {
+            empty = Some(idx);
+        }
+    }
+    let idx = empty.unwrap_or(start);
+    UNIT_COST_HANDLE[idx].store(unit.0, Relaxed);
+    UNIT_COST_VAL[idx].store(cost, Relaxed);
+}
+
+pub fn take_unit_cost(unit: Techno) -> Option<i32> {
+    if unit.is_none() {
+        return None;
+    }
+    let start = unit_cost_hash(unit.0);
+    for off in 0..8 {
+        let idx = (start + off) & UNIT_COST_MASK;
+        if UNIT_COST_HANDLE[idx].load(Relaxed) == unit.0 {
+            UNIT_COST_HANDLE[idx].store(NO_HANDLE, Relaxed);
+            return Some(UNIT_COST_VAL[idx].swap(0, Relaxed));
+        }
+    }
+    None
 }
 
 pub fn take_free_unit(unit: Techno) -> bool {

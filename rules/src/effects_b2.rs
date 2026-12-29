@@ -435,12 +435,16 @@ pub fn on_object_entered_map_b2(
     }
 
     // S16 & P16 only count genuine paid factory-built combat units:
-    // in VERA20k, War Factories / Barracks / Shipyards / Airfields emit `Event::BIRTH`
-    // once exited onto the map with `producer == Some(factory_building)` (`Factory=` set,
-    // not `Cloning=yes`), or transition from limbo (`from_limbo == true`).
+    // - standard (`PerFactoryQueues=no`) VERA20k delivery (`release_delivered_mobile`)
+    //   emits `Event::BIRTH(product, None)` after `exit_produced_object` already placed
+    //   the unit on the map (`producer.is_none()`, excluding mod-created units via
+    //   `is_free_unit` or `BIRTH_DONE` set on in-place replacements),
+    // - `PerFactoryQueues=yes` / AI building factories emit `producer == Some(factory)`
+    //   (`is_production_factory_for`, excluding `Cloning=yes` and dead/selling buildings),
+    // - or limbo-to-map transitions (`from_limbo == true`).
     // This cleanly excludes mod-spawned free units, Cloning Vat clones, paradrops,
     // building/vehicle crew survivors, MCV/Slave Miner deploys, harvesters, and heroes.
-    if !(from_limbo || is_production_factory(producer))
+    if !is_paid_factory_birth(producer, cat, from_limbo)
         || !matches!(cat, Category::Infantry | Category::Vehicle | Category::Aircraft)
         || is_free_unit(obj)
         || is_free_slave_unit(obj)
@@ -953,6 +957,7 @@ pub fn on_hit_damage(event: TakeDamageEvent) {
     let wh = event.warhead();
     if crate::effects_b4::is_b4_warhead(wh)
         || crate::effects_b4::consume_secondary(attacker, victim)
+        || crate::effects_b4::consume_splash_hit(attacker, victim, 1)
     {
         return;
     }
@@ -1647,7 +1652,8 @@ fn try_upgrade_power_plant(obj: Techno, house: House, mask: AugmentMask) -> bool
     }
 
     // Save any infantry currently absorbed inside a Yuri Bio-Reactor (`YAPOWR`).
-    let mut saved_inf: [(TypeRef, i64, Option<i64>); 5] = [(TypeRef(NO_HANDLE), 0, None); 5];
+    let mut saved_inf: [(TypeRef, i64, Option<i64>, bool); 5] =
+        [(TypeRef(NO_HANDLE), 0, None, false); 5];
     let mut saved_count = 0usize;
     if get(obj, Prop::PassengerCount).unwrap_or(0) > 0 {
         let mut pbuf = [NO_HANDLE; 8];
@@ -1661,7 +1667,8 @@ fn try_upgrade_power_plant(obj: Techno, house: House, mask: AugmentMask) -> bool
                 if let Ok(ity) = inf.type_ref() {
                     let irank = get(inf, Prop::Rank).unwrap_or(0);
                     let ihp = get(inf, Prop::Health).ok();
-                    saved_inf[saved_count] = (ity, irank, ihp);
+                    let was_free = is_free_unit(inf);
+                    saved_inf[saved_count] = (ity, irank, ihp, was_free);
                     saved_count += 1;
                 }
             }
@@ -1680,8 +1687,11 @@ fn try_upgrade_power_plant(obj: Techno, house: House, mask: AugmentMask) -> bool
         }
         apply_passive_modifiers(new_bldg, Category::Building, mask);
         // Re-spawn saved Bio-Reactor infantry beside the new reactor and order them inside.
-        for &(ity, irank, ihp) in &saved_inf[..saved_count] {
+        for &(ity, irank, ihp, was_free) in &saved_inf[..saved_count] {
             if let Some(inf) = spawn_near_compact(cell, ity, house, 4) {
+                if was_free {
+                    mark_free_unit(inf);
+                }
                 preserve_unit_state(inf, irank, ihp, None);
                 apply_passive_modifiers(inf, Category::Infantry, mask);
                 let _ = Action::set_mission_on(inf, Mission::Enter, new_bldg);
@@ -2564,8 +2574,13 @@ fn is_garrisonable_building(obj: Techno) -> bool {
     false
 }
 
-pub(crate) fn is_production_factory(producer: Techno) -> bool {
+pub(crate) fn is_production_factory_for(producer: Techno, cat: Category) -> bool {
     if producer.is_none() || get(producer, Prop::OnMap) != Ok(1) {
+        return false;
+    }
+    if get(producer, Prop::Health).unwrap_or(0) <= 0
+        || get(producer, Prop::Mission) == Ok(Mission::Selling as i64)
+    {
         return false;
     }
     if object_category(producer) != Some(Category::Building) {
@@ -2588,10 +2603,31 @@ pub(crate) fn is_production_factory(producer: Techno) -> bool {
             return false;
         }
     }
-    if let Ok(factory) = Rules::get(ty_name, "Factory", &mut val_buf) {
-        return !factory.trim_ascii().is_empty();
+    let Ok(factory) = Rules::get(ty_name, "Factory", &mut val_buf) else {
+        return false;
+    };
+    let f = factory.trim_ascii();
+    match cat {
+        Category::Infantry => f.eq_ignore_ascii_case("InfantryType"),
+        Category::Vehicle => f.eq_ignore_ascii_case("UnitType"),
+        // Kirov/Siege Chopper/Floating Disc/NightHawk exit War Factories (`UnitType`);
+        // Harrier/Black Eagle exit Airfields (`AircraftType`).
+        Category::Aircraft => {
+            f.eq_ignore_ascii_case("AircraftType") || f.eq_ignore_ascii_case("UnitType")
+        }
+        Category::Building | Category::Projectile => false,
     }
-    false
+}
+
+/// Returns `true` if a mobile unit's `Event::BIRTH` represents a genuine paid factory build:
+/// - `from_limbo`: limbo-to-map factory exit
+/// - `producer.is_none()`: standard VERA20k (`PerFactoryQueues=no`) mobile delivery
+///   (`release_delivered_mobile` emits `Birth(product, None)` once already on-map);
+///   mod-spawned units are excluded by `is_free_unit` or `BIRTH_DONE` set on replacements
+/// - `is_production_factory_for(producer, cat)`: `PerFactoryQueues=yes` and AI building
+///   factories, excluding `Cloning=yes`, dead/selling structures, and mismatched factory types.
+pub(crate) fn is_paid_factory_birth(producer: Techno, cat: Category, from_limbo: bool) -> bool {
+    from_limbo || producer.is_none() || is_production_factory_for(producer, cat)
 }
 
 pub(crate) fn has_build_limit(obj: Techno) -> bool {

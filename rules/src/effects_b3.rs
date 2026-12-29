@@ -17,7 +17,7 @@ use crate::effects::{
 };
 use crate::effects_b2::{
     HERO_TYPES, SUPERWEAPON_BUILDINGS, broadcast_quest_done, has_build_limit, is_defense_building,
-    is_enemy_house, is_production_factory, is_wall_building, rule_truthy, spawn_naval_for_house,
+    is_enemy_house, is_paid_factory_birth, is_wall_building, rule_truthy, spawn_naval_for_house,
     sync_quest_var,
 };
 use crate::rules_patch::{HEX_BURST_WH, HEX_CHAIN_WH, HEX_ORBITAL_WH, HEX_RAD_DEATH_WH, HEX_REFLECT_WH};
@@ -528,7 +528,7 @@ pub fn on_object_entered_map_b3(
         return;
     }
 
-    let is_paid_production = (from_limbo || is_production_factory(producer))
+    let is_paid_production = is_paid_factory_birth(producer, cat, from_limbo)
         && matches!(cat, Category::Infantry | Category::Vehicle | Category::Aircraft)
         && !is_free_unit(obj)
         && !is_free_slave_unit(obj)
@@ -796,7 +796,10 @@ pub fn decide_fatal_unit(mut d: FatalDamageDecision) {
     let need_b4 = !killer_house.is_none() && killer_house != victim_house
         && (mobilize || has(k_mask, id::G32_SHARED_GLORY)
             || has(k_mask, id::G34_AMMO_RECOVERY) || has(k_mask, id::P34_DELAYED_DAMAGE));
-    if !need_b3 && !need_b4 {
+    let need_cost = has(v_mask, id::S08_FIELD_SALVAGE)
+        || has(k_mask, id::G01_BLOOD_BOUNTY)
+        || has(k_mask, id::G11_VETERAN_CRADLE);
+    if !need_b3 && !need_b4 && !need_cost {
         return;
     }
 
@@ -804,6 +807,12 @@ pub fn decide_fatal_unit(mut d: FatalDamageDecision) {
         return;
     };
     let cost = get(ty, Prop::Cost).unwrap_or(0).max(0) as u32;
+    if need_cost {
+        state::record_fatal_unit_cost(victim, cost as i32);
+    }
+    if !need_b3 && !need_b4 {
+        return;
+    }
     let free = (need_b3 || mobilize) && (is_free_unit(victim) || is_free_slave_unit(victim));
     if need_b4 {
         crate::effects_b4::queue_death(ty, victim_house, killer, killer_house, cost as i32, free);

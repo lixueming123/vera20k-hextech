@@ -12,10 +12,11 @@ use vera20k_sdk::prelude::*;
 use vera20k_sdk::{HouseTransferredEvent, NO_HANDLE, get, lookup, set};
 
 use crate::effects::{
-    collect_living_related_houses, first_anim, is_free_unit, is_trainable, object_category,
+    collect_living_related_houses, first_anim, is_free_slave_unit, is_free_unit, is_trainable,
+    object_category,
 };
-use crate::effects_b2::{HERO_TYPES, has_build_limit, is_enemy_house, is_production_factory};
-use crate::rules_patch::{HEX_B4_DELAY_WH, HEX_B4_OVERFLOW_WH, HEX_B4_SPLASH_WH};
+use crate::effects_b2::{HERO_TYPES, has_build_limit, is_enemy_house, is_paid_factory_birth};
+use crate::rules_patch::{HEX_B4_DELAY_WH, HEX_B4_OVERFLOW_WH};
 use crate::state::{self, HouseSlot};
 use crate::{
     B4_DELAYED, B4_FLAGSHIP, B4_FLAGSHIP_HUD, B4_FLAGSHIP_OBJ, B4_KINETIC, B4_KINETIC_ON,
@@ -338,6 +339,7 @@ struct Shot {
     at: i32,
     flags: u8,
     warhead: i32,
+    splash_damage: i32,
 }
 impl Shot {
     const EMPTY: Self = Self {
@@ -345,6 +347,7 @@ impl Shot {
         at: 0,
         flags: 0,
         warhead: -1,
+        splash_damage: 0,
     };
 }
 
@@ -497,6 +500,7 @@ struct Act {
     house: i64,
     source_house: i64,
     amount: i32,
+    warhead: i32,
     x: i32,
     y: i32,
     flags: u32,
@@ -509,6 +513,7 @@ impl Act {
         house: 0,
         source_house: 0,
         amount: 0,
+        warhead: -1,
         x: 0,
         y: 0,
         flags: 0,
@@ -533,6 +538,9 @@ impl Blank for Act {
 }
 impl Blank for (i64, i64, i32) {
     const BLANK: Self = (0, 0, 0);
+}
+impl Blank for (i64, i64, i32, u8) {
+    const BLANK: Self = (0, 0, 0, 0);
 }
 
 struct Queue<T: Blank, const N: usize> {
@@ -588,7 +596,6 @@ static ANY_B4: AtomicI32 = AtomicI32::new(0);
 static ANY_FLAGSHIP: AtomicI32 = AtomicI32::new(0);
 static WH_DELAY: AtomicI32 = AtomicI32::new(-2);
 static WH_OVERFLOW: AtomicI32 = AtomicI32::new(-3);
-static WH_SPLASH: AtomicI32 = AtomicI32::new(-4);
 static EXACT_VICTIM: AtomicI64 = AtomicI64::new(0);
 static EXACT_AMOUNT: AtomicI32 = AtomicI32::new(0);
 
@@ -965,18 +972,11 @@ pub fn init() {
         lookup(NameKind::Warhead, HEX_B4_OVERFLOW_WH).unwrap_or(-3),
         Relaxed,
     );
-    WH_SPLASH.store(
-        lookup(NameKind::Warhead, HEX_B4_SPLASH_WH).unwrap_or(-4),
-        Relaxed,
-    );
     cache_weapons();
 }
 
 pub fn is_b4_warhead(wh: i32) -> bool {
-    wh >= 0
-        && (wh == WH_DELAY.load(Relaxed)
-            || wh == WH_OVERFLOW.load(Relaxed)
-            || wh == WH_SPLASH.load(Relaxed))
+    wh >= 0 && (wh == WH_DELAY.load(Relaxed) || wh == WH_OVERFLOW.load(Relaxed))
 }
 
 pub fn enable_triggers(aug: u8) {
@@ -1136,12 +1136,13 @@ pub fn on_entered_map(
     if !mask.has(id::S28_PROTOTYPE) && !mask.has(id::S29_FRONTLINE_EXPRESS) {
         return;
     }
-    if !(from_limbo || is_production_factory(producer))
+    if !is_paid_factory_birth(producer, cat, from_limbo)
         || !matches!(
             cat,
             Category::Infantry | Category::Vehicle | Category::Aircraft
         )
         || is_free_unit(obj)
+        || is_free_slave_unit(obj)
     {
         return;
     }
@@ -1220,7 +1221,27 @@ pub fn on_transport_exit(obj: Techno) {
     }
 }
 
-fn add_shot(attacker: Techno, target: Techno, flags: u8, warhead: i32, now: i32) {
+fn kinetic_splash_damage(shooter: Techno, info: Option<WeaponInfo>) -> i32 {
+    let Some(info) = info else {
+        return 0;
+    };
+    if info.damage <= 0 || info.warhead < 0 || info.flags & W_SPECIAL != 0 {
+        return 0;
+    }
+    let fp = get(shooter, Prop::FirepowerMultiplier).unwrap_or(FIXED_ONE);
+    let fp = if fp > 0 { fp } else { FIXED_ONE };
+    let raw = (i64::from(info.damage) * fp + FIXED_ONE / 2) / FIXED_ONE;
+    pct(raw, 75) as i32
+}
+
+fn add_shot(
+    attacker: Techno,
+    target: Techno,
+    flags: u8,
+    warhead: i32,
+    splash_damage: i32,
+    now: i32,
+) {
     let mut list = shots().get(attacker.0).unwrap_or(ShotList {
         attacker: attacker.0,
         len: 0,
@@ -1244,6 +1265,7 @@ fn add_shot(attacker: Techno, target: Techno, flags: u8, warhead: i32, now: i32)
         at: now,
         flags,
         warhead,
+        splash_damage,
     };
     list.len = (n + 1) as u8;
     let _ = shots().put(list);
@@ -1478,7 +1500,13 @@ pub fn decide_fire(mut d: FireDecision) {
         let _ = units().put(u);
     }
     let mut flags = bits.flags | dual;
-    let wh = cache_or_peek_weapon(weapon).map_or(-1, |w| w.warhead);
+    let winfo = cache_or_peek_weapon(weapon);
+    let wh = winfo.map_or(-1, |w| w.warhead);
+    let splash_dmg = if bits.flags & SHOT_KINETIC != 0 {
+        kinetic_splash_damage(shooter, winfo)
+    } else {
+        0
+    };
     if let Some(sec) = secondary {
         if let Some(native) = d.previous_entry(0) {
             let mut extra = native;
@@ -1491,12 +1519,13 @@ pub fn decide_fire(mut d: FireDecision) {
                     sec,
                     bits.flags & !SHOT_KINETIC | SHOT_SECONDARY,
                     wh,
+                    0,
                     now,
                 );
             }
         }
     }
-    add_shot(shooter, target, flags, wh, now);
+    add_shot(shooter, target, flags, wh, splash_dmg, now);
 }
 
 pub fn on_fire(event: FireEvent) {
@@ -1516,8 +1545,13 @@ pub fn on_fire(event: FireEvent) {
         && is_tank(shooter)
     {
         if let Some(bits) = register_fire(shooter, house, mask, event.weapon()) {
-            let wh = cache_weapon(event.weapon()).warhead;
-            add_shot(shooter, event.target(), bits.flags, wh, frame());
+            let winfo = cache_weapon(event.weapon());
+            let splash_dmg = if bits.flags & SHOT_KINETIC != 0 {
+                kinetic_splash_damage(shooter, Some(winfo))
+            } else {
+                0
+            };
+            add_shot(shooter, event.target(), bits.flags, winfo.warhead, splash_dmg, frame());
         }
         let Some(updated) = units().get(shooter.0) else {
             return;
@@ -1545,6 +1579,8 @@ pub struct Hit {
     vm: AugmentMask,
     hostile: bool,
     kinetic: bool,
+    splash_wh: i32,
+    splash_damage: i32,
     attack_damage: i64,
 }
 
@@ -1562,6 +1598,8 @@ impl Hit {
         vm: AugmentMask::EMPTY,
         hostile: false,
         kinetic: false,
+        splash_wh: -1,
+        splash_damage: 0,
         attack_damage: 0,
     };
 }
@@ -1650,7 +1688,12 @@ pub fn attack(h: &mut Hit, mut dmg: i64, wh: i32) -> i64 {
             }
             if s.flags & SHOT_KINETIC != 0 {
                 dmg = pct(dmg, 250);
-                h.kinetic = true;
+                let swh = if wh >= 0 { wh } else { s.warhead };
+                if swh >= 0 && s.splash_damage > 0 {
+                    h.kinetic = true;
+                    h.splash_wh = swh;
+                    h.splash_damage = s.splash_damage;
+                }
             }
         }
     }
@@ -1726,36 +1769,38 @@ pub fn defend(h: &mut Hit, mut dmg: i64, is_sw: bool) -> i64 {
     }
     u.last_combat = now;
     u.shield_next = now + 300;
-    if u.flags & F_PLATES != 0 && mask.has(id::G31_ARMOR_PLATES) && u.plates > 0 && dmg >= 40 {
-        if u.plates == 2 {
-            u.plate_next = now + 150;
-            let _ = PLATES.get().schedule(u.plate_next, u.id);
+    if !h.execute {
+        if u.flags & F_PLATES != 0 && mask.has(id::G31_ARMOR_PLATES) && u.plates > 0 && dmg >= 40 {
+            if u.plates == 2 {
+                u.plate_next = now + 150;
+                let _ = PLATES.get().schedule(u.plate_next, u.id);
+            }
+            u.plates -= 1;
+            dmg = ((dmg * 30 + 50) / 100).max(1);
+            queue(Act::new(ActKind::Plate, victim.0));
         }
-        u.plates -= 1;
-        dmg = ((dmg * 30 + 50) / 100).max(1);
-        queue(Act::new(ActKind::Plate, victim.0));
-    }
-    if u.flags & F_SHIELD != 0 && mask.has(id::P32_ENERGY_SHIELD) && u.shield > 0 {
-        let absorbed = dmg.min(i64::from(u.shield));
-        u.shield -= absorbed as i32;
-        dmg -= absorbed;
-        if u.shield == 0 {
-            queue(Act::new(ActKind::Shield, victim.0));
+        if u.flags & F_SHIELD != 0 && mask.has(id::P32_ENERGY_SHIELD) && u.shield > 0 {
+            let absorbed = dmg.min(i64::from(u.shield));
+            u.shield -= absorbed as i32;
+            dmg -= absorbed;
+            if u.shield == 0 {
+                queue(Act::new(ActKind::Shield, victim.0));
+            }
         }
-    }
-    if mask.has(id::P34_DELAYED_DAMAGE) && dmg > 1 && !h.execute && is_combat(victim) && !is_sw {
-        let delayed = dmg / 2;
-        let debt = Debt {
-            victim: victim.0,
-            source: h.attacker,
-            generation: u.debt_gen,
-            total: delayed as i32,
-            paid: 0,
-            start: now,
-        };
-        if DEBTS.get().schedule(debt.next_due(), debt) {
-            u.debt = u.debt.saturating_add(delayed as i32);
-            dmg -= delayed;
+        if mask.has(id::P34_DELAYED_DAMAGE) && dmg > 1 && is_combat(victim) && !is_sw {
+            let delayed = dmg / 2;
+            let debt = Debt {
+                victim: victim.0,
+                source: h.attacker,
+                generation: u.debt_gen,
+                total: delayed as i32,
+                paid: 0,
+                start: now,
+            };
+            if DEBTS.get().schedule(debt.next_due(), debt) {
+                u.debt = u.debt.saturating_add(delayed as i32);
+                dmg -= delayed;
+            }
         }
     }
     save_unit(u);
@@ -1796,12 +1841,13 @@ pub fn finish_hit(h: &Hit, dmg: i64, locked: bool) {
     let ah = House(h.att_house);
     let am = h.am;
     let p = pos(victim).unwrap_or((0, 0));
-    if h.kinetic {
+    if h.kinetic && h.splash_wh >= 0 && h.splash_damage > 0 {
         let mut a = Act::new(ActKind::Splash, victim.0);
         a.source = h.attacker;
         a.source_house = ah.0;
         a.house = vh.0;
-        a.amount = pct(h.attack_damage, 50) as i32;
+        a.amount = h.splash_damage;
+        a.warhead = h.splash_wh;
         a.x = p.0 as i32;
         a.y = p.1 as i32;
         a.flags = u32::from(airborne(victim));
@@ -1829,6 +1875,48 @@ pub fn finish_hit(h: &Hit, dmg: i64, locked: bool) {
 }
 
 static SECONDARY_HITS: Global<Queue<(i64, i64, i32), 64>> = Global::new(Queue::new());
+static SPLASH_HITS: Global<Queue<(i64, i64, i32, u8), 64>> = Global::new(Queue::new());
+
+fn record_splash_hit(attacker: Techno, victim: Techno) {
+    if attacker.is_none() || victim.is_none() {
+        return;
+    }
+    let q = SPLASH_HITS.get();
+    // bit 0 (1): skip on_hit_damage (G20/P19/P25); bit 1 (2): skip on_take_damage_reflect (G04).
+    let entry = (attacker.0, victim.0, frame(), 0b11);
+    if !q.push(entry) {
+        let _ = q.pop();
+        let _ = q.push(entry);
+    }
+}
+
+pub fn consume_splash_hit(attacker: Techno, victim: Techno, bit: u8) -> bool {
+    if ANY_B4.load(Relaxed) == 0 {
+        return false;
+    }
+    let q = SPLASH_HITS.get();
+    let n = q.len.get();
+    if n == 0 {
+        return false;
+    }
+    let now = frame();
+    let mut found = false;
+    for _ in 0..n {
+        let Some(mut e) = q.pop() else { break };
+        if !found && e.0 == attacker.0 && e.1 == victim.0 && (e.3 & bit) != 0 {
+            found = true;
+            e.3 &= !bit;
+            if e.3 != 0 && now - e.2 <= 30 {
+                let _ = q.push(e);
+            }
+            continue;
+        }
+        if now - e.2 <= 30 && e.3 != 0 {
+            let _ = q.push(e);
+        }
+    }
+    found
+}
 
 pub fn record_secondary(h: &Hit) {
     if h.active && h.secondary {
@@ -2210,14 +2298,12 @@ fn flush_actions() {
                         n < list.len()
                     });
                 }
-                if let Ok(wh) = TypeRef::warhead(HEX_B4_SPLASH_WH) {
+                if a.warhead >= 0 && a.amount > 0 {
+                    let wh = TypeRef::new(NameKind::Warhead, a.warhead);
+                    let src = source_or_none(a.source);
                     for &raw in &list[..n] {
-                        let _ = Action::damage_from(
-                            Techno(raw),
-                            a.amount,
-                            wh,
-                            source_or_none(a.source),
-                        );
+                        record_splash_hit(src, Techno(raw));
+                        let _ = Action::damage_from(Techno(raw), a.amount, wh, src);
                     }
                 }
             }

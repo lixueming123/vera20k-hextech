@@ -550,3 +550,299 @@ fn b4_p37_kinetic_shell_charges_from_movement() {
     m.tick_n(15);
     assert!(hp(&m, e1) < 800 || hp(&m, e2) < 800);
 }
+
+fn wake(m: &mut Match, id: u64) {
+    m.scene
+        .runtime
+        .simulation
+        .entities_mut_for_test()
+        .mission_mut_for_test(id)
+        .expect("unit")
+        .set_current_for_test(MissionId::from_known(MissionType::Guard), 0);
+}
+
+#[test]
+fn b4_s08_g01_g11_exact_unit_cost_on_live_kills_and_crush() {
+    let mut m = load_match(LaunchCountry::Russia, LaunchCountry::Russia, MAP_LAND, 451);
+    let c = cells(&m, 6);
+    let killer = m.spawn("HTNK", m.human, c[0]);
+    let enemy_shooter = m.spawn("HTNK", m.enemy, c[5]);
+    let enemy_brck = m.spawn_near("NAHAND", m.enemy, c[1]);
+    m.tick_n(2);
+    hold(&mut m, &[killer, enemy_shooter]);
+    m.grant_human(id::S08_FIELD_SALVAGE);
+    m.grant_human(id::G01_BLOOD_BOUNTY);
+    m.grant_human(id::G11_VETERAN_CRADLE);
+
+    // 1. Real crush kill of factory-trained enemy E2 ($100 -> G01 exact $20, NOT fallback $50; G11 exact 2x XP)
+    let v_crush = m.spawn_from_factory("E2", m.enemy, enemy_brck);
+    hold(&mut m, &[v_crush]);
+    // Move killer adjacent to v_crush and crush it.
+    let vc_pos = m.scene.sim().entities().get(v_crush).unwrap().position;
+    let crusher = m.spawn_near("HTNK", m.human, (vc_pos.rx() + 1, vc_pos.ry()));
+    m.tick_n(2);
+    hold(&mut m, &[crusher]);
+    m.set_credits(m.human, 1000);
+    let xp_before = f32::from_bits(m.scene.sim().entities().get(crusher).unwrap().veterancy.raw().bits());
+    {
+        let sim = &mut m.scene.runtime.simulation;
+        let cmd = Command::MoveToObject { entity_id: crusher, target_id: v_crush };
+        let record = sim.encode_megamission_record(m.human, &cmd).expect("crush");
+        let tick = sim.session().tick();
+        sim.queue_command(CommandEnvelope::synchronized(record, tick));
+    }
+    for _ in 0..80 {
+        m.tick();
+        if !m.is_alive(v_crush) { break; }
+    }
+    assert!(!m.is_alive(v_crush), "crusher must crush enemy E2");
+    m.tick_n(3);
+    let xp_after = f32::from_bits(m.scene.sim().entities().get(crusher).unwrap().veterancy.raw().bits());
+    assert_eq!(m.credits(m.human) - 1000, 20, "G01 crush E2 ($100) must pay $20");
+    assert_approx(f64::from(xp_after - xp_before), 200.0 / 2700.0, 0.005, "G11 crush E2 exact 2x XP");
+    hold(&mut m, &[crusher]);
+
+    // 2. Real gunfire kill of enemy E2 ($100 -> G01 exact $20, NOT fallback $50)
+    let p = m.scene.sim().entities().get(killer).unwrap().position;
+    let v_shot_e2 = m.spawn_near("E2", m.enemy, (p.rx() + 2, p.ry()));
+    m.tick_n(2);
+    hold(&mut m, &[v_shot_e2]);
+    m.set_health(v_shot_e2, 5);
+    m.set_credits(m.human, 1000);
+    wake(&mut m, killer);
+    for _ in 0..100 {
+        m.tick();
+        if !m.is_alive(v_shot_e2) { break; }
+    }
+    assert!(!m.is_alive(v_shot_e2), "killer must shoot enemy E2");
+    m.tick_n(3);
+    assert_eq!(m.credits(m.human) - 1000, 20, "G01 shot E2 ($100) must pay $20");
+    hold(&mut m, &[killer]);
+
+    // 3. Real gunfire kill of own APOC ($1750 -> S08 exact $437, NOT fallback $200)
+    let enemy_gun1 = m.spawn("HTNK", m.enemy, c[3]);
+    let pe1 = m.scene.sim().entities().get(enemy_gun1).unwrap().position;
+    let own_apoc = m.spawn_near("APOC", m.human, (pe1.rx() + 2, pe1.ry()));
+    hold(&mut m, &[own_apoc]);
+    m.set_health(own_apoc, 5);
+    m.set_credits(m.human, 1000);
+    for _ in 0..120 {
+        m.tick();
+        if !m.is_alive(own_apoc) { break; }
+    }
+    assert!(!m.is_alive(own_apoc), "enemy must kill own APOC");
+    m.tick_n(3);
+    assert_eq!(m.credits(m.human) - 1000, 437, "S08 shot APOC ($1750) must refund $437");
+    hold(&mut m, &[enemy_gun1]);
+
+    // 4. Real gunfire kill of own E2 ($100 -> S08 exact $25, NOT fallback $62)
+    let enemy_gun2 = m.spawn("HTNK", m.enemy, c[4]);
+    let pe2 = m.scene.sim().entities().get(enemy_gun2).unwrap().position;
+    let own_e2 = m.spawn_near("E2", m.human, (pe2.rx() + 2, pe2.ry()));
+    hold(&mut m, &[own_e2]);
+    m.set_health(own_e2, 5);
+    m.set_credits(m.human, 1000);
+    for _ in 0..120 {
+        m.tick();
+        if !m.is_alive(own_e2) { break; }
+    }
+    assert!(!m.is_alive(own_e2), "enemy must kill own E2");
+    m.tick_n(3);
+    assert_eq!(m.credits(m.human) - 1000, 25, "S08 shot E2 ($100) must refund $25");
+}
+
+#[test]
+fn b4_p13_execute_bypasses_g31_plates_and_p32_shield() {
+    let mut m = game();
+    let c = cells(&m, 5);
+    let attacker = m.spawn("HTNK", m.human, c[0]);
+    let low_both = m.spawn("HTNK", m.enemy, c[1]);
+    let high_shield = m.spawn("HTNK", m.enemy, c[2]);
+    let high_break = m.spawn("APOC", m.enemy, c[3]); // 800 HP (15% = 120), 280 shield
+    let inf_att = m.spawn("E2", m.human, c[4]);
+    m.tick_n(2);
+    hold(&mut m, &[attacker, low_both, high_shield, high_break, inf_att]);
+
+    m.grant_human(id::P13_THE_COLLECTOR);
+    m.grant_human(id::G25_SHARPSHOOTER);
+    m.grant_enemy(id::G31_ARMOR_PLATES);
+    m.grant_enemy(id::P32_ENERGY_SHIELD);
+
+    // 1. Already below 15% HP (50 / 400) with full 2 plates + 140 shield -> instant execute through shield & plates!
+    m.set_health(low_both, 50);
+    m.set_credits(m.human, 1000);
+    m.deal_damage(low_both, 10, Some(attacker), "AP");
+    m.tick_n(3);
+    assert!(
+        !m.is_alive(low_both),
+        "P13 execute must kill <15% HP target through G31 plates and P32 shield (hp={:?}, shield={})",
+        m.health(low_both),
+        ov(&m, low_both, "HexB4Shield")
+    );
+    assert_eq!(m.credits(m.human), 1150, "P13 execute must grant $150 bounty");
+
+    // 2. Above 15% HP (70 / 400) with 140 shield hit by 20 dmg -> absorbed by shield, HP stays 70 -> no execute.
+    m.set_health(high_shield, 70);
+    m.set_credits(m.human, 1000);
+    m.deal_damage(high_shield, 20, Some(attacker), "AP");
+    m.tick_n(3);
+    assert!(m.is_alive(high_shield), "shield absorbed hit before HP dropped under 15%");
+    assert_eq!(hp(&m, high_shield), 70);
+    assert_eq!(m.credits(m.human), 1000);
+
+    // 3. Above 15% HP (130 / 800), drain plates & reduce shield to 10, then deal 20 dmg (even with 175% crit = 35,
+    //    breaks 10 shield and drops HP to 105..120 < 120 without one-shotting 130 HP) -> triggers execute!
+    m.set_health(high_break, 500);
+    m.deal_damage(high_break, 45, Some(attacker), "AP");
+    m.deal_damage(high_break, 45, Some(attacker), "AP");
+    m.tick_n(2);
+    assert_eq!(ov(&m, high_break, "HexB4Plates"), 0);
+    while ov(&m, high_break, "HexB4Shield") > 10 {
+        let cur = ov(&m, high_break, "HexB4Shield") as i32;
+        let chip = (cur - 10).min(15);
+        m.deal_damage(high_break, chip, Some(attacker), "HexOverflowWH");
+        m.tick();
+    }
+    let rem_shield = ov(&m, high_break, "HexB4Shield") as i32;
+    assert!(rem_shield <= 10 && rem_shield >= 1, "rem_shield={rem_shield}");
+    m.set_health(high_break, 130); // 16.25% HP (above 15% = 120)
+    m.set_credits(m.human, 1000);
+    m.deal_damage(high_break, rem_shield + 15, Some(attacker), "AP");
+    m.tick_n(3);
+    assert!(!m.is_alive(high_break), "P13 executes when post-shield HP drops under 15%");
+    assert_eq!(m.credits(m.human), 1150);
+
+    // 4. G25 Sharpshooter 20% execute on <50% HP infantry must also bypass P32 shield!
+    let enemy_pile = m.spawn_near("GAPILE", m.enemy, c[1]);
+    m.tick_n(2);
+    let mut g25_killed_through_shield = false;
+    for _ in 0..30 {
+        let inf_tgt = m.spawn_from_factory("E1", m.enemy, enemy_pile); // 125 HP, 43 shield via BIRTH
+        hold(&mut m, &[inf_tgt]);
+        m.set_health(inf_tgt, 40); // 32% HP (< 50%, > 15% so P13 doesn't trigger)
+        let sh_before = ov(&m, inf_tgt, "HexB4Shield");
+        assert!(sh_before >= 40, "factory E1 must start with P32 shield, got {sh_before}");
+        m.deal_damage(inf_tgt, 5, Some(inf_att), "SA");
+        m.tick_n(16); // clear G25 15-frame execute CD
+        if !m.is_alive(inf_tgt) {
+            g25_killed_through_shield = true;
+            break;
+        }
+    }
+    assert!(g25_killed_through_shield, "G25 execute must bypass P32 energy shield");
+}
+
+#[test]
+fn b4_p37_kinetic_shell_uses_main_warhead_at_75_percent_uncapped() {
+    let mut m = game();
+    let c = cells(&m, 2);
+    let a = m.spawn("HTNK", m.human, c[0]);
+    let tesla = m.spawn("TTNK", m.human, c[1]); // 135 dmg Electric warhead
+    m.tick_n(2);
+    m.grant_human(id::P37_KINETIC_SHELL);
+    m.grant_enemy(id::G04_REACTIVE_ARMOR); // also verify splash does not trigger G04 reflect
+    hold(&mut m, &[a, tesla]);
+
+    let start = m.scene.sim().entities().get(a).unwrap().position;
+    let dest = m
+        .find_free_land_cells((start.rx(), start.ry()), 24)
+        .into_iter()
+        .find(|&(x, y)| {
+            let dx = i32::from(x) - i32::from(start.rx());
+            let dy = i32::from(y) - i32::from(start.ry());
+            dx * dx + dy * dy >= 36
+        })
+        .expect("a cell at least six cells away");
+    order_move(&mut m, a, dest);
+    for _ in 0..360 {
+        m.tick();
+        if ov(&m, a, "HexB4Kinetic") >= 2 {
+            break;
+        }
+    }
+    assert_eq!(ov(&m, a, "HexB4Kinetic"), 2);
+
+    // Place a heavy target (APOC, 800 HP, Heavy armor: AP Verses 100%) and two adjacent enemies
+    // within 1.5 cells: another APOC (Heavy: AP 100%) and a Conscript (E2, 125 HP, None armor: AP 25%).
+    // Note: enemy has G04 (+20% armor -> /1.20).
+    let p = m.scene.sim().entities().get(a).unwrap().position;
+    let main = m.spawn_near("APOC", m.enemy, (p.rx() + 2, p.ry()));
+    let mp = m.scene.sim().entities().get(main).unwrap().position;
+    let near_apoc = m.spawn_near("APOC", m.enemy, (mp.rx() + 1, mp.ry()));
+    let near_inf = m.spawn_near("E2", m.enemy, (mp.rx(), mp.ry() + 1));
+    hold(&mut m, &[main, near_apoc, near_inf]);
+
+    // Wake shooter to fire 1 kinetic shot.
+    let shooter_hp_before = hp(&m, a);
+    wake(&mut m, a);
+    for _ in 0..150 {
+        m.tick();
+        if ov(&m, a, "HexB4Kinetic") < 2 {
+            break;
+        }
+    }
+    hold(&mut m, &[a]);
+    m.tick_n(12);
+
+    let main_lost = 800 - hp(&m, main);
+    let apoc_lost = 800 - hp(&m, near_apoc);
+    let inf_lost = 125 - hp(&m, near_inf);
+    // Rhino main gun = 90 dmg AP. 75% = 68. Against G04 (+20% armor):
+    // - Heavy APOC (100% AP): 68 / 1.20 ≈ 57 dmg (NOT old 113 true dmg!)
+    // - Infantry E2 (25% AP): 68 * 0.25 / 1.20 ≈ 14 dmg (NOT old 113 instant-kill!)
+    assert!(
+        (45..=70).contains(&apoc_lost),
+        "P37 splash on Heavy APOC should be ~57 (75% AP / 1.2 armor), got {apoc_lost}"
+    );
+    assert!(
+        m.is_alive(near_inf) && (10..=22).contains(&inf_lost),
+        "P37 splash on E2 must use AP 25% verses (~14 dmg, not 100% true dmg), got {inf_lost}"
+    );
+    // G04 reflects ONLY the main shot (~main_lost/4), NOT the splash hits!
+    let shooter_lost = shooter_hp_before - hp(&m, a);
+    let expected_reflect = (main_lost + 2) / 4;
+    assert!(
+        (shooter_lost - expected_reflect).abs() <= 3,
+        "G04 must reflect only main shot (~{expected_reflect}), not splash (lost={shooter_lost})"
+    );
+
+    // Also verify NO damage cap: with P01 Glass Cannon (+75% FP), TTNK (135 dmg Electric) ->
+    // 135 * 1.75 * 0.75 = 177 raw -> against G04 (+20% armor, Electric vs Heavy 100%) = ~148 > 120!
+    m.grant_human(id::P01_GLASS_CANNON);
+    let tstart = m.scene.sim().entities().get(tesla).unwrap().position;
+    let tdest = m
+        .find_free_land_cells((tstart.rx(), tstart.ry()), 24)
+        .into_iter()
+        .find(|&(x, y)| {
+            let dx = i32::from(x) - i32::from(tstart.rx());
+            let dy = i32::from(y) - i32::from(tstart.ry());
+            dx * dx + dy * dy >= 36
+        })
+        .expect("tesla dest");
+    order_move(&mut m, tesla, tdest);
+    for _ in 0..360 {
+        m.tick();
+        if ov(&m, tesla, "HexB4Kinetic") >= 1 {
+            break;
+        }
+    }
+    let tp = m.scene.sim().entities().get(tesla).unwrap().position;
+    let tmain = m.spawn_near("APOC", m.enemy, (tp.rx() + 2, tp.ry()));
+    let tmp = m.scene.sim().entities().get(tmain).unwrap().position;
+    let tnear = m.spawn_near("APOC", m.enemy, (tmp.rx() + 1, tmp.ry()));
+    hold(&mut m, &[tmain, tnear]);
+    wake(&mut m, tesla);
+    for _ in 0..150 {
+        m.tick();
+        if ov(&m, tesla, "HexB4Kinetic") == 0 {
+            break;
+        }
+    }
+    hold(&mut m, &[tesla]);
+    m.tick_n(12);
+    let tnear_lost = 800 - hp(&m, tnear);
+    assert!(
+        tnear_lost > 130,
+        "P37 splash must have NO cap (P01 TTNK 75% splash should be ~148 > 130, got {tnear_lost})"
+    );
+}

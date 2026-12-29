@@ -1545,7 +1545,7 @@ pub const AUGMENTS: [AugmentDef; 101] = [
         min_round: 1,
         name: "动能炮弹",
         desc_line1: "战车每移动 3 格储存 1 次动能(最多2)",
-        desc_line2: "消耗后伤害 +150% 并造成 50% 溅射",
+        desc_line2: "消耗后伤害 +150% 并造成 75% 主炮溅射",
         tag: "机动",
         weight: 100,
         ai_weight: 100,
