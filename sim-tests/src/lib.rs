@@ -1,9 +1,9 @@
-//! End-to-end VERA20k engine integration tests for Hextech Protocol v2.0.
+//! End-to-end VERA20k engine integration tests for Hextech Protocol v2.5.
 //!
 //! Loads the real compiled `mod/rules.wasm` and `mod/ui.wasm` into VERA20k's
 //! deterministic headless simulation engine against retail Red Alert 2: Yuri's Revenge
-//! rules/maps and verifies every single one of the 83 augments (`S01`–`S25`,
-//! `G01`–`G29` excl. retired `G03`, `P01`–`P31` excl. retired `P15`).
+//! rules/maps and verifies every single one of the 102 augments (`S01`–`S31`,
+//! `G01`–`G36` excl. retired `G03`, `P01`–`P37` excl. retired `P15`).
 
 #[cfg(test)]
 mod harness;
@@ -22,7 +22,7 @@ mod tests_stress;
 
 #[cfg(test)]
 #[test]
-fn all_83_augments_are_accounted_for_in_sim_test_suite() {
+fn all_102_augments_are_accounted_for_in_sim_test_suite() {
     use hextech_data::{AUGMENTS, id};
     const COVERED: &[u8] = &[
         // Silver (17)

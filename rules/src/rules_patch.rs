@@ -1,4 +1,4 @@
-//! Rules-stage INI setup (`on_rules`) for Hextech Protocol v2.0:
+//! Rules-stage INI setup (`on_rules`) for Hextech Protocol v2.5:
 //! - `P09_PSYCHIC_OVERCLOCK`: clones `YURI` -> `YURI2`, `YURIPR` -> `YURIPR2`,
 //!   `YAPSYT` -> `YAPSYT2`, `MIND` -> `MIND2` with doubled mind-control capacity
 //!   and raises `[CombatDamage] OverloadCount` for clean 6-safe-captive `MIND2`.

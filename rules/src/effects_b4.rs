@@ -1,4 +1,4 @@
-//! Batch 4 Hextech augments (`S26`–`S31`, `G30`–`G35`, `P32`–`P37`).
+//! Batch 4 (v2.5) Hextech augments (`S26`–`S31`, `G30`–`G35`, `P32`–`P37`).
 //!
 //! Decision handlers may only change module memory. World writes and display
 //! variables are flushed on the following frame. Timers run only when due;

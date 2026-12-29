@@ -1,6 +1,6 @@
 [package]
 name = "hextech-ui"
-version = "2.0.0"
+version = "2.5.0"
 edition = "2024"
 publish = false
 description = "Hextech Protocol ui.wasm: non-blocking 3-card augment draft overlay and intel HUD"

@@ -1,4 +1,4 @@
-//! Complete 102-card Hextech Augment catalog v2.0 (31 Silver, 35 Gold, 36 Prismatic).
+//! Complete 102-card Hextech Augment catalog v2.5 (31 Silver, 35 Gold, 36 Prismatic).
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

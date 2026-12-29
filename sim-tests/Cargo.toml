@@ -2,10 +2,10 @@
 
 [package]
 name = "hextech-sim-tests"
-version = "2.0.0"
+version = "2.5.0"
 edition = "2024"
 publish = false
-description = "Full end-to-end VERA20k simulation test suite covering all 82 Hextech Protocol v2.0 augments"
+description = "Full end-to-end VERA20k simulation test suite covering all 102 Hextech Protocol v2.5 augments"
 
 [dependencies]
 hextech-data = { path = "../data" }

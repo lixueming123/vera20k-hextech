@@ -1,5 +1,5 @@
 //! Shared data, protocol, variable names and zero-alloc `Line` builder for
-//! Hextech Protocol v2.0 (`rules.wasm` and `ui.wasm`).
+//! Hextech Protocol v2.5 (`rules.wasm` and `ui.wasm`).
 #![no_std]
 
 pub mod augments;

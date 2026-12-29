@@ -1,4 +1,4 @@
-//! Hextech Protocol v2.0 — `rules.wasm` (lockstep simulation module).
+//! Hextech Protocol v2.5 — `rules.wasm` (lockstep simulation module).
 //!
 //! Runs identically on every peer (desktop and browser), automatically
 //! serialized into saves and included in multiplayer frame checksums.
