@@ -916,3 +916,126 @@ fn p16_and_factory_augments_work_on_real_sidebar_production() {
         "sold barracks survivors must not be cloned (before={e1_before_sell}, after={e1_after_sell})"
     );
 }
+
+#[test]
+fn p03_and_defenses_do_not_spare_units_on_defeat_or_surrender() {
+    use crate::harness::load_match_opts;
+    use vera20k_skirmish_launch::skirmish_launch::SkirmishLaunchOptions;
+
+    // 1. Short-Game defeat (`house_holds_nothing` -> `DEC_DEFEAT` -> `Blowup_All` -> `MPlayer_Defeated`):
+    //    Even when a house holds P03 + P18 + P27 + G31 + P32 + P34 + S26 — including troops
+    //    currently locked in active P03 Second Wind or shielded by P27 — losing/selling its last
+    //    building must destroy EVERY remaining troop with zero survivors.
+    let mut opts = SkirmishLaunchOptions::default();
+    opts.unit_count = 0;
+    opts.short_game = true;
+    let mut m = load_match_opts(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, 391, opts);
+    let e_base = m.base_cell(m.enemy);
+    let e_cells = m.find_free_land_cells(e_base, 12);
+    let h_cells = m.find_free_land_cells(m.base_cell(m.human), 4);
+    let killer = m.spawn("APOC", m.human, h_cells[0]);
+
+    let mut army = Vec::new();
+    for i in 0..4 {
+        army.push(m.spawn("HTNK", m.enemy, e_cells[i]));
+    }
+    for i in 4..8 {
+        army.push(m.spawn("E2", m.enemy, e_cells[i]));
+    }
+    let active_sw = army[0];
+    let p27_wounded = army[1];
+    m.tick_n(2);
+
+    // 1a. Grant P03 first and trigger active Second Wind on `active_sw` cleanly (before P27/P18).
+    m.grant_enemy(id::P03_SECOND_WIND);
+    m.deal_damage(active_sw, 50_000, Some(killer), "AP");
+    m.tick_n(3);
+    assert!(m.is_alive(active_sw), "active_sw must be saved by P03 before defeat");
+    assert_eq!(m.stat_i64(active_sw, Stat::Unkillable), 1, "active_sw has P03 Unkillable");
+
+    // 1b. Now grant all remaining defensive augments and wound `p27_wounded` so P27 shields it.
+    m.set_health(p27_wounded, 100);
+    for aug in [
+        id::P18_MICRO_DODGE,
+        id::P27_IRON_PULSE,
+        id::G31_ARMOR_PLATES,
+        id::P32_ENERGY_SHIELD,
+        id::P34_DELAYED_DAMAGE,
+        id::S26_NARROW_ESCAPE,
+    ] {
+        m.grant_enemy(aug);
+    }
+    m.tick_n(3);
+
+    // Eliminate every enemy building and MCV (simulating AI selling off its base in Short Game).
+    let base_assets: Vec<u64> = m
+        .scene
+        .sim()
+        .entities()
+        .iter_with_core()
+        .filter(|(_, e, c)| {
+            e.owner() == m.enemy
+                && c.is_alive()
+                && (e.category() == vera20k_map::map::entities::EntityCategory::Structure
+                    || matches!(m.scene.sim().resolve(e.type_ref()), "SMCV" | "AMCV" | "PCV"))
+        })
+        .map(|(id, _, _)| id)
+        .collect();
+    assert!(!base_assets.is_empty(), "enemy starts with base asset");
+    for bid in base_assets {
+        m.deal_damage(bid, 50_000, Some(killer), "AP");
+    }
+    m.tick_n(10);
+
+    assert!(
+        m.scene.sim().houses().get(&m.enemy).unwrap().is_defeated(),
+        "enemy must be defeated after losing all buildings/MCVs"
+    );
+    let survivors: Vec<(u64, String, i32)> = m
+        .scene
+        .sim()
+        .entities()
+        .iter_with_core()
+        .filter(|(_, e, c)| e.owner() == m.enemy && c.is_alive())
+        .map(|(id, e, c)| (id, m.scene.sim().resolve(e.type_ref()).to_string(), c.health().current()))
+        .collect();
+    assert!(
+        survivors.is_empty(),
+        "defeated house with P03+defenses must have 0 surviving troops, found: {survivors:?}"
+    );
+
+    // 2. Direct surrender (`flag_house_to_die`, which runs `Blowup_All` WITHOUT `DEC_DEFEAT`):
+    //    Attackerless C4Warhead forced kills must likewise destroy every unit cleanly.
+    let mut opts2 = SkirmishLaunchOptions::default();
+    opts2.unit_count = 0;
+    opts2.short_game = true;
+    let mut m2 = load_match_opts(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, 392, opts2);
+    let e2_cells = m2.find_free_land_cells(m2.base_cell(m2.enemy), 8);
+    let h2_cells = m2.find_free_land_cells(m2.base_cell(m2.human), 4);
+    let killer2 = m2.spawn("APOC", m2.human, h2_cells[0]);
+    let t_sw = m2.spawn("HTNK", m2.enemy, e2_cells[0]);
+    let t_fresh = m2.spawn("APOC", m2.enemy, e2_cells[1]);
+    let inf_fresh = m2.spawn("E2", m2.enemy, e2_cells[2]);
+    m2.tick_n(2);
+    m2.grant_enemy(id::P03_SECOND_WIND);
+    m2.deal_damage(t_sw, 50_000, Some(killer2), "AP");
+    m2.tick_n(3);
+    assert!(m2.is_alive(t_sw), "t_sw enters active P03 before surrender");
+    assert_eq!(m2.stat_i64(t_sw, Stat::Unkillable), 1, "t_sw has P03 Unkillable");
+    for aug in [
+        id::P18_MICRO_DODGE,
+        id::P27_IRON_PULSE,
+        id::G31_ARMOR_PLATES,
+        id::P32_ENERGY_SHIELD,
+        id::P34_DELAYED_DAMAGE,
+    ] {
+        m2.grant_enemy(aug);
+    }
+    m2.tick_n(2);
+
+    assert!(m2.scene.runtime.simulation.flag_house_to_die(m2.enemy));
+    m2.tick_n(120);
+    assert!(!m2.is_alive(t_sw), "Flag_To_Die must kill active P03 tank");
+    assert!(!m2.is_alive(t_fresh), "Flag_To_Die must kill shielded/plated tank");
+    assert!(!m2.is_alive(inf_fresh), "Flag_To_Die must kill P03/P18 infantry");
+}

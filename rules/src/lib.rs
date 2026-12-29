@@ -151,6 +151,22 @@ fn init_superweapon_warheads() {
             state::push_sw_warhead_id(wh_id);
         }
     }
+    // Resolve `[CombatDamage] C4Warhead=` (stock `Super`) so engine forced kills
+    // (`Blowup_All`, `Flag_To_Die`, bridge collapse, Chronosphere/IronCurtain organic kills)
+    // bypass all defensive augments.
+    let mut c4_set = false;
+    if let Ok(val) = Rules::get("CombatDamage", "C4Warhead", &mut buf) {
+        let trimmed = state::trim_ascii(val);
+        if let Ok(wh_id) = lookup(NameKind::Warhead, trimmed) {
+            state::set_c4_warhead_id(wh_id);
+            c4_set = true;
+        }
+    }
+    if !c4_set {
+        if let Ok(wh_id) = lookup(NameKind::Warhead, "Super") {
+            state::set_c4_warhead_id(wh_id);
+        }
+    }
 }
 
 fn setup_triggers() {
@@ -225,8 +241,9 @@ fn setup_triggers() {
         state::TRIG_FATAL_CONYARD.store(t.0, Relaxed);
     }
 
+    // Always enabled (fires only when a house holds nothing): handles both S14 Short-Game
+    // ConYard rescue veto AND marking approved defeats so `Blowup_All` bypasses all defenses.
     let dec_defeat = Trigger::on(Event::DEFEAT)
-        .disabled()
         .decide_sync(DEC_DEFEAT)
         .ok();
     if let Some(t) = dec_defeat {

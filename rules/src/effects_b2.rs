@@ -646,8 +646,12 @@ pub fn on_conyard_fatal_fallback(event: FatalDamageEvent) {
     }
 }
 
-/// S14 Short-Game protection: vetoes defeat for 1 frame ONLY when a Construction Yard
-/// fatal loss just queued an emergency MCV spawn for this frame's `flush_same_frame_b2`.
+/// Defeat gate decision:
+/// - `S14_WAR_INSURANCE`: vetoes defeat for 1 frame ONLY when a Construction Yard fatal loss
+///   just queued an emergency MCV spawn for this frame's `flush_same_frame_b2`.
+/// - Otherwise (defeat approved): records `defeat_blowup_frame = now` so the immediately
+///   following `Blowup_All` destroys all remaining units without being blocked by `P03`,
+///   `P18`, `P27`, `G31`, `P32`, `P34`, or `S26`.
 pub fn decide_defeat(mut d: DefeatDecision) {
     if d.previous() == 0 {
         return;
@@ -656,12 +660,13 @@ pub fn decide_defeat(mut d: DefeatDecision) {
     let Some(slot) = state::slot_of(house) else {
         return;
     };
-    if !has(slot.mask(), id::S14_WAR_INSURANCE) {
+    if has(slot.mask(), id::S14_WAR_INSURANCE)
+        && slot.s14_pending_mcv_cell.load(Relaxed) != NO_HANDLE
+    {
+        d.set_result(0);
         return;
     }
-    if slot.s14_pending_mcv_cell.load(Relaxed) != NO_HANDLE {
-        d.set_result(0);
-    }
+    slot.defeat_blowup_frame.store(frame(), Relaxed);
 }
 
 fn try_spawn_s14_emergency_mcv(slot: &HouseSlot, fallback_cell: Cell) {

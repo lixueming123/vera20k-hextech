@@ -137,6 +137,9 @@ pub struct HouseSlot {
     pub p28_fire_tier: AtomicU32,
     /// `P31_ORBITAL_SUPPLY`: next orbital supply drop frame (`0` = inactive).
     pub p31_next_supply: AtomicI32,
+    /// Exact frame on which `DEC_DEFEAT` approved defeat so `Blowup_All` bypasses
+    /// all defensive augments (`P03`/`P18`/`P27`/`G31`/`P32`/`P34`/`S26`).
+    pub defeat_blowup_frame: AtomicI32,
 }
 
 impl HouseSlot {
@@ -206,6 +209,7 @@ impl HouseSlot {
         p28_last_fire_poll: AtomicI32::new(0),
         p28_fire_tier: AtomicU32::new(0),
         p31_next_supply: AtomicI32::new(0),
+        defeat_blowup_frame: AtomicI32::new(-1),
     };
 
     pub fn is_active(&self) -> bool {
@@ -330,6 +334,24 @@ pub static G16_ASSET_CURSOR: AtomicU32 = AtomicU32::new(0);
 const SW_WH_CAP: usize = 8;
 static SW_WARHEAD_IDS: [AtomicI32; SW_WH_CAP] = [const { AtomicI32::new(-1) }; SW_WH_CAP];
 static SW_WARHEAD_LEN: AtomicU32 = AtomicU32::new(0);
+/// Resolved `[CombatDamage] C4Warhead=` ID (e.g. `Super`) used by engine forced kills
+/// (`Blowup_All`, `Flag_To_Die`, bridge collapse, Chronosphere/IronCurtain organic kills).
+static C4_WARHEAD_ID: AtomicI32 = AtomicI32::new(-1);
+
+pub fn set_c4_warhead_id(wh_id: i32) {
+    if wh_id >= 0 {
+        C4_WARHEAD_ID.store(wh_id, Relaxed);
+    }
+}
+
+pub fn c4_warhead_id() -> i32 {
+    C4_WARHEAD_ID.load(Relaxed)
+}
+
+pub fn is_c4_warhead_id(wh_id: i32) -> bool {
+    let c4 = C4_WARHEAD_ID.load(Relaxed);
+    c4 >= 0 && wh_id == c4
+}
 
 pub fn push_sw_warhead_id(wh_id: i32) {
     if wh_id < 0 || is_sw_warhead_id(wh_id) {
@@ -1362,7 +1384,12 @@ pub fn track_second_wind_active(unit: Techno, expire_frame: i32) {
     }
 }
 
-pub fn drain_expired_second_wind(now: i32, mut on_expire: impl FnMut(Techno)) {
+pub fn drain_expired_or_defeated_second_wind(
+    now: i32,
+    mut is_defeated: impl FnMut(Techno) -> bool,
+    mut on_expire: impl FnMut(Techno),
+    mut on_defeated: impl FnMut(Techno),
+) {
     let len = (SW_ACTIVE_LEN.load(Relaxed) as usize).min(SW_ACTIVE_CAP);
     if len == 0 {
         return;
@@ -1374,8 +1401,11 @@ pub fn drain_expired_second_wind(now: i32, mut on_expire: impl FnMut(Techno)) {
         if raw == NO_HANDLE {
             continue;
         }
-        if now >= exp {
-            on_expire(Techno(raw));
+        let unit = Techno(raw);
+        if is_defeated(unit) {
+            on_defeated(unit);
+        } else if now >= exp {
+            on_expire(unit);
         } else {
             if write != read {
                 SW_ACTIVE_UNITS[write].store(raw, Relaxed);

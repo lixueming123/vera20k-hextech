@@ -1217,12 +1217,25 @@ pub fn decide_take_damage(mut d: TakeDamageDecision) {
     let Ok(victim_house) = victim.owner() else {
         return;
     };
-    let victim_cat = object_category(victim);
-    let victim_mask = state::house_mask(victim_house);
     let wh = d.warhead();
-    let is_sw = state::is_sw_warhead_id(wh);
     let attacker = d.attacker();
     let now = frame();
+
+    // Never mitigate or prevent engine defeat/surrender/forced-kill damage (`Blowup_All`,
+    // `Flag_To_Die`, bridge collapse, Chronosphere/IronCurtain organic kills).
+    let victim_defeating = get(victim_house, Prop::IsDefeated) == Ok(1)
+        || state::slot_of(victim_house)
+            .is_some_and(|s| s.defeat_blowup_frame.load(Relaxed) == now);
+    let system_forced_kill = attacker.is_none()
+        && state::is_c4_warhead_id(wh)
+        && dmg >= get(victim, Prop::Health).unwrap_or(0);
+    if victim_defeating || system_forced_kill {
+        return;
+    }
+
+    let victim_cat = object_category(victim);
+    let victim_mask = state::house_mask(victim_house);
+    let is_sw = state::is_sw_warhead_id(wh);
 
     // 0a. Victim-side P27 (Iron Pulse): 14s damage immunity short-circuits all damage & procs.
     if effects_b3::is_p27_shielded(victim, now) {
@@ -1665,6 +1678,17 @@ pub(crate) fn deal_mod_damage(
         return;
     }
     let now = frame();
+    if get(victim_house, Prop::IsDefeated) == Ok(1)
+        || state::slot_of(victim_house)
+            .is_some_and(|s| s.defeat_blowup_frame.load(Relaxed) == now)
+    {
+        if !source.is_none() {
+            let _ = Action::damage_from(victim, raw_dmg, wh, source);
+        } else {
+            let _ = Action::damage(victim, raw_dmg, wh);
+        }
+        return;
+    }
 
     // 1. Victim-side P27 (Iron Pulse): 14s full damage immunity.
     if effects_b3::is_p27_shielded(victim, now) {
@@ -1807,18 +1831,52 @@ pub(crate) fn deal_mod_damage(
 /// survival heals (25% max HP), and flushes Collector execute (P13) bounties right away.
 pub fn flush_same_frame() {
     let now = frame();
-    // Apply 25% max-HP survival heal on the exact frame P03 invulnerability expires.
-    state::drain_expired_second_wind(now, |unit| {
-        if let (Ok(hp), Ok(strength)) = (get(unit, Prop::Health), get(unit, Prop::Strength)) {
-            if hp > 0 && strength > 0 {
-                let heal_amt = ((strength * 25 / 100).max(15)) as i32;
-                let _ = Action::heal(unit, heal_amt);
+    // Apply 25% max-HP survival heal on the exact frame P03 invulnerability expires,
+    // and strip+finish any P03-locked unit whose owner has since been defeated (e.g.
+    // under Phobos `Unkillable` clamp during `Blowup_All` / `Flag_To_Die`).
+    state::drain_expired_or_defeated_second_wind(
+        now,
+        |unit| {
+            unit.owner().is_ok_and(|h| {
+                get(h, Prop::IsDefeated) == Ok(1)
+                    || state::slot_of(h)
+                        .is_some_and(|s| s.defeat_blowup_frame.load(Relaxed) == now)
+            })
+        },
+        |unit| {
+            if let (Ok(hp), Ok(strength)) = (get(unit, Prop::Health), get(unit, Prop::Strength)) {
+                if hp > 0 && strength > 0 {
+                    let heal_amt = ((strength * 25 / 100).max(15)) as i32;
+                    let _ = Action::heal(unit, heal_amt);
+                }
             }
-        }
-    });
+        },
+        |unit| {
+            let _ = Action::remove_modifiers(unit, GRP_P03_UNKILLABLE, None);
+            let _ = Action::remove_modifiers(unit, GRP_P03_SPEED, None);
+            let _ = Action::remove_modifiers(unit, GRP_P03_ROF, None);
+            let _ = Action::remove_modifiers(unit, GRP_P03_TINT, None);
+            let _ = SECOND_WIND_USED.set(unit, 0);
+            if let Ok(hp) = get(unit, Prop::Health) {
+                if hp > 0 {
+                    let c4_id = state::c4_warhead_id();
+                    if c4_id >= 0 {
+                        let wh = TypeRef::new(NameKind::Warhead, c4_id);
+                        let _ = Action::damage(unit, (hp as i32).saturating_add(1000), wh);
+                    }
+                }
+            }
+        },
+    );
 
     state::drain_second_wind(|unit| {
-        activate_second_wind_now(unit, now);
+        let defeated = unit.owner().is_ok_and(|h| {
+            get(h, Prop::IsDefeated) == Ok(1)
+                || state::slot_of(h).is_some_and(|s| s.defeat_blowup_frame.load(Relaxed) == now)
+        });
+        if !defeated {
+            activate_second_wind_now(unit, now);
+        }
     });
 
     state::drain_collector_exec(|house, cell| {
