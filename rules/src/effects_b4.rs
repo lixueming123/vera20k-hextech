@@ -690,8 +690,15 @@ fn classify(ty: TypeRef) -> TypeInfo {
     let mut nb = [0u8; 64];
     if let Ok(name) = vera20k_sdk::name_of(NameKind::TechnoType, ty.id(), &mut nb) {
         let named = |list: &[&str]| list.iter().any(|n| n.eq_ignore_ascii_case(name));
+        // Multi-turret/WeaponCount units (notably `SREF` Prism Tank with `Weapon1=Comet`)
+        // omit `Primary=`/`Secondary=` in stock rulesmd.ini, so check `Weapon1`/`Weapon2`,
+        // `OpenTopped`, and `Spawns` alongside them.
         let armed = rule_present(name, "Primary")
             || rule_present(name, "Secondary")
+            || rule_present(name, "Weapon1")
+            || rule_present(name, "Weapon2")
+            || rule_yes(name, "OpenTopped")
+            || rule_present(name, "Spawns")
             || named(&["FV", "CARRIER", "DEST", "BFRT", "ASSH", "HORNET"]);
         let air = cat == 2
             || named(&[

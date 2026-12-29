@@ -937,3 +937,47 @@ fn b4_mod_damage_respects_p03_second_wind_p27_and_p32_shield() {
     assert!(m.is_alive(delayed_inf), "P34 delayed debt tick must trigger P03 instead of bypassing it");
     assert_approx(m.stat_f64(delayed_inf, Stat::Rof), 0.50, 0.03, "delayed_inf activated P03");
 }
+
+#[test]
+fn b4_sref_weapon1_tank_gets_flagship_and_batch4_effects() {
+    let mut m = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, 412);
+    let c = cells(&m, 5);
+    let mtnk = m.spawn("MTNK", m.human, c[0]);
+    let sref = m.spawn("SREF", m.human, c[1]);
+    let cmin = m.spawn("CMIN", m.human, c[2]);
+    let amcv = m.spawn("AMCV", m.human, c[3]);
+    m.tick_n(2);
+    hold(&mut m, &[mtnk, sref, cmin, amcv]);
+
+    // SREF ($1200) uses WeaponCount=1 / Weapon1=Comet (no Primary/Secondary in stock rulesmd.ini).
+    // It must still be classified as an armed ground tank, beat MTNK ($700) for P35 Flagship,
+    // and receive Batch 4 tank/combat unit resources (G31 plates, P32 shield, P37 kinetic).
+    m.grant_human(id::P35_FLAGSHIP);
+    m.grant_human(id::G31_ARMOR_PLATES);
+    m.grant_human(id::P32_ENERGY_SHIELD);
+    m.grant_human(id::P37_KINETIC_SHELL);
+    m.tick_n(30);
+
+    assert_eq!(ov(&m, sref, "HexB4Flagship"), 1, "SREF ($1200) must be appointed P35 Flagship");
+    assert_eq!(ov(&m, mtnk, "HexB4Flagship"), 0, "cheaper MTNK must not beat SREF");
+    assert_eq!(ov(&m, cmin, "HexB4Flagship"), 0, "CMIN miner must stay excluded");
+    assert_eq!(ov(&m, amcv, "HexB4Flagship"), 0, "AMCV must stay excluded");
+    assert_approx(m.stat_f64(sref, Stat::Armor), 2.5, 0.03, "SREF flagship armor x2.5");
+    assert_approx(m.stat_f64(sref, Stat::Firepower), 1.5, 0.03, "SREF flagship firepower x1.5");
+    assert_eq!(ov(&m, sref, "HexB4Plates"), 2, "SREF receives G31 armor plates");
+    assert!(ov(&m, sref, "HexB4Shield") > 0, "SREF receives P32 energy shield");
+    assert_eq!(ov(&m, sref, "HexB4KineticOn"), 1, "SREF tracks P37 kinetic shell");
+
+    // When a more expensive BFRT ($2000) arrives and flagship is out of combat for 10s,
+    // Flagship transfers to BFRT and nearby SREF receives the +20% flagship aura instead.
+    let sp = m.scene.sim().entities().get(sref).unwrap().position;
+    let bfrt = m.spawn_near("BFRT", m.human, (sp.rx() + 1, sp.ry()));
+    m.tick_n(2);
+    hold(&mut m, &[mtnk, sref, cmin, amcv, bfrt]);
+    m.tick_n(175);
+
+    assert_eq!(ov(&m, bfrt, "HexB4Flagship"), 1, "BFRT ($2000) takes over Flagship");
+    assert_eq!(ov(&m, sref, "HexB4Flagship"), 0, "SREF relinquishes Flagship");
+    assert_approx(m.stat_f64(sref, Stat::Armor), 1.2, 0.03, "SREF receives +20% Flagship aura armor");
+    assert_approx(m.stat_f64(sref, Stat::Firepower), 1.2, 0.03, "SREF receives +20% Flagship aura firepower");
+}
