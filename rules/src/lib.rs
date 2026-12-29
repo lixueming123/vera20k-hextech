@@ -69,6 +69,7 @@ vera20k_sdk::vars! {
     pub static B4_MOBILIZATION: HouseVar = ("HexB4Mobil", Private, 0);
     pub static GOLDEN_CARDS: HouseVar = ("HexGoldenCards", Private, 0);
     pub static GOLDEN_STATE: HouseVar = ("HexGoldenState", Private, 0);
+    pub static G36_RAMP: ObjectVar = ("HexG36Ramp", Private, 0);
 }
 
 vera20k_sdk::notify_names! {
@@ -113,6 +114,7 @@ const DEC_PROD_ALLOWED: i32 = 28;
 const DEC_FATAL_UNIT: i32 = 29;
 const DEC_B4_FIRE: i32 = 30;
 const EV_B4_FIRE: i32 = 31;
+const EV_GATTLING_FIRE: i32 = 32;
 
 // ------------------------------------------------------------- Lifecycle
 
@@ -569,6 +571,21 @@ fn setup_triggers() {
             .enqueue(EV_STOCK_MIND_FIRE)
             .done();
     }
+
+    // G36 Gattling Overdrive: type-bound & lazy-enabled only when a Yuri house picks G36.
+    let gattling_fire = Trigger::on(Event::FIRE)
+        .disabled()
+        .enqueue(EV_GATTLING_FIRE)
+        .done()
+        .ok();
+    if let Some(t) = gattling_fire {
+        state::TRIG_GATTLING_FIRE.store(t.0, Relaxed);
+        for name in ["YTNK", "YAGGUN"] {
+            if let Ok(ty) = TypeRef::techno_type(name) {
+                let _ = t.bind(ty);
+            }
+        }
+    }
 }
 
 fn type_rule_truthy(ty: TypeRef, key: &str) -> bool {
@@ -711,6 +728,7 @@ vera20k_sdk::on_events!(
     EV_TRANSPORT_EXIT => effects_b3::on_transport_exited,
     EV_SW_LAUNCHED => effects_b3::on_superweapon_launched,
     EV_B4_FIRE => effects_b4::on_fire,
+    EV_GATTLING_FIRE => effects_b2::on_gattling_fire,
 );
 vera20k_sdk::on_decide!(
     shared_delivery:

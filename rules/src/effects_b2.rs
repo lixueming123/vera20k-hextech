@@ -12,18 +12,18 @@ use vera20k_sdk::{
 };
 
 use crate::effects::{
-    GRP_PICK_FLASH, apply_passive_modifiers, collect_living_related_houses, collect_owned_of_type,
-    first_anim, first_techno, first_warhead, has_deploys_into, is_free_slave_unit, is_free_unit,
-    is_naval_vehicle, is_non_combat_utility_vehicle, is_trainable, mark_free_unit,
-    matches_any_type, notify_spawn, object_category, preserve_unit_state, spawn_near_compact,
-    spawn_unit_for_house,
+    GRP_PICK_FLASH, ModDmgKind, apply_passive_modifiers, collect_living_related_houses,
+    collect_owned_of_type, deal_mod_damage, first_anim, first_techno, first_warhead,
+    has_deploys_into, is_free_slave_unit, is_free_unit, is_naval_vehicle,
+    is_non_combat_utility_vehicle, is_trainable, mark_free_unit, matches_any_type, notify_spawn,
+    object_category, preserve_unit_state, spawn_near_compact, spawn_unit_for_house,
 };
 use crate::rules_patch::{
     GAPOWR2_TYPE, HEX_BURST_WH, HEX_CHAIN_WH, HEX_ORBITAL_WH, HEX_RAD_DEATH_WH, HEX_REFLECT_WH,
     NANRCT2_TYPE, NAPOWR2_TYPE, YAPOWR2_TYPE, YURIPR2_TYPE,
 };
 use crate::state::{self, HouseSlot, Side};
-use crate::{EMP_CD, HEX_MISS, HEX_QUEST_DONE, LAST_STAND_ON, QUEST_PROG, effects_b3};
+use crate::{EMP_CD, G36_RAMP, HEX_MISS, HEX_QUEST_DONE, LAST_STAND_ON, QUEST_PROG, effects_b3};
 
 // Distinct Batch 2 modifier groups (never collide with Batch 1 groups 102..400).
 pub const GRP_S12_ARMOR: i32 = 512;
@@ -64,6 +64,11 @@ pub const GRP_P21_TINT: i32 = 548;
 pub const GRP_P22_BUILD: i32 = 549;
 pub const GRP_P22_FIRE: i32 = 550;
 pub const GRP_P22_ARMOR: i32 = 551;
+pub const GRP_G36_RANGE: i32 = 552;
+pub const GRP_G36_FIRE: i32 = 553;
+pub const GRP_G36_ARMOR: i32 = 554;
+pub const GRP_G36_RAMP_ROF: i32 = 555;
+pub const GRP_G36_RAMP_FIRE: i32 = 556;
 
 const POWER_POLL_INTERVAL_FRAMES: i32 = 60;       // S13: 4 game sec
 const TYCOON_SUBSIDY_FRAMES: i32 = 900;           // S17: 60 game sec
@@ -84,6 +89,9 @@ const POWER_CLONE_PAIRS: [(&str, &str); 4] = [
 ];
 
 const TESLA_UNITS: &[&str] = &["TESLA", "SHK", "TTNK"];
+const GATTLING_UNITS: &[&str] = &["YTNK", "YAGGUN"];
+const G36_MAX_STACKS: i32 = 6;
+const G36_DECAY_FRAMES: i32 = 45; // 3.0 game sec without firing resets ramp-up
 const CONYARDS: &[&str] = &["GACNST", "NACNST", "YACNST"];
 const MCVS: &[&str] = &["AMCV", "SMCV", "PCV"];
 const SHIPYARDS: &[&str] = &["GAYARD", "NAYARD", "YAYARD"];
@@ -136,6 +144,9 @@ pub fn on_augment_picked_b2(slot: &HouseSlot, aug_id: u8, now: i32) {
         id::G21_IFV_ARMOR => {
             spawn_ifv_reinforcements(slot);
             retro_sync_ifvs(house);
+        }
+        id::G36_GATTLING_OVERDRIVE => {
+            spawn_gattling_reinforcements(slot);
         }
         id::P20_IRON_HIVE => {
             slot.p20_last_spawn.store(now, Relaxed);
@@ -324,6 +335,38 @@ pub fn apply_passive_modifiers_b2(obj: Techno, cat: Category, slot: &HouseSlot, 
             -1,
             0,
             GRP_G22_ARMOR,
+        );
+    }
+
+    // G36: Yuri Gattling Overdrive — Gattling Tank & Gattling Cannon gain +2 range,
+    // +30% firepower, and +30% armor (plus sustained-fire ramp-up in `on_gattling_fire`).
+    if has(mask, id::G36_GATTLING_OVERDRIVE) && matches_any_type(obj, GATTLING_UNITS) {
+        let _ = Modifier::new(
+            obj,
+            Prop::WeaponRangeExtra,
+            ModifierOp::Add,
+            512,
+            -1,
+            0,
+            GRP_G36_RANGE,
+        );
+        let _ = Modifier::new(
+            obj,
+            Prop::FirepowerMultiplier,
+            ModifierOp::Multiply,
+            fixed(1.30),
+            -1,
+            0,
+            GRP_G36_FIRE,
+        );
+        let _ = Modifier::new(
+            obj,
+            Prop::ArmorMultiplier,
+            ModifierOp::Multiply,
+            fixed(1.30),
+            -1,
+            0,
+            GRP_G36_ARMOR,
         );
     }
 
@@ -871,6 +914,85 @@ fn spawn_ifv_reinforcements(slot: &HouseSlot) {
     }
 }
 
+fn spawn_gattling_reinforcements(slot: &HouseSlot) {
+    let house = slot.house();
+    let mask = slot.mask();
+    let Ok(ytnk_ty) = TypeRef::techno_type("YTNK") else {
+        return;
+    };
+    let mut spawned = 0u8;
+    let mut last_cell = Cell(NO_HANDLE);
+    for _ in 0..2 {
+        if let Some((unit, cell)) = spawn_unit_for_house(house, ytnk_ty, false) {
+            mark_free_unit(unit);
+            let _ = set(unit, Prop::Rank, 1);
+            apply_passive_modifiers(unit, Category::Vehicle, mask);
+            let _ = Modifier::new(
+                unit,
+                Prop::TintColor,
+                ModifierOp::Override,
+                0xC850FF,
+                60,
+                0,
+                GRP_PICK_FLASH,
+            );
+            spawned += 1;
+            last_cell = cell;
+        }
+    }
+    if spawned > 0 {
+        notify_spawn(slot, id::G36_GATTLING_OVERDRIVE, spawned, last_cell);
+    }
+}
+
+/// G36 Gattling Overdrive — sustained fire ramps up to +35% fire rate (ROF x0.741)
+/// and +30% extra firepower over 6 shots; decays cleanly after 3s without firing.
+pub fn on_gattling_fire(event: FireEvent) {
+    let shooter = event.shooter();
+    if shooter.is_none() || !matches_any_type(shooter, GATTLING_UNITS) {
+        return;
+    }
+    let Ok(house) = shooter.owner() else {
+        return;
+    };
+    if !has(state::house_mask(house), id::G36_GATTLING_OVERDRIVE) {
+        return;
+    }
+    let now = frame();
+    let packed = G36_RAMP.get(shooter).unwrap_or(0);
+    let last_frame = (packed >> 8) as i32;
+    let prev_stacks = (packed & 0xFF) as i32;
+    let stacks = if prev_stacks > 0 && now - last_frame <= G36_DECAY_FRAMES {
+        (prev_stacks + 1).min(G36_MAX_STACKS)
+    } else {
+        1
+    };
+    let _ = G36_RAMP.set(shooter, (i64::from(now) << 8) | i64::from(stacks));
+
+    // Stacks 1..=6 -> +5%..+30% firepower, +5.8%..+35% fire rate (ROF x0.945..x0.741).
+    const RAMP_ROF: [f64; 6] = [0.945, 0.896, 0.851, 0.811, 0.774, 0.741];
+    const RAMP_FIRE: [f64; 6] = [1.05, 1.10, 1.15, 1.20, 1.25, 1.30];
+    let idx = (stacks - 1) as usize;
+    let _ = Modifier::new(
+        shooter,
+        Prop::ROFMultiplier,
+        ModifierOp::Multiply,
+        fixed(RAMP_ROF[idx]),
+        G36_DECAY_FRAMES,
+        0,
+        GRP_G36_RAMP_ROF,
+    );
+    let _ = Modifier::new(
+        shooter,
+        Prop::FirepowerMultiplier,
+        ModifierOp::Multiply,
+        fixed(RAMP_FIRE[idx]),
+        G36_DECAY_FRAMES,
+        0,
+        GRP_G36_RAMP_FIRE,
+    );
+}
+
 /// G15 Iron Charge — crushing an enemy heals 20% max HP and grants 4s surge (+25% speed/armor).
 pub fn on_crushed(event: CrushedEvent) {
     let crusher = event.crusher();
@@ -1102,7 +1224,7 @@ pub fn on_hit_damage(event: TakeDamageEvent) {
             for (target, pct) in [(best1.0, 60i64), (best2.0, 40), (best3.0, 25)] {
                 if !target.is_none() {
                     let cd = ((dmg * pct + 50) / 100).max(1) as i32;
-                    let _ = Action::damage_from(target, cd, chain_wh, attacker);
+                    deal_mod_damage(target, cd, chain_wh, attacker, att_house, ModDmgKind::Normal);
                     if let Some(a) = spark {
                         let _ = Action::spawn_anim(target, a);
                     }

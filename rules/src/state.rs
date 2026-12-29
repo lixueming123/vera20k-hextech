@@ -314,6 +314,7 @@ pub static TRIG_TRANSPORT_EXIT: AtomicI64 = AtomicI64::new(NO_HANDLE);
 pub static TRIG_SW_LAUNCHED: AtomicI64 = AtomicI64::new(NO_HANDLE);
 pub static TRIG_PROD_ALLOWED: AtomicI64 = AtomicI64::new(NO_HANDLE);
 pub static TRIG_FATAL_UNIT: AtomicI64 = AtomicI64::new(NO_HANDLE);
+pub static TRIG_GATTLING_FIRE: AtomicI64 = AtomicI64::new(NO_HANDLE);
 
 /// Cached once at scenario start: `1` if map has at least one cash-producing tech building (`S19`).
 pub static MAP_HAS_CASH_TECH_BLDG: AtomicU32 = AtomicU32::new(0);
@@ -881,6 +882,9 @@ pub fn enable_lazy_trigger_for(aug_id: u8) {
         id::G21_IFV_ARMOR => {
             enable(TRIG_IFV_ADD.load(Relaxed));
             enable(TRIG_IFV_REM.load(Relaxed));
+        }
+        id::G36_GATTLING_OVERDRIVE => {
+            enable(TRIG_GATTLING_FIRE.load(Relaxed));
         }
         // Batch 3 lazy triggers
         id::S18_INFILTRATION_EXPERT => {

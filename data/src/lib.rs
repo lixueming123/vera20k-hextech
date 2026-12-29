@@ -107,7 +107,7 @@ pub const fn augment_icon_kind(aug_id: u8) -> IconKind {
         id::G31_ARMOR_PLATES => IconKind::Defense,
         id::G32_SHARED_GLORY => IconKind::Veteran,
         id::G33_MOBILIZATION => IconKind::Tech,
-        id::G34_AMMO_RECOVERY => IconKind::Offense,
+        id::G34_AMMO_RECOVERY | id::G36_GATTLING_OVERDRIVE => IconKind::Offense,
         id::G35_OVERKILL => IconKind::Crit,
         id::P32_ENERGY_SHIELD => IconKind::Defense,
         id::P33_DUAL_FIRE_CONTROL => IconKind::Offense,
@@ -718,7 +718,7 @@ mod tests {
 
     #[test]
     fn catalog_ids_and_lookup_are_unique() {
-        assert_eq!(AUGMENTS.len(), 101);
+        assert_eq!(AUGMENTS.len(), 102);
         let mut silver = 0;
         let mut gold = 0;
         let mut prism = 0;
@@ -742,12 +742,13 @@ mod tests {
                 Tier::Prismatic => prism += 1,
             }
         }
-        assert_eq!((silver, gold, prism), (31, 34, 36));
+        assert_eq!((silver, gold, prism), (31, 35, 36));
         assert!(by_id(0).is_none());
         assert!(by_id(11).is_none()); // retired G03
         assert!(by_id(38).is_none()); // retired P15 Encore Draft
         assert!(by_id(86).is_some());
-        assert!(by_id(104).is_none());
+        assert!(by_id(104).is_some());
+        assert!(by_id(105).is_none());
     }
 
     #[test]

@@ -929,7 +929,14 @@ fn handle_killed(event: KilledEvent, kind: KillKind) {
                             if hit_count >= 32 {
                                 break;
                             }
-                            let _ = Action::damage(Techno(raw), 220, wh);
+                            deal_mod_damage(
+                                Techno(raw),
+                                220,
+                                wh,
+                                Techno(NO_HANDLE),
+                                victim_house,
+                                ModDmgKind::Normal,
+                            );
                             hit_count += 1;
                         }
                     }
@@ -1079,7 +1086,14 @@ pub fn on_take_damage_reflect(event: TakeDamageEvent) {
     }
     if let Ok(wh) = TypeRef::warhead(HEX_REFLECT_WH) {
         let reflect = ((dmg + 2) / 4).clamp(1, 250) as i32;
-        let _ = Action::damage(attacker, reflect, wh);
+        deal_mod_damage(
+            attacker,
+            reflect,
+            wh,
+            Techno(NO_HANDLE),
+            house,
+            ModDmgKind::Normal,
+        );
     }
 }
 
@@ -1510,6 +1524,285 @@ pub fn on_fire_salvo(event: FireEvent) {
     }
 }
 
+fn activate_second_wind_now(unit: Techno, now: i32) {
+    let prev = SECOND_WIND_USED.get(unit).unwrap_or(0) as i32;
+    if prev > 0 && now < prev + SECOND_WIND_COOLDOWN_FRAMES {
+        return;
+    }
+    let sw_expire = (now + SECOND_WIND_DURATION_FRAMES).max(1);
+    if SECOND_WIND_USED.set(unit, i64::from(sw_expire)).is_err() {
+        return;
+    }
+    state::track_second_wind_active(unit, sw_expire);
+    // Lock at >=1 HP for 300 frames (5s @ 60 TPS / 20 game sec) with doubled ROF
+    // and +30% move speed for genuine counterattack / disengagement power.
+    let _ = Modifier::new(
+        unit,
+        Prop::Unkillable,
+        ModifierOp::Override,
+        1,
+        SECOND_WIND_DURATION_FRAMES,
+        0,
+        GRP_P03_UNKILLABLE,
+    );
+    let _ = Modifier::new(
+        unit,
+        Prop::SpeedMultiplier,
+        ModifierOp::Multiply,
+        fixed(1.30),
+        SECOND_WIND_DURATION_FRAMES,
+        0,
+        GRP_P03_SPEED,
+    );
+    let _ = Modifier::new(
+        unit,
+        Prop::ROFMultiplier,
+        ModifierOp::Multiply,
+        fixed(0.50),
+        SECOND_WIND_DURATION_FRAMES,
+        0,
+        GRP_P03_ROF,
+    );
+    let _ = Modifier::new(
+        unit,
+        Prop::TintColor,
+        ModifierOp::Override,
+        0xFFD700,
+        SECOND_WIND_DURATION_FRAMES,
+        0,
+        GRP_P03_TINT,
+    );
+    if let Some(anim) = first_anim(&["IRONFX", "WARPAWAY", "TWLT036"]) {
+        let _ = Action::spawn_anim(unit, anim);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModDmgKind {
+    Normal,
+    KineticSplash,
+    DelayedDebt,
+}
+
+fn armor_index_of(obj: Techno) -> usize {
+    let Ok(ty_raw) = get(obj, Prop::Type) else {
+        return 0;
+    };
+    let ty = TypeRef(ty_raw);
+    let mut name_buf = [0u8; 64];
+    let Ok(ty_name) = vera20k_sdk::name_of(NameKind::TechnoType, ty.id(), &mut name_buf) else {
+        return 0;
+    };
+    let mut val_buf = [0u8; 32];
+    let Ok(armor) = Rules::get(ty_name, "Armor", &mut val_buf) else {
+        return 0;
+    };
+    let a = armor.trim_ascii();
+    if a.eq_ignore_ascii_case("none") {
+        0
+    } else if a.eq_ignore_ascii_case("flak") {
+        1
+    } else if a.eq_ignore_ascii_case("plate") {
+        2
+    } else if a.eq_ignore_ascii_case("light") {
+        3
+    } else if a.eq_ignore_ascii_case("medium") {
+        4
+    } else if a.eq_ignore_ascii_case("heavy") {
+        5
+    } else if a.eq_ignore_ascii_case("wood") {
+        6
+    } else if a.eq_ignore_ascii_case("steel") {
+        7
+    } else if a.eq_ignore_ascii_case("concrete") {
+        8
+    } else if a.eq_ignore_ascii_case("special_1") {
+        9
+    } else if a.eq_ignore_ascii_case("special_2") {
+        10
+    } else {
+        0
+    }
+}
+
+fn warhead_verse_pct(wh: TypeRef, armor_idx: usize) -> i64 {
+    let mut wh_buf = [0u8; 64];
+    let Ok(wh_name) = vera20k_sdk::name_of(NameKind::Warhead, wh.id(), &mut wh_buf) else {
+        return 100;
+    };
+    let mut v_buf = [0u8; 128];
+    let Ok(verses) = Rules::get(wh_name, "Verses", &mut v_buf) else {
+        return 100;
+    };
+    let Some(entry) = verses.split(',').nth(armor_idx) else {
+        return 100;
+    };
+    let trimmed = entry.trim_ascii().trim_end_matches('%');
+    vera20k_sdk::ini::int(trimmed).unwrap_or(100).max(0)
+}
+
+/// Applies module-originated damage (`P24`, `P19`, `G02`, `G04`, `P04`, `G35`, `P37`, `P34`)
+/// through the victim's defensive pipeline (`P27` Iron Pulse, `P18` Micro Dodge, `G31` Armor
+/// Plates, `P32` Energy Shield, `P34` Delayed Damage, `S26` Narrow Escape, and `P03` Second Wind).
+/// Needed because VERA20k's no-reentry rule skips `decide_take_damage` for `Action::damage*`
+/// invoked while `rules.wasm` is already on the call stack.
+pub(crate) fn deal_mod_damage(
+    victim: Techno,
+    raw_dmg: i32,
+    wh: TypeRef,
+    source: Techno,
+    source_house: House,
+    kind: ModDmgKind,
+) {
+    if victim.is_none() || raw_dmg <= 0 {
+        return;
+    }
+    let Ok(victim_house) = victim.owner() else {
+        return;
+    };
+    let victim_hp = get(victim, Prop::Health).unwrap_or(0);
+    if victim_hp <= 0 {
+        return;
+    }
+    let now = frame();
+
+    // 1. Victim-side P27 (Iron Pulse): 14s full damage immunity.
+    if effects_b3::is_p27_shielded(victim, now) {
+        return;
+    }
+
+    let is_delayed = kind == ModDmgKind::DelayedDebt;
+    let victim_cat = object_category(victim);
+    let victim_mask = state::house_mask(victim_house);
+    let att_house = if !source_house.is_none() {
+        source_house
+    } else if !source.is_none() {
+        source.owner().unwrap_or(House(NO_HANDLE))
+    } else {
+        House(NO_HANDLE)
+    };
+
+    // 2. Estimate real post-warhead, post-armor HP loss (`distance = 0`).
+    let v_pct = if is_delayed {
+        100
+    } else {
+        warhead_verse_pct(wh, armor_index_of(victim))
+    };
+    if v_pct <= 0 {
+        return;
+    }
+    let armor_mult = get(victim, Prop::ArmorMultiplier).unwrap_or(FIXED_ONE);
+    let armor_mult = if armor_mult > 0 { armor_mult } else { FIXED_ONE };
+    let defended = (i64::from(raw_dmg) * FIXED_ONE) / armor_mult;
+    let eff_dmg = ((defended * v_pct) / 100).max(1);
+    let denom = armor_mult.saturating_mul(100);
+    let eff_upper = ((i64::from(raw_dmg) * FIXED_ONE * v_pct + denom - 1) / denom).max(1);
+
+    // 3. Victim-side P18 (Micro Dodge): 25% dodge against non-delayed hits on non-buildings.
+    if !is_delayed
+        && victim_cat != Some(Category::Building)
+        && has(victim_mask, id::P18_MICRO_DODGE)
+        && random(0, 99) < 25
+    {
+        state::queue_miss_dodge(victim, victim_house, att_house);
+        return;
+    }
+
+    // 4. Batch 4 victim defenses (`G31` plates, `P32` shield, `P34` delay) for non-delayed hits.
+    let mut b4 = if is_delayed {
+        crate::effects_b4::Hit::NONE
+    } else {
+        let att_mask = if att_house.is_none() || att_house == victim_house {
+            AugmentMask::EMPTY
+        } else {
+            state::house_mask(att_house)
+        };
+        crate::effects_b4::begin_hit(
+            victim,
+            victim_house,
+            victim_mask,
+            source,
+            att_house,
+            att_mask,
+            wh.id(),
+            true,
+        )
+    };
+    let final_eff = if is_delayed {
+        eff_dmg
+    } else {
+        crate::effects_b4::defend(&mut b4, eff_dmg, false)
+    };
+    if final_eff <= 0 {
+        return;
+    }
+
+    // 5. Victim-side P03 (Second Wind): intercept lethal mod damage immediately so multi-blast
+    //    chains (e.g. multiple P24 detonations in the same frame) can never kill through lock.
+    let sw_eligible = matches!(
+        victim_cat,
+        Some(Category::Infantry | Category::Vehicle | Category::Aircraft)
+    ) && !matches_any_type(victim, SECOND_WIND_EXCLUDED);
+    let mut sw_can_save = false;
+    if sw_eligible && has(victim_mask, id::P03_SECOND_WIND) {
+        let sw_until = SECOND_WIND_USED.get(victim).unwrap_or(0) as i32;
+        let sw_active = state::second_wind_contains(victim) || (sw_until > 0 && now < sw_until);
+        let sw_ready = sw_until == 0 || now >= sw_until + SECOND_WIND_COOLDOWN_FRAMES;
+        if sw_active || sw_ready {
+            sw_can_save = true;
+            let lethal = final_eff >= victim_hp
+                || (final_eff == eff_dmg && eff_upper >= victim_hp);
+            if lethal {
+                if !sw_active {
+                    activate_second_wind_now(victim, now);
+                }
+                if victim_hp > 1 {
+                    let _ = victim.set_health(1);
+                }
+                if has(victim_mask, id::P07_BERSERKER_BLOOD) {
+                    apply_berserk_modifiers(victim);
+                }
+                if !is_delayed {
+                    crate::effects_b4::finish_hit(&b4, (victim_hp - 1).max(0), true);
+                }
+                return;
+            }
+        }
+    }
+
+    // 6. Commit engine damage (preserve exact `raw_dmg` when unreduced, scale cleanly when
+    //    partially absorbed by G31/P32/P34, and clamp safely away from accidental P03 death).
+    let mut send_raw = if final_eff == eff_dmg {
+        raw_dmg
+    } else {
+        ((i64::from(raw_dmg) * final_eff + eff_dmg / 2) / eff_dmg).max(1) as i32
+    };
+    if sw_can_save {
+        let max_safe_raw = ((victim_hp - 1).max(0) * denom) / (FIXED_ONE * v_pct);
+        if max_safe_raw <= 0 {
+            return;
+        }
+        if i64::from(send_raw) > max_safe_raw {
+            send_raw = max_safe_raw as i32;
+        }
+    }
+    if send_raw <= 0 {
+        return;
+    }
+
+    if kind == ModDmgKind::KineticSplash {
+        crate::effects_b4::record_splash_hit(source, victim);
+    }
+    if !source.is_none() {
+        let _ = Action::damage_from(victim, send_raw, wh, source);
+    } else {
+        let _ = Action::damage(victim, send_raw, wh);
+    }
+    if !is_delayed {
+        crate::effects_b4::finish_hit(&b4, final_eff, false);
+    }
+}
+
 /// Drains queued Second Wind (P03) activations, applies exact-frame post-invulnerability
 /// survival heals (25% max HP), and flushes Collector execute (P13) bounties right away.
 pub fn flush_same_frame() {
@@ -1524,57 +1817,8 @@ pub fn flush_same_frame() {
         }
     });
 
-    let sw_expire = (now + SECOND_WIND_DURATION_FRAMES).max(1);
     state::drain_second_wind(|unit| {
-        let prev = SECOND_WIND_USED.get(unit).unwrap_or(0) as i32;
-        if prev > 0 && now < prev + SECOND_WIND_COOLDOWN_FRAMES {
-            return;
-        }
-        if SECOND_WIND_USED.set(unit, i64::from(sw_expire)).is_err() {
-            return;
-        }
-        state::track_second_wind_active(unit, sw_expire);
-        // Lock at >=1 HP for 300 frames (5s @ 60 TPS / 20 game sec) with doubled ROF
-        // and +30% move speed for genuine counterattack / disengagement power.
-        let _ = Modifier::new(
-            unit,
-            Prop::Unkillable,
-            ModifierOp::Override,
-            1,
-            SECOND_WIND_DURATION_FRAMES,
-            0,
-            GRP_P03_UNKILLABLE,
-        );
-        let _ = Modifier::new(
-            unit,
-            Prop::SpeedMultiplier,
-            ModifierOp::Multiply,
-            fixed(1.30),
-            SECOND_WIND_DURATION_FRAMES,
-            0,
-            GRP_P03_SPEED,
-        );
-        let _ = Modifier::new(
-            unit,
-            Prop::ROFMultiplier,
-            ModifierOp::Multiply,
-            fixed(0.50),
-            SECOND_WIND_DURATION_FRAMES,
-            0,
-            GRP_P03_ROF,
-        );
-        let _ = Modifier::new(
-            unit,
-            Prop::TintColor,
-            ModifierOp::Override,
-            0xFFD700,
-            SECOND_WIND_DURATION_FRAMES,
-            0,
-            GRP_P03_TINT,
-        );
-        if let Some(anim) = first_anim(&["IRONFX", "WARPAWAY", "TWLT036"]) {
-            let _ = Action::spawn_anim(unit, anim);
-        }
+        activate_second_wind_now(unit, now);
     });
 
     state::drain_collector_exec(|house, cell| {
@@ -2665,7 +2909,8 @@ fn spawn_chrono_vanguard(slot: &HouseSlot) {
             mark_free_unit(tank);
             let _ = BORN_ELITE.set(tank, 1);
             let _ = set(tank, Prop::Rank, 2);
-            apply_passive_modifiers(tank, Category::Vehicle, mask);
+            let ucat = object_category(tank).unwrap_or(Category::Vehicle);
+            apply_passive_modifiers(tank, ucat, mask);
             // Bright cyan chrono arrival highlight so the player spots them immediately.
             let _ = Modifier::new(
                 tank,
@@ -2867,7 +3112,46 @@ fn run_orbital_strike(slot: &HouseSlot) -> bool {
         if let Some(a) = ring_anim {
             let _ = Action::spawn_anim(pick, a);
         }
-        let _ = Action::detonate_warhead(pick, wh, 260);
+        // Enemy-only orbital blast (1.8-cell radius, 260 center -> 35% edge falloff)
+        // routed through `deal_mod_damage` so P03/P27/P32/P34/G31/P18 all apply properly.
+        let px = i64::from(pick.x()) * 256 + 128;
+        let py = i64::from(pick.y()) * 256 + 128;
+        let mut hit_count = 0usize;
+        let mut near_buf = [0i64; 32];
+        for &eh in &enemies[..ecount] {
+            if hit_count >= 24 || budget_left() < 90_000 {
+                break;
+            }
+            if let Ok((n, _)) = Find::objects()
+                .owned_by(eh)
+                .near(pick, 461)
+                .where_prop(Prop::OnMap, Op::Eq, 1)
+                .page(&mut near_buf, 0)
+            {
+                for &raw in &near_buf[..n] {
+                    if hit_count >= 24 {
+                        break;
+                    }
+                    let tgt = Techno(raw);
+                    let dist = match (get(tgt, Prop::X), get(tgt, Prop::Y)) {
+                        (Ok(tx), Ok(ty)) => {
+                            let dx = (tx - px).abs();
+                            let dy = (ty - py).abs();
+                            // Fast octagon distance approximation (within ~3% of Euclidean).
+                            dx.max(dy) + (dx.min(dy) * 3) / 8
+                        }
+                        _ => 0,
+                    };
+                    if dist > 461 {
+                        continue;
+                    }
+                    // Linear falloff: 100% at center -> 35% at 461 leptons (matches HEX_ORBITAL_WH).
+                    let dmg = (260 * (46100 - dist * 65) / 46100).clamp(91, 260) as i32;
+                    deal_mod_damage(tgt, dmg, wh, Techno(NO_HANDLE), house, ModDmgKind::Normal);
+                    hit_count += 1;
+                }
+            }
+        }
         last_pick = pick;
     }
     notify_spawn(slot, id::P04_ORBITAL_STRIKE, strikes as u8, last_pick);
@@ -3315,7 +3599,7 @@ fn faction_chrono_vanguard(side: Side) -> [Option<TypeRef>; 2] {
         ],
         Side::Yuri => [
             first_techno(&["YTNK", "LTNK"]),
-            first_techno(&["TELE", "YTNK", "LTNK"]),
+            first_techno(&["DISK", "YTNK", "LTNK"]),
         ],
     }
 }

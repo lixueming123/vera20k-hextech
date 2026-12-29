@@ -3731,6 +3731,12 @@ fn on_notify(e: &ClientEventRecord) {
                     .num(count)
                     .text(" 辆老兵多功能步兵车已抵达基地！");
             }
+            id::G36_GATTLING_OVERDRIVE => {
+                msg_line
+                    .text("盖特超频：")
+                    .num(count)
+                    .text(" 辆老兵盖特坦克已抵达基地！");
+            }
             id::P20_IRON_HIVE => {
                 msg_line
                     .text("钢铁母巢：战车工厂免费产出 ")

@@ -10,10 +10,10 @@ use vera20k_sdk::{
 };
 
 use crate::effects::{
-    GRP_PICK_FLASH, SwRef, apply_passive_modifiers, collect_living_related_houses,
-    collect_owned_of_type, first_anim, first_warhead, has_deploys_into, is_free_slave_unit,
-    is_free_unit, is_non_combat_utility_vehicle, is_trainable, mark_free_unit, matches_any_type,
-    notify_spawn, object_category, spawn_near_compact, spawn_unit_for_house,
+    GRP_PICK_FLASH, ModDmgKind, SwRef, apply_passive_modifiers, collect_living_related_houses,
+    collect_owned_of_type, deal_mod_damage, first_anim, first_warhead, has_deploys_into,
+    is_free_slave_unit, is_free_unit, is_non_combat_utility_vehicle, is_trainable, mark_free_unit,
+    matches_any_type, notify_spawn, object_category, spawn_near_compact, spawn_unit_for_house,
 };
 use crate::effects_b2::{
     HERO_TYPES, SUPERWEAPON_BUILDINGS, broadcast_quest_done, has_build_limit, is_defense_building,
@@ -1390,11 +1390,14 @@ fn trigger_p24_detonation(
             if target_is_air != victim_is_air {
                 continue;
             }
-            if !killer_unit.is_none() {
-                let _ = Action::damage_from(target, dmg, burst_wh, killer_unit);
-            } else {
-                let _ = Action::damage(target, dmg, burst_wh);
-            }
+            deal_mod_damage(
+                target,
+                dmg,
+                burst_wh,
+                killer_unit,
+                killer_house,
+                ModDmgKind::Normal,
+            );
             hit_count += 1;
         }
     }

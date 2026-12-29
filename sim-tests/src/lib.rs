@@ -133,6 +133,7 @@ fn all_83_augments_are_accounted_for_in_sim_test_suite() {
         id::P35_FLAGSHIP,
         id::P36_GOLDEN_AGE,
         id::P37_KINETIC_SHELL,
+        id::G36_GATTLING_OVERDRIVE,
     ];
     assert_eq!(COVERED.len(), AUGMENTS.len(), "every augment must be in sim-tests");
     for def in &AUGMENTS {

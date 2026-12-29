@@ -691,3 +691,109 @@ fn g22_bone_forge_yuri_gold_buffs_brutes_and_rises_from_slain_paid_infantry() {
         "G22 must NEVER spawn Brutes from dying SLAV slaves"
     );
 }
+
+#[test]
+fn g36_gattling_overdrive_and_yuri_p05_chrono_vanguard() {
+    use vera20k_sim::sim::mission::{MissionId, MissionType};
+
+    let mut m = load_match(LaunchCountry::Yuri, LaunchCountry::Russia, MAP_LAND, 216);
+    let cells = m.find_free_land_cells(m.base_cell(m.human), 14);
+    let _powr = m.spawn_near("YAPOWR", m.human, cells[0]);
+    let yaggun = m.spawn_near("YAGGUN", m.human, cells[1]);
+    let ytnk = m.spawn("YTNK", m.human, cells[2]);
+    let ltnk = m.spawn("LTNK", m.human, cells[3]);
+    m.tick_n(3);
+    assert!(m.is_alive(yaggun) && m.is_alive(ytnk) && m.is_alive(ltnk));
+
+    let hold_unit = |m: &mut crate::harness::Match, id: u64| {
+        if let Some(miss) = m.scene.runtime.simulation.entities_mut_for_test().mission_mut(id) {
+            miss.set_current_for_test(MissionId::from_known(MissionType::Sleep), 0);
+        }
+    };
+    let wake_unit = |m: &mut crate::harness::Match, id: u64| {
+        if let Some(miss) = m.scene.runtime.simulation.entities_mut_for_test().mission_mut(id) {
+            miss.set_current_for_test(MissionId::from_known(MissionType::Guard), 0);
+        }
+    };
+    hold_unit(&mut m, ytnk);
+    hold_unit(&mut m, ltnk);
+
+    let ytnk_before = m.count_type(m.human, "YTNK");
+    m.grant_human(id::G36_GATTLING_OVERDRIVE);
+    m.tick_n(2);
+
+    // 1. Permanent passives on YTNK and YAGGUN (+2 range = +512, +30% firepower, +30% armor), not on LTNK.
+    for (label, u) in [("YTNK", ytnk), ("YAGGUN", yaggun)] {
+        assert_eq!(m.stat_i64(u, Stat::RangeExtra), 512, "G36 {label} +2 range");
+        assert_approx(m.stat_f64(u, Stat::Firepower), 1.30, 0.02, &format!("G36 {label} +30% fire"));
+        assert_approx(m.stat_f64(u, Stat::Armor), 1.30, 0.02, &format!("G36 {label} +30% armor"));
+    }
+    assert_eq!(m.stat_i64(ltnk, Stat::RangeExtra), 0, "G36 skips LTNK range");
+    assert_approx(m.stat_f64(ltnk, Stat::Firepower), 1.0, 0.02, "G36 skips LTNK fire");
+    assert_approx(m.stat_f64(ltnk, Stat::Armor), 1.0, 0.02, "G36 skips LTNK armor");
+
+    // 2. Immediately gifts 2 free Veteran YTNKs inheriting G36 passives.
+    let ytnks = m.entities_of_type(m.human, "YTNK");
+    assert_eq!(ytnks.len(), ytnk_before + 2, "G36 must gift 2 Veteran YTNKs");
+    let gifted: Vec<u64> = ytnks.into_iter().filter(|&id| id != ytnk).collect();
+    assert_eq!(gifted.len(), 2);
+    for &g in &gifted {
+        hold_unit(&mut m, g);
+        assert_eq!(m.rank(g), 1, "G36 gifted YTNK must be Veteran");
+        assert_eq!(m.stat_i64(g, Stat::RangeExtra), 512);
+        assert_approx(m.stat_f64(g, Stat::Firepower), 1.30, 0.02, "G36 gifted YTNK fire");
+        assert_approx(m.stat_f64(g, Stat::Armor), 1.30, 0.02, "G36 gifted YTNK armor");
+    }
+
+    // 3. Sustained firing ramps up ROF (to x0.741, +35% fire rate) & Firepower (to 1.30*1.30 = 1.69),
+    //    then cleanly decays back to base 1.0 ROF / 1.30 Firepower after 3s (45 frames) idle.
+    let yp = m.scene.sim().entities().get(ytnk).unwrap().position;
+    let target = m.spawn_near("APOC", m.enemy, (yp.rx() + 3, yp.ry()));
+    hold_unit(&mut m, target);
+    wake_unit(&mut m, ytnk);
+    let mut best_rof = 1.0f64;
+    let mut best_fire = 1.0f64;
+    for _ in 0..160 {
+        m.tick();
+        if m.is_alive(target) {
+            m.set_health(target, 800);
+        }
+        best_rof = best_rof.min(m.stat_f64(ytnk, Stat::Rof));
+        best_fire = best_fire.max(m.stat_f64(ytnk, Stat::Firepower));
+        if best_rof <= 0.75 && best_fire >= 1.67 {
+            break;
+        }
+    }
+    assert_approx(best_rof, 0.741, 0.02, "G36 max ramp-up ROF (+35% fire rate)");
+    assert_approx(best_fire, 1.69, 0.03, "G36 max ramp-up firepower (1.30 * 1.30)");
+
+    // Stop firing for > 45 frames -> ramp-up expires back to base.
+    hold_unit(&mut m, ytnk);
+    m.tick_n(50);
+    assert_approx(m.stat_f64(ytnk, Stat::Rof), 1.00, 0.02, "G36 ROF decays after idle");
+    assert_approx(m.stat_f64(ytnk, Stat::Firepower), 1.30, 0.02, "G36 firepower decays to base 1.30");
+
+    // 4. Yuri P05 Chrono Vanguard spawns 1 Elite YTNK + 1 Elite DISK (not TELE)!
+    let ytnk_pre_p05 = m.entities_of_type(m.human, "YTNK");
+    let disk_pre_p05 = m.entities_of_type(m.human, "DISK");
+    let tele_pre_p05 = m.count_type(m.human, "TELE");
+    m.grant_human(id::P05_CHRONO_VANGUARD);
+    m.tick_n(2);
+
+    let new_ytnks: Vec<u64> = m
+        .entities_of_type(m.human, "YTNK")
+        .into_iter()
+        .filter(|id| !ytnk_pre_p05.contains(id))
+        .collect();
+    let new_disks: Vec<u64> = m
+        .entities_of_type(m.human, "DISK")
+        .into_iter()
+        .filter(|id| !disk_pre_p05.contains(id))
+        .collect();
+    assert_eq!(new_ytnks.len(), 1, "Yuri P05 must spawn 1 Elite YTNK");
+    assert_eq!(new_disks.len(), 1, "Yuri P05 must spawn 1 Elite DISK");
+    assert_eq!(m.count_type(m.human, "TELE"), tele_pre_p05, "Yuri P05 no longer spawns TELE");
+    assert_eq!(m.rank(new_ytnks[0]), 2, "Yuri P05 YTNK must be Elite (3-star)");
+    assert_eq!(m.rank(new_disks[0]), 2, "Yuri P05 DISK must be Elite (3-star)");
+    assert_eq!(m.stat_i64(new_ytnks[0], Stat::RangeExtra), 512, "P05 YTNK inherits G36");
+}

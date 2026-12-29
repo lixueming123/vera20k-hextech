@@ -12,8 +12,8 @@ use vera20k_sdk::prelude::*;
 use vera20k_sdk::{HouseTransferredEvent, NO_HANDLE, get, lookup, set};
 
 use crate::effects::{
-    collect_living_related_houses, first_anim, is_free_slave_unit, is_free_unit, is_trainable,
-    object_category,
+    ModDmgKind, collect_living_related_houses, deal_mod_damage, first_anim, is_free_slave_unit,
+    is_free_unit, is_trainable, object_category,
 };
 use crate::effects_b2::{HERO_TYPES, has_build_limit, is_enemy_house, is_paid_factory_birth};
 use crate::rules_patch::{HEX_B4_DELAY_WH, HEX_B4_OVERFLOW_WH};
@@ -1877,7 +1877,7 @@ pub fn finish_hit(h: &Hit, dmg: i64, locked: bool) {
 static SECONDARY_HITS: Global<Queue<(i64, i64, i32), 64>> = Global::new(Queue::new());
 static SPLASH_HITS: Global<Queue<(i64, i64, i32, u8), 64>> = Global::new(Queue::new());
 
-fn record_splash_hit(attacker: Techno, victim: Techno) {
+pub(crate) fn record_splash_hit(attacker: Techno, victim: Techno) {
     if attacker.is_none() || victim.is_none() {
         return;
     }
@@ -2267,8 +2267,14 @@ fn flush_actions() {
                     });
                 }
                 if let (Some((_, raw)), Ok(wh)) = (best, TypeRef::warhead(HEX_B4_OVERFLOW_WH)) {
-                    let _ =
-                        Action::damage_from(Techno(raw), a.amount, wh, source_or_none(a.source));
+                    deal_mod_damage(
+                        Techno(raw),
+                        a.amount,
+                        wh,
+                        source_or_none(a.source),
+                        House(a.source_house),
+                        ModDmgKind::Normal,
+                    );
                 }
             }
             ActKind::Splash => {
@@ -2301,9 +2307,16 @@ fn flush_actions() {
                 if a.warhead >= 0 && a.amount > 0 {
                     let wh = TypeRef::new(NameKind::Warhead, a.warhead);
                     let src = source_or_none(a.source);
+                    let src_house = House(a.source_house);
                     for &raw in &list[..n] {
-                        record_splash_hit(src, Techno(raw));
-                        let _ = Action::damage_from(Techno(raw), a.amount, wh, src);
+                        deal_mod_damage(
+                            Techno(raw),
+                            a.amount,
+                            wh,
+                            src,
+                            src_house,
+                            ModDmgKind::KineticSplash,
+                        );
                     }
                 }
             }
@@ -2486,7 +2499,14 @@ fn tick_debts(now: i32) {
         let wh = TypeRef::new(NameKind::Warhead, WH_DELAY.load(Relaxed));
         EXACT_VICTIM.store(victim.0, Relaxed);
         EXACT_AMOUNT.store(amount, Relaxed);
-        let _ = Action::damage_from(victim, amount, wh, source_or_none(d.source));
+        deal_mod_damage(
+            victim,
+            amount,
+            wh,
+            source_or_none(d.source),
+            House(NO_HANDLE),
+            ModDmgKind::DelayedDebt,
+        );
         EXACT_VICTIM.store(0, Relaxed);
         EXACT_AMOUNT.store(0, Relaxed);
     }

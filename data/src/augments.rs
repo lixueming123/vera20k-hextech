@@ -1,4 +1,4 @@
-//! Complete 101-card Hextech Augment catalog v2.0 (31 Silver, 34 Gold, 36 Prismatic).
+//! Complete 102-card Hextech Augment catalog v2.0 (31 Silver, 35 Gold, 36 Prismatic).
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -53,7 +53,7 @@ pub mod excl {
         BASICS_IRON | BASICS_AIR | BASICS_ARMS | BASICS_SECRET | BASICS_SW_OVERLOAD;
 }
 
-/// Stable numeric IDs for all 101 augments (`1..=103`; IDs 11 and 38 retired).
+/// Stable numeric IDs for all 102 augments (`1..=104`; IDs 11 and 38 retired).
 /// IDs `1..=61` are preserved verbatim for backward compatibility with v1.0 saves.
 pub mod id {
     // Batch 1 Silver (1..=8, 28..=30)
@@ -188,6 +188,7 @@ pub mod id {
     pub const P35_FLAGSHIP: u8 = 101;
     pub const P36_GOLDEN_AGE: u8 = 102;
     pub const P37_KINETIC_SHELL: u8 = 103;
+    pub const G36_GATTLING_OVERDRIVE: u8 = 104;
 }
 
 /// Faction restriction for an augment (`Any` = all factions).
@@ -221,7 +222,7 @@ pub struct AugmentDef {
     pub excl_mask: u16,
 }
 
-pub const AUGMENTS: [AugmentDef; 101] = [
+pub const AUGMENTS: [AugmentDef; 102] = [
     // ======================== SILVER (1..=8) ========================
     AugmentDef {
         id: id::S01_WAR_BONDS,
@@ -1549,6 +1550,19 @@ pub const AUGMENTS: [AugmentDef; 101] = [
         tag: "机动",
         weight: 100,
         ai_weight: 100,
+        excl_mask: excl::NONE,
+    },
+    AugmentDef {
+        id: id::G36_GATTLING_OVERDRIVE,
+        tier: Tier::Gold,
+        faction: Faction::Yuri,
+        min_round: 1,
+        name: "盖特超频",
+        desc_line1: "盖特坦克/机炮射程+2、攻防+30%",
+        desc_line2: "连射再叠35%射速/30%火力，赠2老兵盖特",
+        tag: "尤里专属",
+        weight: 130,
+        ai_weight: 130,
         excl_mask: excl::NONE,
     },
 ];
