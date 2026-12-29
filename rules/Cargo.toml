@@ -1,6 +1,6 @@
 [package]
 name = "hextech-rules"
-version = "2.5.0"
+version = "3.0.0"
 edition = "2024"
 publish = false
 description = "Hextech Protocol rules.wasm: lockstep augment drafting, modifiers, triggers and AI drafting"

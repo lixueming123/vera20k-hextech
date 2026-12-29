@@ -1,4 +1,4 @@
-//! End-to-end VERA20k engine integration tests for Hextech Protocol v2.5.
+//! End-to-end VERA20k engine integration tests for Hextech Protocol v3.0.
 //!
 //! Loads the real compiled `mod/rules.wasm` and `mod/ui.wasm` into VERA20k's
 //! deterministic headless simulation engine against retail Red Alert 2: Yuri's Revenge

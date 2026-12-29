@@ -1,4 +1,4 @@
-//! Persistent in-memory state for `hextech-rules` v2.5 (automatically saved and
+//! Persistent in-memory state for `hextech-rules` v3.0 (automatically saved and
 //! hashed by VERA20k's Wasm sandbox alongside `vera.vars`).
 
 use core::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};

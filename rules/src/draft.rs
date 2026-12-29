@@ -1,4 +1,4 @@
-//! Augment draft scheduler v2.5: 4-round tier plan roll, weighted 3-card offers,
+//! Augment draft scheduler v3.0: 4-round tier plan roll, weighted 3-card offers,
 //! conditional eligibility (`S19`/`G19`/`G24`/`G29`), bitwise pairwise mutual exclusion
 //! (`excl_mask`), `G17` Alchemy Transmute, `P29` Wheel of Fate (2 random any-tier augments
 //! placed directly into independent slots), dynamic AI weights (`S20`/`G14`/`G16`/`G24`),
@@ -47,7 +47,7 @@ pub fn roll_tier_plan() {
     let _ = TIER_PLAN.set(packed);
 
     let mut line = Line::<160>::new();
-    line.text("【海克斯协议 v2.5】本局四轮品质：")
+    line.text("【海克斯协议 v3.0】本局四轮品质：")
         .text(tier_name(plan[0]))
         .text(" → ")
         .text(tier_name(plan[1]))
