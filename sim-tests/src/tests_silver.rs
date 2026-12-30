@@ -25,7 +25,7 @@ fn ui_wasm_loads_and_exports_all_client_hooks() {
     for export in ["client_on_start", "client_on_render", "client_on_events"] {
         assert!(client.has_export(export), "ui.wasm missing export {export}");
     }
-    assert_eq!(AUGMENTS.len(), 102, "expected 102 augments in v3.0");
+    assert_eq!(AUGMENTS.len(), 102, "expected 102 augments in v3.1");
 }
 
 #[test]
