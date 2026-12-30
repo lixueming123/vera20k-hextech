@@ -854,88 +854,99 @@ fn b4_mod_damage_respects_p03_second_wind_p27_and_p32_shield() {
     let killer = m.spawn("APOC", m.human, c[0]);
     let bomb1 = m.spawn_near("APOC", m.enemy, (c[1].0, c[1].1));
     let bomb2 = m.spawn_near("APOC", m.enemy, (c[1].0 + 1, c[1].1));
-    let delayed_inf = m.spawn_near("E2", m.enemy, c[3]);
+    let delayed_tank = m.spawn_near("MTNK", m.enemy, c[3]);
     m.tick_n(2);
-    hold(&mut m, &[killer, bomb1, bomb2, delayed_inf]);
+    hold(&mut m, &[killer, bomb1, bomb2, delayed_tank]);
 
     m.grant_human(id::P24_CHAIN_DETONATION);
     m.grant_enemy(id::P03_SECOND_WIND);
     m.tick_n(2);
 
-    // Put bomb1 & bomb2's P03 on cooldown first (300-frame duration -> 4-min cooldown).
+    // Put bomb1 & bomb2's P03 on cooldown first (180-frame duration -> 6-min cooldown).
     m.set_health(bomb1, 10);
     m.deal_damage(bomb1, 500, Some(killer), "AP");
     m.set_health(bomb2, 10);
     m.deal_damage(bomb2, 500, Some(killer), "AP");
-    m.tick_n(305);
+    m.tick_n(185);
     assert!(m.is_alive(bomb1) && m.is_alive(bomb2));
 
-    // Spawn the two victim E2s right beside bomb1's live position, then grant P32 + P34
-    // so both E2s immediately receive full P32 shields (43) without walking away during the 305 ticks.
+    // Spawn victims right beside bomb1's live position, then grant P32 + P34:
+    // - low_tank (MTNK): vehicle covered by P03 Second Wind
+    // - low_inf (E2): infantry excluded from P03 Second Wind (must die to P24 blast)
+    // - shielded_inf (E2): full P32 shield (43) absorbs part of P24 blast + P34 delays rest
     let bp = m.scene.sim().entities().get(bomb1).unwrap().position;
-    let low_inf = m.spawn_near("E2", m.enemy, (bp.rx(), bp.ry() + 1));
+    let low_tank = m.spawn_near("MTNK", m.enemy, (bp.rx(), bp.ry() + 1));
+    let low_inf = m.spawn_near("E2", m.enemy, (bp.rx() - 1, bp.ry()));
     let shielded_inf = m.spawn_near("E2", m.enemy, (bp.rx() + 1, bp.ry()));
-    hold(&mut m, &[bomb1, bomb2, low_inf, shielded_inf, delayed_inf, killer]);
+    hold(&mut m, &[bomb1, bomb2, low_tank, low_inf, shielded_inf, delayed_tank, killer]);
     m.grant_enemy(id::P32_ENERGY_SHIELD);
     m.grant_enemy(id::P34_DELAYED_DAMAGE);
     m.tick_n(2);
     assert!(ov(&m, shielded_inf, "HexB4Shield") >= 40, "shielded_inf starts with P32 shield");
+    while ov(&m, low_tank, "HexB4Shield") > 0 {
+        m.deal_damage(low_tank, 40, Some(killer), "HexOverflowWH");
+        m.tick();
+    }
     while ov(&m, low_inf, "HexB4Shield") > 0 {
         m.deal_damage(low_inf, 15, Some(killer), "HexOverflowWH");
         m.tick();
     }
+    m.set_health(low_tank, 20);
     m.set_health(low_inf, 20);
     m.set_health(shielded_inf, 125);
     m.set_health(bomb1, 10);
     m.set_health(bomb2, 10);
 
-    // 1. Kill bomb1 (APOC, 800 HP) -> P24 detonates for 240 dmg on adjacent E2s!
+    // 1. Kill bomb1 (APOC, 800 HP) -> P24 detonates for 240 dmg on adjacent units!
     m.deal_damage(bomb1, 5000, Some(killer), "AP");
     m.tick_n(4);
     assert!(!m.is_alive(bomb1), "bomb1 died and triggered P24");
 
-    // low_inf MUST survive at 1 HP with P03 Second Wind active (ROF x0.50, Speed x1.30)!
-    assert!(m.is_alive(low_inf), "P24 blast must NOT bypass infantry P03 Second Wind");
+    // low_tank MUST survive at 1 HP with P03 Second Wind active (ROF x0.67, Speed x1.20)!
+    assert!(m.is_alive(low_tank), "P24 blast must NOT bypass vehicle P03 Second Wind");
     assert_eq!(
-        hp(&m, low_inf),
+        hp(&m, low_tank),
         1,
-        "low_inf locked at 1 HP by P03 (shield={}, delayed={})",
-        ov(&m, low_inf, "HexB4Shield"),
-        ov(&m, low_inf, "HexB4Delayed")
+        "low_tank locked at 1 HP by P03 (shield={}, delayed={})",
+        ov(&m, low_tank, "HexB4Shield"),
+        ov(&m, low_tank, "HexB4Delayed")
     );
-    assert_approx(m.stat_f64(low_inf, Stat::Rof), 0.50, 0.03, "low_inf P03 doubled ROF");
-    assert_approx(m.stat_f64(low_inf, Stat::Speed), 1.30, 0.03, "low_inf P03 +30% speed");
+    assert_approx(m.stat_f64(low_tank, Stat::Rof), 0.67, 0.03, "low_tank P03 +50% ROF");
+    assert_approx(m.stat_f64(low_tank, Stat::Speed), 1.20, 0.03, "low_tank P03 +20% speed");
+
+    // low_inf MUST die because infantry is excluded from P03!
+    assert!(!m.is_alive(low_inf), "infantry is excluded from P03 Second Wind");
 
     // shielded_inf MUST have P32 shield absorb + P34 delay (240 - 43 = 197 -> 98 delayed, 99 immediate -> ~26 HP left)!
     assert!(m.is_alive(shielded_inf), "P24 blast must respect P32 shield + P34 delay");
     assert_eq!(ov(&m, shielded_inf, "HexB4Shield"), 0, "P32 shield absorbed P24 blast");
     assert!(ov(&m, shielded_inf, "HexB4Delayed") > 0, "P34 delayed half of post-shield P24 blast");
 
-    // 2. Kill bomb2 (only if within 2 cells of low_inf, or spawn a fresh DTRUCK next to low_inf —
-    //    DTRUCK is excluded from P03 so it dies immediately and triggers a second P24 blast right beside low_inf!).
-    let lp = m.scene.sim().entities().get(low_inf).unwrap().position;
+    // 2. Spawn a fresh DTRUCK next to low_tank — DTRUCK is excluded from P03 so it dies
+    //    immediately and triggers a second P24 blast right beside low_tank!
+    let lp = m.scene.sim().entities().get(low_tank).unwrap().position;
     let bomb_dt = m.spawn_near("DTRUCK", m.enemy, (lp.rx() + 1, lp.ry()));
     hold(&mut m, &[bomb_dt]);
     m.set_health(bomb_dt, 10);
     m.deal_damage(bomb_dt, 5000, Some(killer), "AP");
     m.tick_n(4);
     assert!(!m.is_alive(bomb_dt), "bomb_dt died and triggered second P24");
-    assert!(m.is_alive(low_inf), "second P24 blast must NOT kill P03-locked infantry");
-    assert_eq!(hp(&m, low_inf), 1);
+    assert!(m.is_alive(low_tank), "second P24 blast must NOT kill P03-locked vehicle");
+    assert_eq!(hp(&m, low_tank), 1);
 
-    // 3. P34 delayed debt tick reaching lethal damage on delayed_inf MUST ALSO trigger P03!
-    while ov(&m, delayed_inf, "HexB4Shield") > 0 {
-        m.deal_damage(delayed_inf, 15, Some(killer), "HexOverflowWH");
+    // 3. P34 delayed debt tick reaching lethal damage on delayed_tank MUST ALSO trigger P03!
+    while ov(&m, delayed_tank, "HexB4Shield") > 0 {
+        m.deal_damage(delayed_tank, 40, Some(killer), "HexOverflowWH");
         m.tick();
     }
-    m.set_health(delayed_inf, 120);
-    m.deal_damage(delayed_inf, 100, Some(killer), "HexOverflowWH"); // 50 immediate (HP=70), 50 delayed
+    m.set_health(delayed_tank, 120);
+    m.deal_damage(delayed_tank, 100, Some(killer), "HexOverflowWH"); // 50 immediate (HP=70), 50 delayed
     m.tick_n(2);
-    assert!(ov(&m, delayed_inf, "HexB4Delayed") >= 45);
-    m.set_health(delayed_inf, 10); // remaining ~50 delayed debt is now lethal!
+    assert!(ov(&m, delayed_tank, "HexB4Delayed") >= 45);
+    m.set_health(delayed_tank, 10); // remaining ~50 delayed debt is now lethal!
     m.tick_n(190);
-    assert!(m.is_alive(delayed_inf), "P34 delayed debt tick must trigger P03 instead of bypassing it");
-    assert_approx(m.stat_f64(delayed_inf, Stat::Rof), 0.50, 0.03, "delayed_inf activated P03");
+    assert!(m.is_alive(delayed_tank), "P34 delayed debt tick must trigger P03 instead of bypassing it");
+    assert_approx(m.stat_f64(delayed_tank, Stat::Rof), 0.67, 0.03, "delayed_tank activated P03");
 }
 
 #[test]

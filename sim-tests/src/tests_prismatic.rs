@@ -38,10 +38,14 @@ fn p01_glass_cannon_and_p02_double_salvo() {
 #[test]
 fn p03_second_wind_and_p07_berserker_blood() {
     let mut m = load_match(LaunchCountry::Russia, LaunchCountry::America, MAP_LAND, 302);
-    let cells = m.find_free_land_cells(m.base_cell(m.human), 6);
+    let cells = m.find_free_land_cells(m.base_cell(m.human), 8);
     let tank = m.spawn("HTNK", m.human, cells[0]);
     let enemy = m.spawn("MTNK", m.enemy, cells[1]);
     let dtruck = m.spawn("DTRUCK", m.human, cells[2]);
+    let inf = m.spawn("E2", m.human, cells[3]);
+    let v1 = m.spawn("SLAV", m.enemy, cells[4]);
+    let v2 = m.spawn("E1", m.enemy, cells[5]);
+    let v3 = m.spawn("E1", m.enemy, cells[6]);
     m.tick();
 
     m.grant_human(id::P03_SECOND_WIND);
@@ -63,13 +67,37 @@ fn p03_second_wind_and_p07_berserker_blood() {
     m.tick_n(2);
     assert!(m.is_alive(tank), "P03 prevents lethal blow");
     assert_eq!(m.stat_i64(tank, Stat::Unkillable), 1, "P03 grants Unkillable");
-    assert!(m.stat_f64(tank, Stat::Speed) >= 1.28, "P03 grants +30% speed surge");
-    assert!(m.stat_f64(tank, Stat::Rof) <= 0.52, "P03 grants doubled ROF (x0.50)");
+    assert_approx(m.stat_f64(tank, Stat::Speed), 1.20, 0.02, "P03 grants +20% speed surge");
+    assert_approx(m.stat_f64(tank, Stat::Rof), 0.67, 0.02, "P03 grants +50% ROF (x0.67)");
 
-    // Suicide unit DTRUCK is excluded from P03 Second Wind and dies immediately.
-    m.deal_damage(dtruck, 10_000, Some(enemy), "AP");
+    // Kills during active P03 heal 15% max HP each (including SLAV), capped at 2 heals (30% max HP total).
+    // HTNK strength=400 -> 15% = 60 HP per kill; 1 + 60 + 60 = 121 HP (3rd kill heals 0).
+    m.deal_damage(v1, 10_000, Some(tank), "AP");
+    m.tick();
+    assert_eq!(m.health(tank).unwrap(), 61, "1st kill (SLAV) during P03 heals 15% (60 HP)");
+    m.deal_damage(v2, 10_000, Some(tank), "AP");
+    m.tick();
+    assert_eq!(m.health(tank).unwrap(), 121, "2nd kill during P03 heals 15% (60 HP)");
+    m.deal_damage(v3, 10_000, Some(tank), "AP");
+    m.tick();
+    assert_eq!(m.health(tank).unwrap(), 121, "3rd kill during P03 capped at 2 heals (30%)");
+
+    // Remove enemy MTNK (no killer) so it cannot shoot `tank` during the expiry window.
+    m.deal_damage(enemy, 10_000, None, "AP");
+    m.tick();
+    assert!(!m.is_alive(enemy), "enemy removed before expiry check");
+
+    // Wait past 180-frame expiry -> NO guaranteed expiry heal (HP stays 121, Unkillable expires).
+    m.tick_n(185);
+    assert_eq!(m.health(tank).unwrap(), 121, "P03 grants no guaranteed expiry heal");
+    assert_eq!(m.stat_i64(tank, Stat::Unkillable), 0, "P03 Unkillable expires after 180 frames");
+
+    // Suicide unit DTRUCK and Infantry E2 are excluded from P03 Second Wind and die immediately.
+    m.deal_damage(dtruck, 10_000, None, "AP");
+    m.deal_damage(inf, 10_000, None, "AP");
     m.tick_n(2);
     assert!(!m.is_alive(dtruck), "P03 excludes suicide DTRUCK");
+    assert!(!m.is_alive(inf), "P03 excludes infantry E2");
 }
 
 #[test]
@@ -91,14 +119,32 @@ fn p04_orbital_strike_p05_chrono_vanguard_and_g14_immunity_merge() {
     );
     assert!(m.house_var(m.human_idx, "HexOrbNext") > 0, "P04 schedules next strike");
 
-    // P05 Chrono Vanguard spawns 2 Elite heavy tanks (`SREF`) and sets Chrono(4)|EMP(5) immunity.
-    let sref_before = m.count_type(m.human, "SREF");
+    // P05 Chrono Vanguard spawns 2 Elite heavy tanks (`SREF`) with mind-control immunity
+    // and sets army-wide Chrono(4)|EMP(5) immunity.
+    let sref_before = m.entities_of_type(m.human, "SREF");
     m.grant_human(id::P05_CHRONO_VANGUARD);
-    assert_eq!(m.count_type(m.human, "SREF"), sref_before + 2, "P05 spawns 2 SREF");
+    let new_srefs: Vec<u64> = m
+        .entities_of_type(m.human, "SREF")
+        .into_iter()
+        .filter(|id| !sref_before.contains(id))
+        .collect();
+    assert_eq!(new_srefs.len(), 2, "P05 spawns 2 SREF");
+    for &sref in &new_srefs {
+        assert_eq!(
+            m.stat_i64(sref, Stat::Immunity) & ((1 << 0) | (1 << 4) | (1 << 5)),
+            (1 << 0) | (1 << 4) | (1 << 5),
+            "P05 spawned SREF must be immune to mind control, Chrono & EMP"
+        );
+    }
     assert_eq!(
         m.stat_i64(own_heavy, Stat::Immunity) & ((1 << 4) | (1 << 5)),
         (1 << 4) | (1 << 5),
         "P05 grants Chrono & EMP immunity"
+    );
+    assert_eq!(
+        m.stat_i64(own_heavy, Stat::Immunity) & (1 << 0),
+        0,
+        "P05 mind-control immunity applies only to the spawned vanguard tanks"
     );
 
     // Compose with G14 Counter Protocol -> single GRP_IMMUNITY override must preserve ALL 6 bits!
@@ -108,6 +154,11 @@ fn p04_orbital_strike_p05_chrono_vanguard_and_g14_immunity_merge() {
         m.stat_i64(own_heavy, Stat::Immunity) & want,
         want,
         "P05 + G14 compose cleanly in GRP_IMMUNITY without overwriting each other"
+    );
+    assert_eq!(
+        m.stat_i64(new_srefs[0], Stat::Immunity) & want,
+        want,
+        "P05 spawned SREF keeps mind-control immunity after G14 recomposes GRP_IMMUNITY"
     );
 }
 
@@ -135,6 +186,19 @@ fn p06_drone_infection_p08_arms_race_p12_kill_frenzy_p13_collector() {
         "P06 spawns Terror Drones from killed enemy land vehicles"
     );
     assert_eq!(m.rank(drones_after[0]), 0, "DRON is Trainable=no and stays rank 0");
+    // Newly spawned P06 drone has 45-frame (3 game sec) full damage immunity (incl. friendly fire),
+    // which expires cleanly after 46 frames.
+    let fresh_drone = *drones_after.last().unwrap();
+    let drone_hp = m.health(fresh_drone).unwrap();
+    m.deal_damage(fresh_drone, 50_000, Some(killer), "AP");
+    m.deal_damage(fresh_drone, 50_000, None, "AP");
+    m.tick_n(2);
+    assert!(m.is_alive(fresh_drone), "P06 drone survives damage during spawn immunity");
+    assert_eq!(m.health(fresh_drone).unwrap(), drone_hp, "P06 spawn immunity blocks damage completely");
+    m.tick_n(46);
+    m.deal_damage(fresh_drone, 50_000, None, "AP");
+    m.tick_n(2);
+    assert!(!m.is_alive(fresh_drone), "P06 spawn immunity expires after 45 frames");
     assert_approx(m.stat_f64(killer, Stat::Rof), 0.66, 0.02, "P12 5-stack ROF x0.66");
     assert_approx(m.stat_f64(killer, Stat::Speed), 1.30, 0.02, "P12 5-stack Speed x1.30");
     assert_approx(m.stat_f64(killer, Stat::Firepower), 1.25, 0.02, "P12 5-stack Firepower x1.25");
@@ -216,8 +280,19 @@ fn p14_secret_protocol_and_round4_scheduled_draft() {
     let mut m = load_match(LaunchCountry::America, LaunchCountry::Russia, MAP_LAND, 308);
     m.grant_human(id::P14_SECRET_PROTOCOL);
     assert!(
-        m.count_type(m.human, "APOC") >= 1 && m.count_type(m.human, "TTNK") >= 1,
-        "P14 spawns cross-faction Elite APOC + TTNK for Allied player"
+        m.count_type(m.human, "APOC") == 1 && m.count_type(m.human, "TTNK") == 0,
+        "P14 spawns 1 cross-faction Elite APOC for Allied player"
+    );
+    m.grant_enemy(id::P14_SECRET_PROTOCOL);
+    assert!(
+        m.count_type(m.enemy, "SREF") == 1 && m.count_type(m.enemy, "MGTK") == 0,
+        "P14 spawns 1 cross-faction Elite SREF for Soviet player"
+    );
+    let mut y = load_match(LaunchCountry::Yuri, LaunchCountry::Russia, MAP_LAND, 309);
+    y.grant_human(id::P14_SECRET_PROTOCOL);
+    assert!(
+        y.count_type(y.human, "APOC") == 1 && y.count_type(y.human, "SREF") == 0,
+        "P14 spawns 1 cross-faction Elite APOC for Yuri player"
     );
     assert!(
         m.scene
@@ -1037,5 +1112,5 @@ fn p03_and_defenses_do_not_spare_units_on_defeat_or_surrender() {
     m2.tick_n(120);
     assert!(!m2.is_alive(t_sw), "Flag_To_Die must kill active P03 tank");
     assert!(!m2.is_alive(t_fresh), "Flag_To_Die must kill shielded/plated tank");
-    assert!(!m2.is_alive(inf_fresh), "Flag_To_Die must kill P03/P18 infantry");
+    assert!(!m2.is_alive(inf_fresh), "Flag_To_Die must kill P18 infantry");
 }

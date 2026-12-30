@@ -773,27 +773,30 @@ fn g36_gattling_overdrive_and_yuri_p05_chrono_vanguard() {
     assert_approx(m.stat_f64(ytnk, Stat::Rof), 1.00, 0.02, "G36 ROF decays after idle");
     assert_approx(m.stat_f64(ytnk, Stat::Firepower), 1.30, 0.02, "G36 firepower decays to base 1.30");
 
-    // 4. Yuri P05 Chrono Vanguard spawns 1 Elite YTNK + 1 Elite DISK (not TELE)!
-    let ytnk_pre_p05 = m.entities_of_type(m.human, "YTNK");
-    let disk_pre_p05 = m.entities_of_type(m.human, "DISK");
+    // 4. Yuri P05 Chrono Vanguard spawns 2 Elite APOC tanks immune to mind control, Chrono & EMP!
+    let apoc_pre_p05 = m.entities_of_type(m.human, "APOC");
+    let ytnk_pre_p05 = m.count_type(m.human, "YTNK");
+    let disk_pre_p05 = m.count_type(m.human, "DISK");
     let tele_pre_p05 = m.count_type(m.human, "TELE");
     m.grant_human(id::P05_CHRONO_VANGUARD);
     m.tick_n(2);
 
-    let new_ytnks: Vec<u64> = m
-        .entities_of_type(m.human, "YTNK")
+    let new_apocs: Vec<u64> = m
+        .entities_of_type(m.human, "APOC")
         .into_iter()
-        .filter(|id| !ytnk_pre_p05.contains(id))
+        .filter(|id| !apoc_pre_p05.contains(id))
         .collect();
-    let new_disks: Vec<u64> = m
-        .entities_of_type(m.human, "DISK")
-        .into_iter()
-        .filter(|id| !disk_pre_p05.contains(id))
-        .collect();
-    assert_eq!(new_ytnks.len(), 1, "Yuri P05 must spawn 1 Elite YTNK");
-    assert_eq!(new_disks.len(), 1, "Yuri P05 must spawn 1 Elite DISK");
+    assert_eq!(new_apocs.len(), 2, "Yuri P05 must spawn 2 Elite APOC");
+    assert_eq!(m.count_type(m.human, "YTNK"), ytnk_pre_p05, "Yuri P05 no longer spawns YTNK");
+    assert_eq!(m.count_type(m.human, "DISK"), disk_pre_p05, "Yuri P05 no longer spawns DISK");
     assert_eq!(m.count_type(m.human, "TELE"), tele_pre_p05, "Yuri P05 no longer spawns TELE");
-    assert_eq!(m.rank(new_ytnks[0]), 2, "Yuri P05 YTNK must be Elite (3-star)");
-    assert_eq!(m.rank(new_disks[0]), 2, "Yuri P05 DISK must be Elite (3-star)");
-    assert_eq!(m.stat_i64(new_ytnks[0], Stat::RangeExtra), 512, "P05 YTNK inherits G36");
+    let want_imm = (1 << 0) | (1 << 4) | (1 << 5);
+    for &apoc in &new_apocs {
+        assert_eq!(m.rank(apoc), 2, "Yuri P05 APOC must be Elite (3-star)");
+        assert_eq!(
+            m.stat_i64(apoc, Stat::Immunity) & want_imm,
+            want_imm,
+            "Yuri P05 APOC must be immune to mind control, Chrono & EMP"
+        );
+    }
 }

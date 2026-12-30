@@ -309,7 +309,8 @@ pub mod var {
     pub const ECON_SCALE: &str = "HexEconScale";
     /// House Private: target logic frame for next `P31_ORBITAL_SUPPLY` drop (`0` = inactive).
     pub const SUPPLY_NEXT: &str = "HexSupNext";
-    /// Object Private: 0 = unused; > 0 = expiry frame of P03 Second Wind's unkillable window.
+    /// Object Private: 0 = unused; low 32 bits = expiry frame of P03 Second Wind's unkillable window,
+    /// bits 32..40 = kill-heal count consumed during the current activation (0..=2).
     pub const SECOND_WIND_USED: &str = "HexSWUsed";
     /// Object Private: 1 for free bonus/summoned units (never refunded by S08 Field Salvage).
     pub const FREE_UNIT: &str = "HexFreeUnit";

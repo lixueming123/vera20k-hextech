@@ -23,8 +23,9 @@ use crate::rules_patch::{
 };
 use crate::state::{self, HouseSlot, Side};
 use crate::{
-    BIRTH_DONE, BORN_ELITE, FREE_UNIT, FRENZY_STACKS, HEX_SPAWN, IRON_NEXT, NATIVE_SW_TIMERS,
-    ORBITAL_NEXT, P30_CAPTURED, PARADROP_NEXT, SALVO_STATE, SECOND_WIND_USED, SECRET_UNTIL,
+    BIRTH_DONE, BORN_ELITE, FREE_UNIT, FRENZY_STACKS, HEX_SPAWN, IRON_NEXT, IRON_PULSE_UNTIL,
+    NATIVE_SW_TIMERS, ORBITAL_NEXT, P30_CAPTURED, PARADROP_NEXT, SALVO_STATE, SECOND_WIND_USED,
+    SECRET_UNTIL,
 };
 
 // Distinct modifier groups so no two augments ever overwrite each other.
@@ -68,13 +69,18 @@ const GRP_P03_UNKILLABLE: i32 = 320;
 const GRP_SALVO_FAST: i32 = 321;
 const GRP_SALVO_RELOAD: i32 = 322;
 const GRP_P12_FIRE: i32 = 323;
+const GRP_P06_SPAWN_TINT: i32 = 324;
 pub(crate) const GRP_PICK_FLASH: i32 = 400;
 
 /// Bitmask for `ImmunityFlags` (appendix 7.2):
 /// 0 mind control, 1 radiation, 2 poison, 4 chrono, 5 EMP, 6 berserk.
+const IMMUNE_MIND_CONTROL: i64 = 1 << 0;
 const IMMUNE_P05: i64 = (1 << 4) | (1 << 5);
 const IMMUNE_G14_BASE: i64 = (1 << 1) | (1 << 2) | (1 << 6);
 const IMMUNE_G14_HEAVY: i64 = 1 << 0;
+/// Bit flags stored in `BORN_ELITE` (`HexBornElite`).
+pub(crate) const BORN_ELITE_FLAG: i64 = 1 << 0;
+const BORN_ELITE_MC_IMMUNE: i64 = 1 << 1;
 
 const SOVIET_HEAVY: &[&str] = &["HTNK", "APOC", "TTNK", "ZEP"];
 const SOVIET_SALVO: &[&str] = &["APOC", "ZEP"];
@@ -112,11 +118,24 @@ const REGEN_INTERVAL_FRAMES: i32 = 120;           // S04/S11: 8 game sec (2s @ 6
 const IRON_INTERVAL_FRAMES: i32 = 4500;           // G06: 5 game min (75s @ 60 TPS, matches stock Iron Curtain)
 const PARADROP_INTERVAL_FRAMES: i32 = 3600;       // G08: 4 game min (60s @ 60 TPS, matches stock Paradrop)
 const VETERAN_FURY_DURATION_FRAMES: i32 = 360;    // G11: 24 game sec (6s @ 60 TPS)
-const SECOND_WIND_DURATION_FRAMES: i32 = 300;     // P03: 20 game sec (5s @ 60 TPS)
-const SECOND_WIND_COOLDOWN_FRAMES: i32 = 3600;    // P03: 240 game sec / 4 min (60s @ 60 TPS)
+const SECOND_WIND_DURATION_FRAMES: i32 = 180;     // P03: 12 game sec (3s @ 60 TPS / 2s @ 90 TPS)
+const SECOND_WIND_COOLDOWN_FRAMES: i32 = 5400;    // P03: 360 game sec / 6 min (90s @ 60 TPS / 60s @ 90 TPS)
+const SECOND_WIND_MAX_KILL_HEALS: u8 = 2;         // P03: at most 2 kill-heals (15% each = 30% max HP)
+
+/// Packs P03 expiry frame (low 32 bits) and kill-heal count (bits 32..40) into `HexSWUsed`.
+#[inline]
+fn sw_pack(expire: i32, heals: u8) -> i64 {
+    i64::from(expire as u32) | (i64::from(heals) << 32)
+}
+
+#[inline]
+fn sw_unpack(raw: i64) -> (i32, u8) {
+    (raw as i32, ((raw >> 32) & 0xFF) as u8)
+}
 const ORBITAL_INTERVAL_FRAMES: i32 = 1800;        // P04: 2 game min (30s @ 60 TPS)
 const ORBITAL_RETRY_FRAMES: i32 = 300;            // P04: 20 game sec (5s @ 60 TPS) when no visible enemies
 const IRON_TIDE_HEAL_INTERVAL_FRAMES: i32 = 120;  // P10: 8 game sec (2s @ 60 TPS)
+const P06_SPAWN_IMMUNE_FRAMES: i32 = 45;          // P06: 3 game sec (0.75s @ 60 TPS / 0.5s @ 90 TPS)
 
 // ------------------------------------------------------------ Pick handler
 
@@ -409,11 +428,15 @@ pub fn apply_passive_modifiers(obj: Techno, cat: Category, mask: AugmentMask) {
                 GRP_G04_ARMOR,
             );
         }
-        // Unified immunity bitmask merge (`P05` Chrono/EMP + `G14` Radiation/Poison/Berserk + Heavy MindControl)
-        // so both augments compose cleanly in a single `GRP_IMMUNITY` override.
+        // Unified immunity bitmask merge (`P05` Chrono/EMP + per-unit P05 vanguard mind-control
+        // immunity + `G14` Radiation/Poison/Berserk + Heavy MindControl) so augments compose cleanly
+        // in a single `GRP_IMMUNITY` override.
         let mut extra_immune = 0i64;
         if has(mask, id::P05_CHRONO_VANGUARD) {
             extra_immune |= IMMUNE_P05;
+        }
+        if BORN_ELITE.get(obj).unwrap_or(0) & BORN_ELITE_MC_IMMUNE != 0 {
+            extra_immune |= IMMUNE_MIND_CONTROL;
         }
         if has(mask, id::G14_COUNTER_PROTOCOL) {
             extra_immune |= IMMUNE_G14_BASE;
@@ -971,14 +994,16 @@ fn handle_killed(event: KilledEvent, kind: KillKind) {
             let _ = Action::heal(killer, heal_amt);
         }
     }
-    // P03: Second Wind kill-sustain — kills scored during active invulnerability heal 30% max HP.
+    // P03: Second Wind kill-sustain — kills scored during active invulnerability heal 15% max HP
+    // (slaves included; capped at 2 heals / 30% max HP per activation; no expiry heal).
     if has(killer_mask, id::P03_SECOND_WIND) {
         let now = frame();
-        let sw_until = SECOND_WIND_USED.get(killer).unwrap_or(0) as i32;
-        if sw_until > now || state::second_wind_contains(killer) {
+        let (sw_until, heals) = sw_unpack(SECOND_WIND_USED.get(killer).unwrap_or(0));
+        if sw_until > now && heals < SECOND_WIND_MAX_KILL_HEALS {
             if let Ok(strength) = get(killer, Prop::Strength) {
-                let heal_amt = ((strength * 30 / 100).max(20)) as i32;
+                let heal_amt = ((strength * 15 / 100).max(15)) as i32;
                 let _ = Action::heal(killer, heal_amt);
+                let _ = SECOND_WIND_USED.set(killer, sw_pack(sw_until, heals + 1));
             }
         }
     }
@@ -1042,6 +1067,18 @@ fn handle_killed(event: KilledEvent, kind: KillKind) {
             if let Some(drone) = spawn_near_compact(cell, drone_ty, killer_house, 4) {
                 mark_free_unit(drone);
                 apply_passive_modifiers(drone, Category::Vehicle, killer_mask);
+                // Brief spawn damage immunity so drones survive residual focus fire / friendly splash.
+                let expire = frame() + P06_SPAWN_IMMUNE_FRAMES;
+                let _ = IRON_PULSE_UNTIL.set(drone, i64::from(expire));
+                let _ = Modifier::new(
+                    drone,
+                    Prop::TintColor,
+                    ModifierOp::Override,
+                    0x18E898,
+                    P06_SPAWN_IMMUNE_FRAMES,
+                    0,
+                    GRP_P06_SPAWN_TINT,
+                );
             }
         }
     }
@@ -1206,7 +1243,7 @@ pub fn on_take_damage_berserk(event: TakeDamageEvent) {
 
 /// Synchronous `TakeDamage` decisions:
 /// - Attacker-side: `G10_GIANT_SLAYER`, `G12_ARMOR_PIERCER`, crits (`S09`/`G12`/`P13`), `P13_THE_COLLECTOR` execute
-/// - Victim-side: `P03_SECOND_WIND` lethal-hit intercept (vehicles only)
+/// - Victim-side: `P03_SECOND_WIND` lethal-hit intercept (vehicles & aircraft; excludes infantry & suicide units)
 pub fn decide_take_damage(mut d: TakeDamageDecision) {
     let orig_dmg = d.previous();
     if orig_dmg <= 0 {
@@ -1277,7 +1314,7 @@ pub fn decide_take_damage(mut d: TakeDamageDecision) {
 
     let victim_strength = get(victim, Prop::Strength).unwrap_or(0);
     let victim_hp = get(victim, Prop::Health).unwrap_or(0);
-    let sw_until = SECOND_WIND_USED.get(victim).unwrap_or(0) as i32;
+    let (sw_until, _) = sw_unpack(SECOND_WIND_USED.get(victim).unwrap_or(0));
     let sw_active = state::second_wind_contains(victim) || (sw_until > 0 && now < sw_until);
 
     // 1. Attacker-side damage augments (ignore self-damage, friendly fire, and exempt Hextech WHs).
@@ -1378,12 +1415,12 @@ pub fn decide_take_damage(mut d: TakeDamageDecision) {
         crate::effects_b4::record_secondary(&b4);
     }
 
-    // 2. Victim-side P03 (Second Wind) for all mobile combat units (Infantry, Vehicle, Aircraft,
-    // excluding suicide units) — 300-frame (5s @ 60 TPS / 20 game sec) unkillable fury with
-    // 3600-frame (240 game sec / 60s @ 60 TPS) per-unit cooldown.
+    // 2. Victim-side P03 (Second Wind) for vehicles & aircraft (excludes infantry and suicide
+    // units) — 180-frame (12 game sec / 3s @ 60 TPS / 2s @ 90 TPS) unkillable fury with
+    // 5400-frame (360 game sec / 6 min / 90s @ 60 TPS / 60s @ 90 TPS) per-unit cooldown.
     let sw_eligible = matches!(
         victim_cat,
-        Some(Category::Infantry | Category::Vehicle | Category::Aircraft)
+        Some(Category::Vehicle | Category::Aircraft)
     ) && !matches_any_type(victim, SECOND_WIND_EXCLUDED);
     if sw_eligible
         && has(victim_mask, id::P03_SECOND_WIND)
@@ -1538,17 +1575,17 @@ pub fn on_fire_salvo(event: FireEvent) {
 }
 
 fn activate_second_wind_now(unit: Techno, now: i32) {
-    let prev = SECOND_WIND_USED.get(unit).unwrap_or(0) as i32;
+    let (prev, _) = sw_unpack(SECOND_WIND_USED.get(unit).unwrap_or(0));
     if prev > 0 && now < prev + SECOND_WIND_COOLDOWN_FRAMES {
         return;
     }
     let sw_expire = (now + SECOND_WIND_DURATION_FRAMES).max(1);
-    if SECOND_WIND_USED.set(unit, i64::from(sw_expire)).is_err() {
+    if SECOND_WIND_USED.set(unit, sw_pack(sw_expire, 0)).is_err() {
         return;
     }
     state::track_second_wind_active(unit, sw_expire);
-    // Lock at >=1 HP for 300 frames (5s @ 60 TPS / 20 game sec) with doubled ROF
-    // and +30% move speed for genuine counterattack / disengagement power.
+    // Lock at >=1 HP for 180 frames (12 game sec / 3s @ 60 TPS / 2s @ 90 TPS) with +50% ROF
+    // and +20% move speed.
     let _ = Modifier::new(
         unit,
         Prop::Unkillable,
@@ -1562,7 +1599,7 @@ fn activate_second_wind_now(unit: Techno, now: i32) {
         unit,
         Prop::SpeedMultiplier,
         ModifierOp::Multiply,
-        fixed(1.30),
+        fixed(1.20),
         SECOND_WIND_DURATION_FRAMES,
         0,
         GRP_P03_SPEED,
@@ -1571,7 +1608,7 @@ fn activate_second_wind_now(unit: Techno, now: i32) {
         unit,
         Prop::ROFMultiplier,
         ModifierOp::Multiply,
-        fixed(0.50),
+        fixed(0.67),
         SECOND_WIND_DURATION_FRAMES,
         0,
         GRP_P03_ROF,
@@ -1765,11 +1802,11 @@ pub(crate) fn deal_mod_damage(
     //    chains (e.g. multiple P24 detonations in the same frame) can never kill through lock.
     let sw_eligible = matches!(
         victim_cat,
-        Some(Category::Infantry | Category::Vehicle | Category::Aircraft)
+        Some(Category::Vehicle | Category::Aircraft)
     ) && !matches_any_type(victim, SECOND_WIND_EXCLUDED);
     let mut sw_can_save = false;
     if sw_eligible && has(victim_mask, id::P03_SECOND_WIND) {
-        let sw_until = SECOND_WIND_USED.get(victim).unwrap_or(0) as i32;
+        let (sw_until, _) = sw_unpack(SECOND_WIND_USED.get(victim).unwrap_or(0));
         let sw_active = state::second_wind_contains(victim) || (sw_until > 0 && now < sw_until);
         let sw_ready = sw_until == 0 || now >= sw_until + SECOND_WIND_COOLDOWN_FRAMES;
         if sw_active || sw_ready {
@@ -1827,11 +1864,12 @@ pub(crate) fn deal_mod_damage(
     }
 }
 
-/// Drains queued Second Wind (P03) activations, applies exact-frame post-invulnerability
-/// survival heals (25% max HP), and flushes Collector execute (P13) bounties right away.
+/// Drains queued Second Wind (P03) activations, drops expired active entries (no expiry heal;
+/// kill-only sustain), strips defeated houses' P03 locks, and flushes Collector execute (P13)
+/// bounties right away.
 pub fn flush_same_frame() {
     let now = frame();
-    // Apply 25% max-HP survival heal on the exact frame P03 invulnerability expires,
+    // Drop expired P03 entries (modifiers expire automatically; no guaranteed end-of-window heal),
     // and strip+finish any P03-locked unit whose owner has since been defeated (e.g.
     // under Phobos `Unkillable` clamp during `Blowup_All` / `Flag_To_Die`).
     state::drain_expired_or_defeated_second_wind(
@@ -1843,14 +1881,7 @@ pub fn flush_same_frame() {
                         .is_some_and(|s| s.defeat_blowup_frame.load(Relaxed) == now)
             })
         },
-        |unit| {
-            if let (Ok(hp), Ok(strength)) = (get(unit, Prop::Health), get(unit, Prop::Strength)) {
-                if hp > 0 && strength > 0 {
-                    let heal_amt = ((strength * 25 / 100).max(15)) as i32;
-                    let _ = Action::heal(unit, heal_amt);
-                }
-            }
-        },
+        |_| {},
         |unit| {
             let _ = Action::remove_modifiers(unit, GRP_P03_UNKILLABLE, None);
             let _ = Action::remove_modifiers(unit, GRP_P03_SPEED, None);
@@ -2730,30 +2761,18 @@ fn spawn_air_supremacy(slot: &HouseSlot) {
 fn spawn_secret_protocol(slot: &HouseSlot) {
     let house = slot.house();
     let mask = slot.mask();
-    let roster = match slot.side() {
-        Side::Allied => [
-            first_techno(&["APOC", "HTNK"]),
-            first_techno(&["TTNK", "HTNK"]),
-        ],
-        Side::Soviet => [
-            first_techno(&["SREF", "MTNK"]),
-            first_techno(&["MGTK", "SREF"]),
-        ],
-        Side::Yuri => [
-            first_techno(&["APOC", "HTNK"]),
-            first_techno(&["SREF", "MTNK"]),
-        ],
+    let ty_opt = match slot.side() {
+        Side::Allied => first_techno(&["APOC", "HTNK"]),
+        Side::Soviet => first_techno(&["SREF", "MTNK"]),
+        Side::Yuri => first_techno(&["APOC", "HTNK"]),
     };
     let anim = first_anim(&["CHRONOTG", "WARPAWAY", "TWLT070"]);
     let mut spawned = 0u8;
     let mut last_cell = Cell(NO_HANDLE);
-    for ty_opt in roster {
-        let Some(ty) = ty_opt else {
-            continue;
-        };
+    if let Some(ty) = ty_opt {
         if let Some((tank, cell)) = spawn_unit_for_house(house, ty, false) {
             mark_free_unit(tank);
-            let _ = BORN_ELITE.set(tank, 1);
+            let _ = BORN_ELITE.set(tank, BORN_ELITE_FLAG);
             let _ = set(tank, Prop::Rank, 2);
             apply_passive_modifiers(tank, Category::Vehicle, mask);
             let _ = Modifier::new(
@@ -2965,7 +2984,7 @@ fn spawn_chrono_vanguard(slot: &HouseSlot) {
         };
         if let Some((tank, cell)) = spawn_unit_for_house(house, tank_ty, true) {
             mark_free_unit(tank);
-            let _ = BORN_ELITE.set(tank, 1);
+            let _ = BORN_ELITE.set(tank, BORN_ELITE_FLAG | BORN_ELITE_MC_IMMUNE);
             let _ = set(tank, Prop::Rank, 2);
             let ucat = object_category(tank).unwrap_or(Category::Vehicle);
             apply_passive_modifiers(tank, ucat, mask);
@@ -3656,8 +3675,8 @@ fn faction_chrono_vanguard(side: Side) -> [Option<TypeRef>; 2] {
             first_techno(&["APOC", "HTNK"]),
         ],
         Side::Yuri => [
-            first_techno(&["YTNK", "LTNK"]),
-            first_techno(&["DISK", "YTNK", "LTNK"]),
+            first_techno(&["APOC", "HTNK"]),
+            first_techno(&["APOC", "HTNK"]),
         ],
     }
 }

@@ -863,6 +863,7 @@ pub fn enable_lazy_trigger_for(aug_id: u8) {
             enable(TRIG_SALVO_FIRE.load(Relaxed));
         }
         id::P03_SECOND_WIND
+        | id::P06_DRONE_INFECTION
         | id::S09_JEWELED_ROUNDS
         | id::G10_GIANT_SLAYER
         | id::G12_ARMOR_PIERCER

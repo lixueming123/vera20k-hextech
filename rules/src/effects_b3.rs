@@ -1078,7 +1078,10 @@ pub fn on_unit_promoted_b3(unit: Techno, slot: &HouseSlot, mask: AugmentMask) {
     ) {
         return;
     }
-    if BORN_ELITE.get(unit) == Ok(1) || is_free_slave_unit(unit) || P26_COUNTED.get(unit) == Ok(1) {
+    if BORN_ELITE.get(unit).unwrap_or(0) & crate::effects::BORN_ELITE_FLAG != 0
+        || is_free_slave_unit(unit)
+        || P26_COUNTED.get(unit) == Ok(1)
+    {
         return;
     }
     let _ = P26_COUNTED.set(unit, 1);
@@ -2303,7 +2306,7 @@ fn seed_p26_existing_elites(slot: &HouseSlot) {
                 continue;
             };
             if matches!(cat, Category::Infantry | Category::Vehicle | Category::Aircraft)
-                && BORN_ELITE.get(u) != Ok(1)
+                && BORN_ELITE.get(u).unwrap_or(0) & crate::effects::BORN_ELITE_FLAG == 0
                 && !is_free_slave_unit(u)
                 && P26_COUNTED.get(u) != Ok(1)
             {
