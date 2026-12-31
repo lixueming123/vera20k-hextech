@@ -839,6 +839,7 @@ enum KillKind {
     LandVehicle,
     NavalVehicle,
     PaidInfantry,
+    BruteInfantry,
     FreeOrSlaveInfantry,
     Aircraft,
 }
@@ -853,6 +854,10 @@ pub fn on_killed_naval_vehicle(event: KilledEvent) {
 
 pub fn on_killed_paid_infantry(event: KilledEvent) {
     handle_killed(event, KillKind::PaidInfantry);
+}
+
+pub fn on_killed_brute_infantry(event: KilledEvent) {
+    handle_killed(event, KillKind::BruteInfantry);
 }
 
 pub fn on_killed_free_infantry(event: KilledEvent) {
@@ -879,7 +884,8 @@ fn handle_killed(event: KilledEvent, kind: KillKind) {
     // bound dispatch key instead of calling `victim.type_ref()` on a gone handle.
     let victim_is_vehicle = matches!(kind, KillKind::LandVehicle | KillKind::NavalVehicle);
     let victim_is_naval = kind == KillKind::NavalVehicle;
-    let victim_is_paid_infantry = kind == KillKind::PaidInfantry;
+    let victim_is_paid_infantry = matches!(kind, KillKind::PaidInfantry | KillKind::BruteInfantry);
+    let victim_is_brute = kind == KillKind::BruteInfantry;
     let victim_is_slave =
         kind == KillKind::FreeOrSlaveInfantry || is_free_slave_unit(victim);
 
@@ -898,6 +904,7 @@ fn handle_killed(event: KilledEvent, kind: KillKind) {
             KillKind::LandVehicle | KillKind::NavalVehicle => 800,
             KillKind::Aircraft => 1200,
             KillKind::PaidInfantry => 250,
+            KillKind::BruteInfantry => 500,
             KillKind::FreeOrSlaveInfantry => 0,
         }
     };
@@ -949,7 +956,7 @@ fn handle_killed(event: KilledEvent, kind: KillKind) {
                         .page(&mut near_buf, 0)
                     {
                         for &raw in &near_buf[..n] {
-                            if hit_count >= 32 {
+                            if hit_count >= 32 || budget_left() < 100_000 {
                                 break;
                             }
                             deal_mod_damage(
@@ -970,6 +977,7 @@ fn handle_killed(event: KilledEvent, kind: KillKind) {
 
     effects_b2::on_killed_b2(
         victim_is_paid_infantry,
+        victim_is_brute,
         victim_house,
         victim_mask,
         victim_is_free,
@@ -1063,30 +1071,53 @@ fn handle_killed(event: KilledEvent, kind: KillKind) {
         && has(killer_mask, id::P06_DRONE_INFECTION)
         && random(0, 99) < 65
     {
-        if let Ok(drone_ty) = TypeRef::techno_type("DRON") {
-            if let Some(drone) = spawn_near_compact(cell, drone_ty, killer_house, 4) {
-                mark_free_unit(drone);
-                apply_passive_modifiers(drone, Category::Vehicle, killer_mask);
-                // Brief spawn damage immunity so drones survive residual focus fire / friendly splash.
-                let expire = frame() + P06_SPAWN_IMMUNE_FRAMES;
-                let _ = IRON_PULSE_UNTIL.set(drone, i64::from(expire));
-                let _ = Modifier::new(
-                    drone,
-                    Prop::TintColor,
-                    ModifierOp::Override,
-                    0x18E898,
-                    P06_SPAWN_IMMUNE_FRAMES,
-                    0,
-                    GRP_P06_SPAWN_TINT,
-                );
-            }
+        state::queue_p06_spawn(killer_house, cell);
+    }
+}
+
+pub(crate) fn spawn_p06_drone_now(killer_house: House, cell: Cell, retries: u32) -> bool {
+    if get(killer_house, Prop::IsDefeated) == Ok(1) {
+        return false;
+    }
+    let killer_mask = state::house_mask(killer_house);
+    if !has(killer_mask, id::P06_DRONE_INFECTION) {
+        return false;
+    }
+    if budget_left() < 140_000 {
+        return retries < 4;
+    }
+    let Ok(drone_ty) = TypeRef::techno_type("DRON") else {
+        return false;
+    };
+    match spawn_near_compact_try(cell, drone_ty, killer_house, 4) {
+        Ok(drone) => {
+            mark_free_unit(drone);
+            apply_passive_modifiers(drone, Category::Vehicle, killer_mask);
+            // Brief spawn damage immunity so drones survive residual focus fire / friendly splash.
+            let expire = frame() + P06_SPAWN_IMMUNE_FRAMES;
+            let _ = IRON_PULSE_UNTIL.set(drone, i64::from(expire));
+            let _ = Modifier::new(
+                drone,
+                Prop::TintColor,
+                ModifierOp::Override,
+                0x18E898,
+                P06_SPAWN_IMMUNE_FRAMES,
+                0,
+                GRP_P06_SPAWN_TINT,
+            );
+            false
         }
+        Err(SpawnErr::BudgetStop) => retries < 4,
+        Err(SpawnErr::NoCell) => false,
     }
 }
 
 /// G04 Reactive Armor — reflects 25% of damage received at ALL HP levels (1..100%),
 /// including lethal hits (using `event.0.house()` fallback when the victim just died).
 pub fn on_take_damage_reflect(event: TakeDamageEvent) {
+    if budget_left() < 100_000 {
+        return;
+    }
     let unit = event.victim();
     let house = match unit.owner() {
         Ok(h) => h,
@@ -1919,6 +1950,8 @@ pub fn flush_same_frame() {
             }
         }
     });
+
+    state::drain_p06_spawns(spawn_p06_drone_now);
 
     effects_b2::flush_same_frame_b2(now);
     effects_b3::flush_same_frame_b3(now);
@@ -3437,20 +3470,34 @@ fn spawn_near_wide(center: Cell, kind: TypeRef, house: House) -> Option<(Techno,
     None
 }
 
+pub(crate) enum SpawnErr {
+    BudgetStop,
+    NoCell,
+}
+
 /// Compact local spawn around `center` (tries `r = 0..=max_r`, starting on the
 /// exact cell first — ideal for Drone Infection on wreckage and G05 beside factories).
 pub(crate) fn spawn_near_compact(center: Cell, kind: TypeRef, house: House, max_r: i32) -> Option<Techno> {
+    spawn_near_compact_try(center, kind, house, max_r).ok()
+}
+
+pub(crate) fn spawn_near_compact_try(
+    center: Cell,
+    kind: TypeRef,
+    house: House,
+    max_r: i32,
+) -> core::result::Result<Techno, SpawnErr> {
     let cx = i32::from(center.x());
     let cy = i32::from(center.y());
     if cx >= 2 && cy >= 2 && cx <= 509 && cy <= 509 {
         if let Ok(unit) = Action::create_object(center, kind, house) {
-            return Some(unit);
+            return Ok(unit);
         }
     }
     let mut tries = 0u32;
     for r in 1..=max_r {
         if budget_left() < 100_000 {
-            return None;
+            return Err(SpawnErr::BudgetStop);
         }
         for dx in -r..=r {
             for dy in [-r, r] {
@@ -3461,11 +3508,11 @@ pub(crate) fn spawn_near_compact(center: Cell, kind: TypeRef, house: House, max_
                 }
                 tries += 1;
                 if (tries & 7) == 0 && budget_left() < 100_000 {
-                    return None;
+                    return Err(SpawnErr::BudgetStop);
                 }
                 let cell = Cell::at(nx as u16, ny as u16);
                 if let Ok(unit) = Action::create_object(cell, kind, house) {
-                    return Some(unit);
+                    return Ok(unit);
                 }
             }
         }
@@ -3478,16 +3525,16 @@ pub(crate) fn spawn_near_compact(center: Cell, kind: TypeRef, house: House, max_
                 }
                 tries += 1;
                 if (tries & 7) == 0 && budget_left() < 100_000 {
-                    return None;
+                    return Err(SpawnErr::BudgetStop);
                 }
                 let cell = Cell::at(nx as u16, ny as u16);
                 if let Ok(unit) = Action::create_object(cell, kind, house) {
-                    return Some(unit);
+                    return Ok(unit);
                 }
             }
         }
     }
-    None
+    Err(SpawnErr::NoCell)
 }
 
 /// Local fallback spawn around a unit's cell (used by P09 in-place upgrades).

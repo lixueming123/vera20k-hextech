@@ -12,11 +12,12 @@ use vera20k_sdk::{
 };
 
 use crate::effects::{
-    GRP_PICK_FLASH, ModDmgKind, apply_passive_modifiers, collect_living_related_houses,
-    collect_owned_of_type, deal_mod_damage, first_anim, first_techno, first_warhead,
-    has_deploys_into, is_free_slave_unit, is_free_unit, is_naval_vehicle,
-    is_non_combat_utility_vehicle, is_trainable, mark_free_unit, matches_any_type, notify_spawn,
-    object_category, preserve_unit_state, spawn_near_compact, spawn_unit_for_house,
+    GRP_PICK_FLASH, ModDmgKind, SpawnErr, apply_passive_modifiers,
+    collect_living_related_houses, collect_owned_of_type, deal_mod_damage, first_anim,
+    first_techno, first_warhead, has_deploys_into, is_free_slave_unit, is_free_unit,
+    is_naval_vehicle, is_non_combat_utility_vehicle, is_trainable, mark_free_unit,
+    matches_any_type, notify_spawn, object_category, preserve_unit_state, spawn_near_compact,
+    spawn_near_compact_try, spawn_unit_for_house,
 };
 use crate::rules_patch::{
     GAPOWR2_TYPE, HEX_BURST_WH, HEX_CHAIN_WH, HEX_ORBITAL_WH, HEX_RAD_DEATH_WH, HEX_REFLECT_WH,
@@ -953,6 +954,9 @@ fn spawn_gattling_reinforcements(slot: &HouseSlot) {
 /// G36 Gattling Overdrive — sustained fire ramps up to +35% fire rate (ROF x0.741)
 /// and +30% extra firepower over 6 shots; decays cleanly after 3s without firing.
 pub fn on_gattling_fire(event: FireEvent) {
+    if budget_left() < 80_000 {
+        return;
+    }
     let shooter = event.shooter();
     if shooter.is_none() || !matches_any_type(shooter, GATTLING_UNITS) {
         return;
@@ -1242,39 +1246,29 @@ pub fn on_hit_damage(event: TakeDamageEvent) {
 /// Called from `handle_killed` for `G22_BONE_FORGE` (victim side) and `G18_QUEST_SLAYER` (killer side).
 pub fn on_killed_b2(
     victim_is_paid_infantry: bool,
+    victim_is_brute: bool,
     victim_house: House,
     victim_mask: AugmentMask,
-    victim_is_free: bool,
+    _victim_is_free: bool,
     victim_is_slave: bool,
     victim_cost: i32,
     cell: Cell,
     killer_house: Option<House>,
 ) {
-    // G22: Bone Forge — 25% chance for slain non-free, non-slave combat infantry to rise as a Brute.
-    // Classification comes from the bound `EV_KILL_INF_PAID` trigger so dead `Status::Gone`
-    // handles never fail `victim.type_ref()`. `Event::KILLED` already covers crushed infantry too.
+    // G22: Bone Forge — 25% chance for slain non-slave, non-Brute combat infantry (including
+    // free bonus/summoned infantry such as G05/G08/P16) to rise as a free Brute.
+    // Classification comes from the bound `EV_KILL_INF_PAID` / `EV_KILL_INF_BRUTE` triggers so
+    // dead `Status::Gone` handles never fail `victim.type_ref()`. `Event::KILLED` already covers
+    // crushed infantry too. Spawning is deferred to `on_frame` (`flush_same_frame_b2`) with a
+    // fresh 500k budget so heavy `on_events` batches never silently drop procs.
     if victim_is_paid_infantry
+        && !victim_is_brute
         && has(victim_mask, id::G22_BONE_FORGE)
-        && !victim_is_free
         && !victim_is_slave
         && victim_cost > 0
         && random(0, 99) < 25
     {
-        if let Ok(brute_ty) = TypeRef::techno_type("BRUTE") {
-            if let Some(brute) = spawn_near_compact(cell, brute_ty, victim_house, 6) {
-                mark_free_unit(brute);
-                apply_passive_modifiers(brute, Category::Infantry, victim_mask);
-                let _ = Modifier::new(
-                    brute,
-                    Prop::TintColor,
-                    ModifierOp::Override,
-                    0xC850FF,
-                    30,
-                    0,
-                    GRP_PICK_FLASH,
-                );
-            }
-        }
+        let _ = state::queue_g22_spawn(victim_house, cell);
     }
 
     // G18: Quest: Slayer — count enemy combat kills (exclude civilians, walls, free slaves).
@@ -1301,6 +1295,50 @@ pub fn on_killed_b2(
 // ------------------------------------------------------------ Same-frame flush
 
 pub fn flush_same_frame_b2(now: i32) {
+    // 0. G22: Drain deferred Bone Forge spawns on a fresh on_frame budget.
+    state::drain_g22_spawns(|victim_house, cell, retries| {
+        if get(victim_house, Prop::IsDefeated) == Ok(1) {
+            return false;
+        }
+        let victim_mask = state::house_mask(victim_house);
+        if !has(victim_mask, id::G22_BONE_FORGE) {
+            return false;
+        }
+        if budget_left() < 140_000 {
+            return retries < 4;
+        }
+        let Ok(brute_ty) = TypeRef::techno_type("BRUTE") else {
+            return false;
+        };
+        match spawn_near_compact_try(cell, brute_ty, victim_house, 6) {
+            Ok(brute) => {
+                mark_free_unit(brute);
+                apply_passive_modifiers(brute, Category::Infantry, victim_mask);
+                let _ = Modifier::new(
+                    brute,
+                    Prop::TintColor,
+                    ModifierOp::Override,
+                    0xC850FF,
+                    30,
+                    0,
+                    GRP_PICK_FLASH,
+                );
+                false
+            }
+            Err(SpawnErr::BudgetStop) => retries < 4,
+            Err(SpawnErr::NoCell) => false,
+        }
+    });
+
+    // 0b. G18: Progress paginated Quest Slayer buffs on on_frame so completion never traps on_events.
+    for slot in state::active_slots() {
+        if slot.g18_buff_pending.load(Relaxed) != 0 {
+            if !pump_g18_slayer_buffs(slot) {
+                break;
+            }
+        }
+    }
+
     // 1. G14: Release any mind-controlled light/medium units whose 4s timer expired.
     state::drain_due_mc_releases(now, |unit| {
         let _ = Action::clear_mind_control(unit);
@@ -1559,25 +1597,42 @@ fn complete_s17_tycoon(slot: &HouseSlot, now: i32) {
 
 fn complete_g18_slayer(slot: &HouseSlot) {
     slot.g18_done.store(1, Relaxed);
-    let house = slot.house();
+    slot.g18_buff_cursor.store(0, Relaxed);
+    slot.g18_buff_pages.store(0, Relaxed);
+    slot.g18_buff_pending.store(1, Relaxed);
     sync_quest_var(slot);
     broadcast_quest_done(slot, id::G18_QUEST_SLAYER);
+}
 
-    // Apply permanent +25% firepower / +15% ROF and promote all existing trainable combat units +1 rank.
+/// Applies G18 permanent buffs & +1 rank on `on_frame` with per-page and per-unit budget guards.
+/// Returns `true` if remaining budget allows processing another house this frame.
+fn pump_g18_slayer_buffs(slot: &HouseSlot) -> bool {
+    let house = slot.house();
+    if get(house, Prop::IsDefeated) == Ok(1) {
+        slot.g18_buff_pending.store(0, Relaxed);
+        return true;
+    }
     let mut buf = [0i64; 64];
-    let mut after = 0;
-    for _ in 0..10 {
-        if budget_left() < 100_000 {
-            break;
+    let mut after = slot.g18_buff_cursor.load(Relaxed);
+    let mut pages = slot.g18_buff_pages.load(Relaxed);
+    while pages < 10 {
+        if budget_left() < 250_000 {
+            slot.g18_buff_cursor.store(after, Relaxed);
+            slot.g18_buff_pages.store(pages, Relaxed);
+            return false;
         }
         let Ok((n, next)) = Find::objects()
             .owned_by(house)
             .where_prop(Prop::OnMap, Op::Eq, 1)
             .page(&mut buf, after)
         else {
-            break;
+            slot.g18_buff_pending.store(0, Relaxed);
+            return true;
         };
         for &raw in &buf[..n] {
+            if budget_left() < 80_000 {
+                break;
+            }
             let obj = Techno(raw);
             let Some(cat) = object_category(obj) else {
                 continue;
@@ -1614,11 +1669,15 @@ fn complete_g18_slayer(slot: &HouseSlot) {
                 }
             }
         }
+        pages += 1;
         if next == 0 {
-            break;
+            slot.g18_buff_pending.store(0, Relaxed);
+            return true;
         }
         after = next;
     }
+    slot.g18_buff_pending.store(0, Relaxed);
+    true
 }
 
 pub(crate) fn sync_quest_var(slot: &HouseSlot) {

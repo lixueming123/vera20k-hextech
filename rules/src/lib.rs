@@ -115,6 +115,7 @@ const DEC_FATAL_UNIT: i32 = 29;
 const DEC_B4_FIRE: i32 = 30;
 const EV_B4_FIRE: i32 = 31;
 const EV_GATTLING_FIRE: i32 = 32;
+const EV_KILL_INF_BRUTE: i32 = 33;
 
 // ------------------------------------------------------------- Lifecycle
 
@@ -174,6 +175,7 @@ fn setup_triggers() {
     let kill_veh_land = Trigger::on(Event::KILLED).enqueue(EV_KILL_VEH_LAND).done().ok();
     let kill_veh_naval = Trigger::on(Event::KILLED).enqueue(EV_KILL_VEH_NAVAL).done().ok();
     let kill_inf_paid = Trigger::on(Event::KILLED).enqueue(EV_KILL_INF_PAID).done().ok();
+    let kill_inf_brute = Trigger::on(Event::KILLED).enqueue(EV_KILL_INF_BRUTE).done().ok();
     let kill_inf_free = Trigger::on(Event::KILLED).enqueue(EV_KILL_INF_FREE).done().ok();
     let kill_air = Trigger::on(Event::KILLED).enqueue(EV_KILL_AIR).done().ok();
 
@@ -474,6 +476,10 @@ fn setup_triggers() {
                             if let Some(t) = kill_inf_free {
                                 let _ = t.bind(ty);
                             }
+                        } else if type_is_name(ty, "BRUTE") {
+                            if let Some(t) = kill_inf_brute {
+                                let _ = t.bind(ty);
+                            }
                         } else if let Some(t) = kill_inf_paid {
                             let _ = t.bind(ty);
                         }
@@ -605,6 +611,14 @@ fn setup_triggers() {
     }
 }
 
+fn type_is_name(ty: TypeRef, expected: &str) -> bool {
+    let mut name_buf = [0u8; 64];
+    let Ok(ty_name) = vera20k_sdk::name_of(NameKind::TechnoType, ty.id(), &mut name_buf) else {
+        return false;
+    };
+    state::eq_ignore_ascii_case(ty_name, expected)
+}
+
 fn type_rule_truthy(ty: TypeRef, key: &str) -> bool {
     let mut name_buf = [0u8; 64];
     let Ok(ty_name) = vera20k_sdk::name_of(NameKind::TechnoType, ty.id(), &mut name_buf) else {
@@ -724,6 +738,7 @@ vera20k_sdk::on_events!(
     EV_KILL_VEH_LAND => effects::on_killed_land_vehicle,
     EV_KILL_VEH_NAVAL => effects::on_killed_naval_vehicle,
     EV_KILL_INF_PAID => effects::on_killed_paid_infantry,
+    EV_KILL_INF_BRUTE => effects::on_killed_brute_infantry,
     EV_KILL_INF_FREE => effects::on_killed_free_infantry,
     EV_KILL_AIR => effects::on_killed_aircraft,
     EV_BERSERK => effects::on_take_damage_berserk,

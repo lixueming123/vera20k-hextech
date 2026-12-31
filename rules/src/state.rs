@@ -85,9 +85,12 @@ pub struct HouseSlot {
     pub g16_assets: AtomicI64,
     pub g16_active: AtomicU32,
     pub g16_last_subsidy: AtomicI32,
-    /// `G18_QUEST_SLAYER`: enemy combat kills (`0..=40`) and completion flag.
+    /// `G18_QUEST_SLAYER`: enemy combat kills (`0..=40`), completion flag, and paginated buff state.
     pub g18_kills: AtomicU32,
     pub g18_done: AtomicU32,
+    pub g18_buff_pending: AtomicU32,
+    pub g18_buff_cursor: AtomicI64,
+    pub g18_buff_pages: AtomicU32,
     /// `P20_IRON_HIVE`: last spawn frame and handle table of up to 8 live hive tanks.
     pub p20_last_spawn: AtomicI32,
     pub p20_hive_units: [AtomicI64; 8],
@@ -180,6 +183,9 @@ impl HouseSlot {
         g16_last_subsidy: AtomicI32::new(0),
         g18_kills: AtomicU32::new(0),
         g18_done: AtomicU32::new(0),
+        g18_buff_pending: AtomicU32::new(0),
+        g18_buff_cursor: AtomicI64::new(0),
+        g18_buff_pages: AtomicU32::new(0),
         p20_last_spawn: AtomicI32::new(0),
         p20_hive_units: [const { AtomicI64::new(NO_HANDLE) }; 8],
         s21_last_inf_heal: AtomicI32::new(0),
@@ -1669,4 +1675,111 @@ pub fn trim_ascii(s: &str) -> &str {
         end -= 1;
     }
     &s[start..end]
+}
+
+// ------------------------------------------------------------ G22 / P06 deferred spawns & G22 diagnostics
+
+const DEFER_SPAWN_CAP: usize = 64;
+
+static G22_Q_HOUSE: [AtomicI64; DEFER_SPAWN_CAP] =
+    [const { AtomicI64::new(NO_HANDLE) }; DEFER_SPAWN_CAP];
+static G22_Q_CELL: [AtomicI64; DEFER_SPAWN_CAP] =
+    [const { AtomicI64::new(NO_HANDLE) }; DEFER_SPAWN_CAP];
+static G22_Q_RETRIES: [AtomicU32; DEFER_SPAWN_CAP] = [const { AtomicU32::new(0) }; DEFER_SPAWN_CAP];
+static G22_Q_LEN: AtomicU32 = AtomicU32::new(0);
+
+static P06_Q_HOUSE: [AtomicI64; DEFER_SPAWN_CAP] =
+    [const { AtomicI64::new(NO_HANDLE) }; DEFER_SPAWN_CAP];
+static P06_Q_CELL: [AtomicI64; DEFER_SPAWN_CAP] =
+    [const { AtomicI64::new(NO_HANDLE) }; DEFER_SPAWN_CAP];
+static P06_Q_RETRIES: [AtomicU32; DEFER_SPAWN_CAP] = [const { AtomicU32::new(0) }; DEFER_SPAWN_CAP];
+static P06_Q_LEN: AtomicU32 = AtomicU32::new(0);
+
+pub fn queue_g22_spawn(house: House, cell: Cell) -> bool {
+    if house.is_none() || cell.is_none() {
+        return false;
+    }
+    let len = G22_Q_LEN.load(Relaxed) as usize;
+    if len >= DEFER_SPAWN_CAP {
+        return false;
+    }
+    G22_Q_HOUSE[len].store(house.0, Relaxed);
+    G22_Q_CELL[len].store(cell.0, Relaxed);
+    G22_Q_RETRIES[len].store(0, Relaxed);
+    G22_Q_LEN.store((len + 1) as u32, Relaxed);
+    true
+}
+
+/// Calls `f(house, cell, retries)` for each queued G22 spawn in FIFO order.
+/// Return `true` to keep the entry for next frame (budget deferral) and stop draining this frame.
+pub fn drain_g22_spawns(mut f: impl FnMut(House, Cell, u32) -> bool) {
+    let len = G22_Q_LEN.load(Relaxed) as usize;
+    if len == 0 {
+        return;
+    }
+    let mut keep_from = len;
+    for i in 0..len {
+        let h = House(G22_Q_HOUSE[i].load(Relaxed));
+        let c = Cell(G22_Q_CELL[i].load(Relaxed));
+        let r = G22_Q_RETRIES[i].load(Relaxed);
+        if f(h, c, r) {
+            G22_Q_RETRIES[i].store(r.saturating_add(1), Relaxed);
+            keep_from = i;
+            break;
+        }
+    }
+    if keep_from == 0 {
+        return;
+    }
+    let rem = len - keep_from;
+    for i in 0..rem {
+        G22_Q_HOUSE[i].store(G22_Q_HOUSE[keep_from + i].load(Relaxed), Relaxed);
+        G22_Q_CELL[i].store(G22_Q_CELL[keep_from + i].load(Relaxed), Relaxed);
+        G22_Q_RETRIES[i].store(G22_Q_RETRIES[keep_from + i].load(Relaxed), Relaxed);
+    }
+    G22_Q_LEN.store(rem as u32, Relaxed);
+}
+
+pub fn queue_p06_spawn(house: House, cell: Cell) {
+    if house.is_none() || cell.is_none() {
+        return;
+    }
+    let len = P06_Q_LEN.load(Relaxed) as usize;
+    if len >= DEFER_SPAWN_CAP {
+        return;
+    }
+    P06_Q_HOUSE[len].store(house.0, Relaxed);
+    P06_Q_CELL[len].store(cell.0, Relaxed);
+    P06_Q_RETRIES[len].store(0, Relaxed);
+    P06_Q_LEN.store((len + 1) as u32, Relaxed);
+}
+
+/// Calls `f(house, cell, retries)` for each queued P06 spawn in FIFO order.
+/// Return `true` to keep the entry for next frame (budget deferral) and stop draining this frame.
+pub fn drain_p06_spawns(mut f: impl FnMut(House, Cell, u32) -> bool) {
+    let len = P06_Q_LEN.load(Relaxed) as usize;
+    if len == 0 {
+        return;
+    }
+    let mut keep_from = len;
+    for i in 0..len {
+        let h = House(P06_Q_HOUSE[i].load(Relaxed));
+        let c = Cell(P06_Q_CELL[i].load(Relaxed));
+        let r = P06_Q_RETRIES[i].load(Relaxed);
+        if f(h, c, r) {
+            P06_Q_RETRIES[i].store(r.saturating_add(1), Relaxed);
+            keep_from = i;
+            break;
+        }
+    }
+    if keep_from == 0 {
+        return;
+    }
+    let rem = len - keep_from;
+    for i in 0..rem {
+        P06_Q_HOUSE[i].store(P06_Q_HOUSE[keep_from + i].load(Relaxed), Relaxed);
+        P06_Q_CELL[i].store(P06_Q_CELL[keep_from + i].load(Relaxed), Relaxed);
+        P06_Q_RETRIES[i].store(P06_Q_RETRIES[keep_from + i].load(Relaxed), Relaxed);
+    }
+    P06_Q_LEN.store(rem as u32, Relaxed);
 }

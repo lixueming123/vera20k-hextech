@@ -1536,15 +1536,18 @@ pub fn decide_fire(mut d: FireDecision) {
 }
 
 pub fn on_fire(event: FireEvent) {
+    if budget_left() < 80_000 {
+        return;
+    }
     let shooter = event.shooter();
+    let Some(mut u) = units().get(shooter.0) else {
+        return;
+    };
     let Ok(house) = shooter.owner() else { return };
     let mask = state::house_mask(house);
     if event.weapon() >= 0 {
         let _ = cache_weapon(event.weapon());
     }
-    let Some(mut u) = units().get(shooter.0) else {
-        return;
-    };
     if u.pending > 0 {
         u.pending -= 1;
         let _ = units().put(u);
